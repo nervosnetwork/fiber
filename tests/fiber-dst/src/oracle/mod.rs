@@ -3,10 +3,12 @@
 mod error;
 #[cfg(test)]
 mod log_tests;
+mod shadow;
 
 pub(crate) use error::with_error_oracle;
 #[cfg(test)]
 use error::{decode_64_hex, LogSecrets};
+pub use shadow::ShadowModel;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -151,7 +153,251 @@ pub const SWARM_COVERAGE_PROBES: &[&str] = &[
     "swarm_bug44_early_opening_is_risk_of_penalty",
     "swarm_bug50_self_payment_max_fee_enforced",
     "cch_send_btc_duplicate_rpc_preserves_invoice_event",
+    "swarm_partial_core_liveness_verified",
+    "swarm_storage_corruption_fail_closed",
 ];
+
+/// Connected core subgraph mask for `Safety -> Partial-Core Liveness` verification.
+///
+/// Nodes in `dead_non_core` stay permanently crashed and nodes in `partitioned_non_core` stay
+/// permanently isolated from `core_nodes` while the healed core subgraph must still make full
+/// payment and force-close settlement progress.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CoreMask {
+    pub core_nodes: BTreeSet<usize>,
+    pub dead_non_core: BTreeSet<usize>,
+    pub partitioned_non_core: BTreeSet<usize>,
+}
+
+impl CoreMask {
+    pub fn is_core(&self, node: usize) -> bool {
+        self.core_nodes.contains(&node)
+    }
+
+    pub fn is_dead_non_core(&self, node: usize) -> bool {
+        self.dead_non_core.contains(&node)
+    }
+
+    pub fn is_partitioned_non_core(&self, node: usize) -> bool {
+        self.partitioned_non_core.contains(&node)
+    }
+}
+
+/// Structured liveness diagnostic separating expected non-core outage loss from true core-subgraph
+/// liveness defects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingReason {
+    /// Expected: a channel touching a permanently-dead non-core peer is still closing/closed on
+    /// the core side without cooperation from the dead peer.
+    NonCorePeerDead {
+        channel: Hash256,
+        core_node: usize,
+        dead_peer: usize,
+    },
+    /// Expected: a channel touching a permanently-partitioned non-core peer cannot progress
+    /// off-chain with that peer.
+    NonCorePeerPartitioned {
+        channel: Hash256,
+        core_node: usize,
+        partitioned_peer: usize,
+    },
+    /// Fatal core liveness defect: a channel between two healed core nodes (or a core node's
+    /// force-close waiting on-chain settlement) failed to make progress.
+    CoreChannelStuck {
+        channel: Hash256,
+        node_a: usize,
+        node_b: usize,
+        detail: String,
+    },
+    /// Fatal core liveness defect: a payment between two healed core nodes failed to reach a final
+    /// state.
+    CorePaymentStuck {
+        payer: usize,
+        payment_hash: Hash256,
+        status: Option<PaymentStatus>,
+    },
+    /// Fatal core liveness defect: a core node's watchtower failed to settle/drain a force-closed
+    /// channel touching a dead or partitioned non-core peer.
+    CoreWatchtowerStalled {
+        node: usize,
+        channel: Hash256,
+        detail: String,
+    },
+}
+
+impl PendingReason {
+    /// Whether this pending reason represents a fatal core-subgraph liveness violation.
+    pub fn is_core_blocker(&self) -> bool {
+        matches!(
+            self,
+            Self::CoreChannelStuck { .. }
+                | Self::CorePaymentStuck { .. }
+                | Self::CoreWatchtowerStalled { .. }
+        )
+    }
+}
+
+/// Evaluates liveness strictly over the healed `CoreMask` subgraph while non-core nodes remain
+/// permanently dead or permanently partitioned.
+pub struct PartialCoreLivenessOracle;
+
+impl PartialCoreLivenessOracle {
+    /// Inspect all core nodes, their channels, core-to-core payments, and force-closed channels
+    /// touching dead/partitioned non-core peers, returning structured [`PendingReason`]s.
+    pub fn evaluate(
+        harness: &Harness,
+        mask: &CoreMask,
+        core_payments: &[(usize, Hash256)],
+        expected_closed_non_core_channels: &[(usize, Hash256)],
+    ) -> Result<Vec<PendingReason>> {
+        let mut reasons = Vec::new();
+        for &node in &mask.core_nodes {
+            if !harness.node_available(node) {
+                reasons.push(PendingReason::CoreChannelStuck {
+                    channel: Hash256::default(),
+                    node_a: node,
+                    node_b: node,
+                    detail: format!("core node {} is unexpectedly unavailable", NAMES[node]),
+                });
+                continue;
+            }
+            let store = harness.store(node)?;
+            for ch in store.get_all_channel_states() {
+                let Some(peer) = harness
+                    .peers
+                    .iter()
+                    .position(|pk| *pk == ch.remote_pubkey)
+                else {
+                    continue;
+                };
+                if mask.is_core(peer) {
+                    if ch.is_waiting_onchain_settlement() {
+                        reasons.push(PendingReason::CoreWatchtowerStalled {
+                            node,
+                            channel: ch.id,
+                            detail: format!(
+                                "core channel {}-{} still WAITING_ONCHAIN_SETTLEMENT",
+                                NAMES[node], NAMES[peer]
+                            ),
+                        });
+                    } else if !ch.is_closed()
+                        && (ch.tlc_state.waiting_ack
+                            || ch.reestablishing
+                            || ch.any_tlc_pending()
+                            || !ch.is_ready())
+                    {
+                        reasons.push(PendingReason::CoreChannelStuck {
+                            channel: ch.id,
+                            node_a: node,
+                            node_b: peer,
+                            detail: format!(
+                                "state={:?} waiting_ack={} reestablishing={} pending_tlcs={}",
+                                ch.state,
+                                ch.tlc_state.waiting_ack,
+                                ch.reestablishing,
+                                ch.any_tlc_pending(),
+                            ),
+                        });
+                    }
+                } else if mask.is_dead_non_core(peer) {
+                    if ch.is_waiting_onchain_settlement() {
+                        reasons.push(PendingReason::CoreWatchtowerStalled {
+                            node,
+                            channel: ch.id,
+                            detail: format!(
+                                "force-close touching dead non-core peer {} still WAITING_ONCHAIN_SETTLEMENT",
+                                NAMES[peer]
+                            ),
+                        });
+                    } else if !ch.is_closed() {
+                        reasons.push(PendingReason::NonCorePeerDead {
+                            channel: ch.id,
+                            core_node: node,
+                            dead_peer: peer,
+                        });
+                    }
+                } else if mask.is_partitioned_non_core(peer) {
+                    if ch.is_waiting_onchain_settlement() {
+                        reasons.push(PendingReason::CoreWatchtowerStalled {
+                            node,
+                            channel: ch.id,
+                            detail: format!(
+                                "force-close touching partitioned non-core peer {} still WAITING_ONCHAIN_SETTLEMENT",
+                                NAMES[peer]
+                            ),
+                        });
+                    } else if !ch.is_closed() {
+                        reasons.push(PendingReason::NonCorePeerPartitioned {
+                            channel: ch.id,
+                            core_node: node,
+                            partitioned_peer: peer,
+                        });
+                    }
+                }
+            }
+        }
+        for &(payer, payment_hash) in core_payments {
+            let status = harness.payment_status(payer, payment_hash);
+            if !status.is_some_and(|st| st.is_final()) {
+                reasons.push(PendingReason::CorePaymentStuck {
+                    payer,
+                    payment_hash,
+                    status,
+                });
+            }
+        }
+        for &(core_node, ch_id) in expected_closed_non_core_channels {
+            match harness.channel(core_node, &ch_id) {
+                Some(st) if st.is_closed() && !st.is_waiting_onchain_settlement() => {}
+                Some(st) => {
+                    reasons.push(PendingReason::CoreWatchtowerStalled {
+                        node: core_node,
+                        channel: ch_id,
+                        detail: format!(
+                            "expected settled force-close on core node {}, still {:?}",
+                            NAMES[core_node], st.state
+                        ),
+                    });
+                }
+                None => {
+                    reasons.push(PendingReason::CoreChannelStuck {
+                        channel: ch_id,
+                        node_a: core_node,
+                        node_b: core_node,
+                        detail: format!(
+                            "channel {ch_id} disappeared from core node {} during partial-core liveness",
+                            NAMES[core_node]
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(reasons)
+    }
+
+    /// Assert that zero fatal core-subgraph blockers remain, returning any expected non-core
+    /// pending reasons for telemetry.
+    pub fn assert_core_liveness(
+        harness: &Harness,
+        mask: &CoreMask,
+        core_payments: &[(usize, Hash256)],
+        expected_closed_non_core_channels: &[(usize, Hash256)],
+    ) -> Result<Vec<PendingReason>> {
+        let reasons =
+            Self::evaluate(harness, mask, core_payments, expected_closed_non_core_channels)?;
+        let blockers: Vec<_> = reasons
+            .iter()
+            .filter(|r| r.is_core_blocker())
+            .cloned()
+            .collect();
+        ensure!(
+            blockers.is_empty(),
+            "PartialCoreLivenessOracle failed with {} core blocker(s): {blockers:?}",
+            blockers.len()
+        );
+        Ok(reasons)
+    }
+}
 
 /// Machine-readable report emitted by `--report-json` for mechanical telemetry and determinism gates.
 #[derive(Clone, Debug)]

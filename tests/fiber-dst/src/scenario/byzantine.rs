@@ -10,7 +10,7 @@ use fnn::lsp::{LspPaymentDeliveryStore, LspServiceMessage};
 use fnn::store::NodeNamespace;
 use fnn::watchtower::WatchtowerStore;
 use rand::seq::IndexedRandom;
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::Rng;
 
 use crate::host::NAMES;
 use crate::lsp::{LspTamperKind, WalletCommand};
@@ -598,7 +598,7 @@ impl Driver {
         edges: &[Edge],
         excluded: &[Hash256],
     ) -> Result<()> {
-        let mut rng = StdRng::seed_from_u64(seed ^ 0x7265_766f_6b65_6431);
+        let mut rng = crate::prng::SimPrng::from_seed(seed).fork("revoked_breach_probe");
         let min_payment = 100 * 100_000_000u128;
 
         // Collect online, idle candidate channels from the surviving mesh, preferring channels
@@ -657,8 +657,22 @@ impl Driver {
         let victim_tower_idx = self.tower_server_index(victim);
         let victim_owner_id = self.tower_owner_node_id(victim);
 
-        // Snapshot cheater's current signed local commitment before advancing state.
+        // Snapshot cheater's current signed local commitment AND exact byte-level SQLite disk
+        // snapshot before advancing state. On 50% of eligible non-LSP seeds we perform a genuine
+        // byte-level `DiskSnapshot` rollback of the cheater's SQLite files and let its real
+        // `ChannelActor` broadcast the revoked commitment via `Shutdown { force: true }`.
         let stale_tx = self.runtime.snapshot_commitment_tx(cheater, &ch)?;
+        let use_disk_rollback =
+            self.runtime.lsp_node != Some(cheater) && rng.random_ratio(1, 2);
+        let cheater_disk_snapshot = if use_disk_rollback {
+            Some(
+                self.runtime.disks[cheater]
+                    .snapshot_disk()
+                    .map_err(|e| anyhow::anyhow!("snapshot cheater disk for breach rollback: {e}"))?,
+            )
+        } else {
+            None
+        };
         let stale_output0 = stale_tx
             .output(0)
             .context("swarm revoked commitment missing output 0")?;
@@ -759,7 +773,7 @@ impl Driver {
         // broadcasting the out-of-band breach so neither sibling channels nor cheater's view of
         // `ch` (which `handle_remote_channel_shutdown` does not close on an out-of-band local
         // commitment) is left stuck in `reestablishing`.
-        let bounced = rng.random_bool(0.5);
+        let bounced = rng.random_ratio(1, 2);
         if bounced {
             let crash = Fault::Crash(victim).inject(&mut self.runtime)?;
             for _ in 0..5 {
@@ -826,7 +840,65 @@ impl Driver {
             .chain
             .watchtower_wallet_capacity(victim_fee_key.clone());
 
-        let stale_hash = self.runtime.chain.submit_raw_transaction(stale_tx)?;
+        let stale_hash = if let Some(snapshot) = cheater_disk_snapshot {
+            // Real byte-level stale-disk rollback breach: partition cheater from victim, crash
+            // cheater, roll back its raw SQLite files via `restore_disk_snapshot`, restart cheater
+            // from the stale disk bytes, and issue a real production `Shutdown { force: true }`
+            // so cheater's own ChannelActor broadcasts the revoked commitment onto CKB.
+            let part = Fault::Partition {
+                from: cheater,
+                to: victim,
+                one_way: false,
+            }
+            .inject(&mut self.runtime)?;
+            self.runtime.crash(cheater);
+            for _ in 0..3 {
+                self.step()?;
+            }
+            self.runtime.disks[cheater]
+                .restore_disk_snapshot(&snapshot)
+                .map_err(|e| anyhow::anyhow!("restore cheater stale disk snapshot: {e}"))?;
+            self.runtime.invalidate_pre_crash_recovery_expectation(cheater);
+            self.runtime.invalidate_shadow_node(cheater);
+            self.runtime.restart(cheater);
+            self.until("rolled-back cheater restarted online", |s| {
+                Ok(s.runtime.node_available(cheater).then_some(()))
+            })?;
+            let ch_funding_tx = self
+                .runtime
+                .channel(cheater, &ch)
+                .and_then(|st| st.get_funding_transaction_outpoint())
+                .map(|op| Hash256::from(op.tx_hash()))
+                .context("rolled-back cheater missing channel funding tx")?;
+            let mut fc_reply = self.runtime.request(cheater, |reply| {
+                FiberActorCommand::ControlFiberChannel(
+                    fnn::fiber::channel::ChannelCommandWithId {
+                        channel_id: ch,
+                        command: fnn::fiber::channel::ChannelCommand::Shutdown(
+                            fnn::fiber::channel::ShutdownCommand {
+                                close_script: None,
+                                fee_rate: None,
+                                force: true,
+                            },
+                            reply,
+                        ),
+                    },
+                )
+            })?;
+            self.until("rolled-back cheater force-close accepted", |_| {
+                receive(&mut fc_reply)?
+                    .transpose()
+                    .map_err(|e| anyhow::anyhow!("rolled-back cheater force-close: {e}"))
+            })?;
+            let broadcasted = self.until("rolled-back cheater revoked commitment confirmed", |s| {
+                Ok(s.runtime.chain.funding_spend(ch_funding_tx))
+            })?;
+            part.heal(&mut self.runtime);
+            self.coverage.hit("swarm_disk_snapshot_rollback_breach_swept");
+            broadcasted
+        } else {
+            self.runtime.chain.submit_raw_transaction(stale_tx)?
+        };
         self.runtime.note(format_args!(
             "swarm revoked-commitment breach {}->{} channel={ch} num={stale_commit_num} bounced={bounced} shared={shared_tower} tx={stale_hash}",
             NAMES[cheater], NAMES[victim]
@@ -919,6 +991,23 @@ impl Driver {
             cheater_wt_after == cheater_wt_before,
             "cheating node watchtower unexpectedly spent or received funds: before={cheater_wt_before} after={cheater_wt_after}"
         );
+        if use_disk_rollback {
+            // Re-scan the rolled-back cheater so its local ChannelActor observes the confirmed
+            // revocation sweep and clears `WAITING_ONCHAIN_SETTLEMENT` before global liveness checks.
+            self.scan_onchain([cheater])?;
+            self.until(
+                "rolled-back cheater observes revocation sweep and clears settlement wait",
+                |s| {
+                    if s.runtime.elapsed().as_millis().is_multiple_of(25) {
+                        s.scan_onchain([cheater])?;
+                    }
+                    Ok(s.runtime
+                        .channel(cheater, &ch)
+                        .is_some_and(|st| st.is_closed() && !st.is_waiting_onchain_settlement())
+                        .then_some(()))
+                },
+            )?;
+        }
 
         // Run on-chain scans on both nodes so both victim and cheater observe both the
         // commitment confirmation and its penalty-sweep settlement, and verify no surviving
@@ -938,7 +1027,7 @@ impl Driver {
                 Ok(settled.then_some(()))
             },
         )?;
-        if bounced {
+        if bounced || use_disk_rollback {
             self.until(
                 "surviving channels on victim and cheater finish reestablishing",
                 |s| {

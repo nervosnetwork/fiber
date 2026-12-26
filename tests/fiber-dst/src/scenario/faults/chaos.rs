@@ -124,7 +124,7 @@ impl FaultCategory {
 }
 
 fn active_label_category(label: &str) -> Option<FaultCategory> {
-    if label == "eclipse-partition-link" {
+    if matches!(label, "eclipse-partition-link" | "bisection-partition-link") {
         return None;
     }
     if label.starts_with("tower-rpc")
@@ -138,10 +138,11 @@ fn active_label_category(label: &str) -> Option<FaultCategory> {
         return Some(FaultCategory::Storage);
     }
     match label {
-        "crash" => Some(FaultCategory::Crash),
-        "partition" | "eclipse-partition" | "nontransitive-partition" => {
-            Some(FaultCategory::Partition)
-        }
+        "crash" | "freeze-node" => Some(FaultCategory::Crash),
+        "partition"
+        | "eclipse-partition"
+        | "nontransitive-partition"
+        | "bisection-partition" => Some(FaultCategory::Partition),
         "mailbox" | "mailbox-actor" => Some(FaultCategory::Mailbox),
         "chain-fault" | "opening-chain-timeout" => Some(FaultCategory::Chain),
         _ => Some(FaultCategory::NetworkFrame),
@@ -345,6 +346,7 @@ struct PaymentWave {
     tcp_chunking_fired: bool,
     read_io_fired: bool,
     nontransitive_fired: bool,
+    corrupt_wire_count: usize,
     large_wave: bool,
     snapshot_ticks: u64,
 }
@@ -550,6 +552,7 @@ impl Chaos {
             tcp_chunking_fired: false,
             read_io_fired: false,
             nontransitive_fired: false,
+            corrupt_wire_count: 0,
             large_wave: planned_orders > 256,
             snapshot_ticks: 0,
         });
@@ -1960,13 +1963,27 @@ impl Chaos {
                         coverage.hit(format!("chaos:{}", active.label));
                     } else if !matches!(
                         active.label,
-                        "eclipse-partition-link" | "opening-chain-timeout"
+                        "eclipse-partition-link"
+                            | "bisection-partition-link"
+                            | "opening-chain-timeout"
                     ) {
                         coverage.record_fired(format!("chaos:{}", active.label), 1);
                     }
-                } else if let Some(batch_idx) = batch_label_index(active.label) {
-                    if let Some(wave) = self.payment_wave.as_mut() {
-                        wave.batch_cooldown_until[batch_idx] = now + Duration::from_millis(40);
+                } else {
+                    if let Some(batch_idx) = batch_label_index(active.label) {
+                        if let Some(wave) = self.payment_wave.as_mut() {
+                            wave.batch_cooldown_until[batch_idx] = now + Duration::from_millis(40);
+                        }
+                    }
+                    // Speculative directional/traffic-gated windows (`link-clog`,
+                    // `corrupt-wire-bytes`, `freeze-node`) disarm cleanly when no matching frame
+                    // or actor message crossed the node/direction during the short window so
+                    // `--assert-coverage` stays 100% honest without false vacuity failures.
+                    if matches!(
+                        active.label,
+                        "link-clog" | "corrupt-wire-bytes" | "freeze-node"
+                    ) {
+                        coverage.disarm(format!("chaos:{}", active.label));
                     }
                 }
                 if matches!(
@@ -2428,6 +2445,13 @@ impl Chaos {
             FaultCategory::Storage => self.launch_storage_fault(harness, coverage, now),
             FaultCategory::Crash => {
                 if self.launched >= 2
+                    && self.online_node_count(harness) >= 3
+                    && self.rng.random_ratio(1, 4)
+                    && self.launch_freeze_node(harness, coverage, now)?
+                {
+                    return Ok(true);
+                }
+                if self.launched >= 2
                     && self.online_node_count(harness) >= 4
                     && self.rng.random_ratio(1, 3)
                     && self.launch_correlated_multi_crash(harness, coverage, now)?
@@ -2438,19 +2462,33 @@ impl Chaos {
                     return Ok(false);
                 }
                 let relay = !self.relays.is_empty() && self.rng.random_ratio(3, 5);
-                let candidates = (0..harness.peers.len())
+                let mut candidates = (0..harness.peers.len())
                     .filter(|&node| {
                         self.node_can_fault(harness, node)
                             && (!relay || self.relays.contains(&node))
                     })
                     .collect::<Vec<_>>();
-                let chosen = candidates.into_iter().choose(&mut self.rng).or_else(|| {
-                    let fallback: Vec<_> = (0..harness.peers.len())
+                if candidates.is_empty() {
+                    candidates = (0..harness.peers.len())
                         .filter(|&node| self.node_can_fault(harness, node))
                         .collect();
-                    fallback.into_iter().choose(&mut self.rng)
-                });
-                if let Some(node) = chosen {
+                }
+                if !candidates.is_empty() {
+                    // Write-Biased Crash: nodes with unsynced dirty SQLite bytes OR active WAL
+                    // write activity since the previous Chaos tick receive 8x crash weight.
+                    let dirty_flags: Vec<bool> = candidates
+                        .iter()
+                        .map(|&n| harness.disks[n].has_active_or_unsynced_writes())
+                        .collect();
+                    let weights: Vec<u64> = dirty_flags
+                        .iter()
+                        .map(|&dirty| if dirty { 8 } else { 1 })
+                        .collect();
+                    let pick = self.rng.choose_weighted(&weights);
+                    let node = candidates[pick];
+                    if dirty_flags[pick] {
+                        coverage.hit("chaos:write-biased-crash");
+                    }
                     self.crash(harness, coverage, node, now)?;
                     return Ok(true);
                 }
@@ -2470,13 +2508,18 @@ impl Chaos {
                     let roll = self
                         .eclipse_rng
                         .as_mut()
-                        .map(|rng| rng.random_range(0..6u8));
+                        .map(|rng| rng.random_range(0..8u8));
                     if matches!(roll, Some(0..=1))
+                        && self.launch_bisection_partition(harness, coverage, now)?
+                    {
+                        return Ok(true);
+                    }
+                    if matches!(roll, Some(2..=3))
                         && self.launch_eclipse_partition(harness, coverage, now)?
                     {
                         return Ok(true);
                     }
-                    if matches!(roll, Some(0..=2))
+                    if matches!(roll, Some(4..=5))
                         && self.launch_nontransitive_partition(harness, coverage, now)?
                     {
                         return Ok(true);
@@ -2530,6 +2573,7 @@ impl Chaos {
             let busy_nodes: Vec<usize> = (0..harness.peers.len())
                 .filter(|&node| {
                     self.node_can_fault_for(harness, node, FaultCategory::Mailbox)
+                        && !harness.is_node_frozen(node)
                         && node_has_active_traffic(harness, node)
                 })
                 .collect();
@@ -2666,7 +2710,7 @@ impl Chaos {
                     self.rng.random_range(120..=240),
                 )
             }
-            (3, _) if link_busy => match self.rng.random_range(0..9) {
+            (3, _) if link_busy => match self.rng.random_range(0..11) {
                 0 => (
                     Fault::Tcp {
                         from,
@@ -2764,6 +2808,55 @@ impl Chaos {
                         self.rng.random_range(120..=260),
                     )
                 }
+                8 => {
+                    let clog_ms = self.rng.random_range(60..=180);
+                    (
+                        Fault::ClogLink {
+                            from,
+                            to,
+                            duration: Duration::from_millis(clog_ms),
+                        },
+                        "link-clog",
+                        clog_ms,
+                    )
+                }
+                9 if self
+                    .payment_wave
+                    .as_ref()
+                    .is_none_or(|w| w.corrupt_wire_count < 4) =>
+                {
+                    if let Some(wave) = self.payment_wave.as_mut() {
+                        wave.corrupt_wire_count += 1;
+                    }
+                    let mode = match self.rng.random_range(0..3) {
+                        0 => crate::host::CorruptBytesMode::BitFlip,
+                        1 => crate::host::CorruptBytesMode::ZeroSlice,
+                        _ => crate::host::CorruptBytesMode::Shuffle,
+                    };
+                    let corrupt_seed = self.rng.next_u64();
+                    (
+                        Fault::CorruptWireBytes {
+                            from,
+                            to,
+                            mode,
+                            seed: corrupt_seed,
+                        },
+                        "corrupt-wire-bytes",
+                        self.rng.random_range(140..=260),
+                    )
+                }
+                9 => {
+                    let clog_ms = self.rng.random_range(80..=200);
+                    (
+                        Fault::ClogLink {
+                            from,
+                            to,
+                            duration: Duration::from_millis(clog_ms),
+                        },
+                        "link-clog",
+                        clog_ms,
+                    )
+                }
                 _ => (
                     Fault::DropPeerFrame {
                         from,
@@ -2859,8 +2952,10 @@ impl Chaos {
         let length = self.rng.random_range(20..=190);
         let generation = harness.nodes.borrow()[node].generation;
         let power_loss = self.rng.random_ratio(3, 10);
+        let reordered = power_loss && self.rng.random_ratio(1, 2);
+        let reorder_seed = self.rng.next_u64();
         harness.note(format_args!(
-            "chaos crash {} generation={generation} duration={length}ms relay={} power_loss={power_loss}",
+            "chaos crash {} generation={generation} duration={length}ms relay={} power_loss={power_loss} reordered={reordered}",
             NAMES[node],
             self.relays.contains(&node)
         ));
@@ -2870,7 +2965,17 @@ impl Chaos {
         }
         let injected = Fault::Crash(node).inject(harness)?;
         if power_loss {
-            let _ = harness.disks[node].complete_power_loss();
+            if reordered {
+                if let Ok((_, _, applied)) =
+                    harness.disks[node].complete_power_loss_reordered(reorder_seed)
+                {
+                    if applied > 0 {
+                        coverage.hit("chaos:power-loss-reordered-dirty-subset");
+                    }
+                }
+            } else {
+                let _ = harness.disks[node].complete_power_loss();
+            }
             coverage.hit("chaos:power-loss-wal-crash");
         }
         self.active.push(Active {
@@ -2880,6 +2985,127 @@ impl Chaos {
             label: "crash",
         });
         Ok(())
+    }
+
+    fn launch_freeze_node(
+        &mut self,
+        harness: &mut Harness,
+        coverage: &crate::oracle::CoverageTracker,
+        now: Duration,
+    ) -> Result<bool> {
+        if self.active.iter().any(|a| a.label == "freeze-node") {
+            return Ok(false);
+        }
+        let candidates: Vec<usize> = (0..harness.peers.len())
+            .filter(|&node| {
+                self.node_can_fault(harness, node)
+                    && !self.has_active_node_fault_in(node, &[FaultCategory::Mailbox])
+                    && harness.lsp_node != Some(node)
+                    && !harness.is_node_frozen(node)
+                    && node_has_active_traffic(harness, node)
+            })
+            .collect();
+        let Some(node) = candidates.into_iter().choose(&mut self.rng) else {
+            return Ok(false);
+        };
+        let dur_ms = self.rng.random_range(80..=260);
+        let duration = Duration::from_millis(dur_ms);
+        harness.note(format_args!(
+            "chaos freeze-node {} duration={dur_ms}ms",
+            NAMES[node]
+        ));
+        coverage.arm("chaos:freeze-node");
+        let injection = Fault::FreezeNode { node, duration }.inject(harness)?;
+        self.active.push(Active {
+            target: Target::Node(node),
+            ends: now + duration,
+            fault: injection,
+            label: "freeze-node",
+        });
+        Ok(true)
+    }
+
+    /// Symmetric or asymmetric two-island graph bisection partition: split `0..nodes` into
+    /// disjoint islands `S` and `V \ S` and cut all edges crossing the bisection boundary.
+    fn launch_bisection_partition(
+        &mut self,
+        harness: &mut Harness,
+        coverage: &crate::oracle::CoverageTracker,
+        now: Duration,
+    ) -> Result<bool> {
+        let n = harness.peers.len();
+        if n < 4
+            || self
+                .active
+                .iter()
+                .any(|a| matches!(a.label, "bisection-partition" | "eclipse-partition"))
+        {
+            return Ok(false);
+        }
+        let Some(rng) = self.eclipse_rng.as_mut() else {
+            return Ok(false);
+        };
+        let mut perm: Vec<usize> = (0..n).collect();
+        rng.shuffle(&mut perm);
+        let half = n / 2;
+        let island_a: BTreeSet<usize> = perm[..half].iter().copied().collect();
+        let cut_edges: Vec<(usize, usize)> = harness
+            .links
+            .keys()
+            .copied()
+            .filter(|&(u, v)| {
+                u < v && (island_a.contains(&u) != island_a.contains(&v))
+            })
+            .collect();
+        if cut_edges.is_empty() {
+            return Ok(false);
+        }
+        let all_clear = cut_edges.iter().all(|&(a, b)| {
+            harness.link(a, b)
+                && self.protected_open != Some((a, b))
+                && self.protected_node != Some(a)
+                && self.protected_node != Some(b)
+                && !self
+                    .active
+                    .iter()
+                    .any(|w| w.target.touches_unordered_link(a, b))
+        });
+        if !all_clear {
+            return Ok(false);
+        }
+        let one_way = rng.random_ratio(1, 2);
+        let length = rng.random_range(120..=320);
+        let ends = now + Duration::from_millis(length);
+        harness.note(format_args!(
+            "chaos bisection-partition island_a_len={half} cut_edges={} one_way={one_way} duration={length}ms",
+            cut_edges.len()
+        ));
+        coverage.arm("chaos:bisection-partition");
+        if one_way {
+            coverage.hit("chaos:bisection-asymmetric");
+        } else {
+            coverage.hit("chaos:bisection-symmetric");
+        }
+        for (idx, (u, v)) in cut_edges.into_iter().enumerate() {
+            let (from, to) = if island_a.contains(&u) { (u, v) } else { (v, u) };
+            let injection = Fault::Partition { from, to, one_way }.inject(harness)?;
+            let label = if idx == 0 {
+                "bisection-partition"
+            } else {
+                "bisection-partition-link"
+            };
+            self.active.push(Active {
+                target: if one_way {
+                    Target::DirectedLink(from, to)
+                } else {
+                    Target::Link(u, v)
+                },
+                ends,
+                fault: injection,
+                label,
+            });
+        }
+        Ok(true)
     }
 
     fn launch_correlated_multi_crash(

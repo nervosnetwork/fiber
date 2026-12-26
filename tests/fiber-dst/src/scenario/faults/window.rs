@@ -102,6 +102,9 @@ impl FaultWindow {
             Fault::GossipLink { .. } => "gossip-link",
             Fault::TcpChunking { .. } => "tcp-chunking",
             Fault::IdleTimeout { .. } => "tcp-idle-timeout",
+            Fault::ClogLink { .. } => "link-clog",
+            Fault::CorruptWireBytes { .. } => "corrupt-wire-bytes",
+            Fault::FreezeNode { .. } => "freeze-node",
         }
     }
 

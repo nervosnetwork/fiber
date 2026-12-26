@@ -383,7 +383,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
     coverage.register_default_never_gates();
     let state_digest_cell = std::cell::RefCell::new(String::new());
     let cluster_dump_cell = std::cell::RefCell::new(String::new());
-    let disk_fault_hit_cell = std::cell::Cell::new(0u8);
+    let disk_fault_hit_cell = std::cell::Cell::new(0u16);
     let run_body = || {
         crate::oracle::with_error_oracle(|error_oracle| {
             let run_result = simulation::run(seed ^ 0x0066_6962_6572, virtual_time, || {
@@ -950,6 +950,18 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         return Err(err);
                     }
                 }
+                if let Err(err) = driver.runtime.audit_shadow_model_now() {
+                    driver
+                        .coverage
+                        .record_never_violation("never:monotonicity_regression");
+                    return Err(err);
+                }
+                let shadow_checks = driver.runtime.shadow.borrow().transitions_checked();
+                if shadow_checks > 0 {
+                    driver
+                        .coverage
+                        .hit_n("shadow_model_transitions_audited", shadow_checks);
+                }
                 error_oracle.audit_secret_hygiene(
                     &driver.runtime,
                     &trace,
@@ -980,7 +992,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         .disks
                         .iter()
                         .chain(driver.runtime.watchtower_disks.iter())
-                        .fold(0u8, |mask, disk| mask | disk.hit_fault_mask()),
+                        .fold(0u16, |mask, disk| mask | disk.hit_fault_mask()),
                 );
                 for (mark, count) in fnn::simulation::snapshot_marks() {
                     if count > 0 {
@@ -991,7 +1003,12 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     crate::oracle::compute_state_digest(&driver.runtime);
                 Ok(())
                 })();
-                if exec_result.is_err() {
+                if let Err(err) = &exec_result {
+                    if err.to_string().contains("ShadowModel:") {
+                        driver
+                            .coverage
+                            .record_never_violation("never:monotonicity_regression");
+                    }
                     *cluster_dump_cell.borrow_mut() = driver.runtime.dump_cluster_table();
                 }
                 exec_result

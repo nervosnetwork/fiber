@@ -224,3 +224,31 @@ fn store_all_prefix_invariants_reject_orphan_and_mismatched_rows() {
         "unexpected error: {err35}"
     );
 }
+
+#[test]
+fn error_oracle_corrupt_mask_scopes_sqlite_corrupt_strictly() {
+    use crate::oracle::{with_error_oracle, CoverageTracker};
+    use crate::sqlite_vfs::DiskFault;
+
+    // 1. SQLITE_CORRUPT panic is allowed ONLY when SilentBitrot/PhantomWrite/MisdirectPage fired.
+    let cov = CoverageTracker::default();
+    let res_allowed = with_error_oracle(|oracle| {
+        tracing::error!("Actor unexpectedly panicked: database disk image is malformed");
+        oracle.check(DiskFault::SilentBitrot.bit(), &cov)
+    });
+    assert!(res_allowed.is_ok());
+
+    let res_rejected_no_mask = with_error_oracle(|oracle| {
+        tracing::error!("Actor unexpectedly panicked: database disk image is malformed");
+        oracle.check(DiskFault::WriteIo.bit(), &cov)
+    });
+    assert!(res_rejected_no_mask.is_err());
+
+    // 2. Non-SQLite actor panic mentioning bare "malformed" (e.g. onion) must NEVER be masked
+    //    even when SilentBitrot fired earlier in the run.
+    let res_non_sqlite = with_error_oracle(|oracle| {
+        tracing::error!("Actor unexpectedly panicked: malformed onion payload");
+        oracle.check(DiskFault::SilentBitrot.bit(), &cov)
+    });
+    assert!(res_non_sqlite.is_err());
+}

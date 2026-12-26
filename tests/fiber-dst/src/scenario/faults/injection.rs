@@ -10,8 +10,8 @@ use ractor::ActorCell;
 
 use crate::chain_fault::{ChainEndpoint, ChainFault};
 use crate::host::{
-    AdversarialDelayRule, BlackholeRule, DuplicateRule, FrameDelay, FrameLoss, FrameMatcher,
-    InjectedWireAction, LinkControl, TcpFault,
+    AdversarialDelayRule, BlackholeRule, CorruptBytesMode, CorruptBytesRule, DuplicateRule,
+    FrameDelay, FrameLoss, FrameMatcher, InjectedWireAction, LinkControl, TcpFault,
 };
 use crate::sqlite_vfs::{BatchTarget, DiskFault};
 use crate::tower::TowerRpcFault;
@@ -125,6 +125,27 @@ pub(in crate::scenario) enum Fault {
         from: usize,
         to: usize,
         timeout: Duration,
+    },
+    /// Directed link gray stall: keep TCP alive, buffer outbound frames up to `CLOG_QUEUE_LIMIT`
+    /// (dropping overflow), and burst queued frames when unclogged.
+    ClogLink {
+        from: usize,
+        to: usize,
+        duration: Duration,
+    },
+    /// Live-frame wire byte corruption (bitflip/zero/shuffle) verifying peer rejects cleanly.
+    CorruptWireBytes {
+        from: usize,
+        to: usize,
+        mode: CorruptBytesMode,
+        seed: u64,
+    },
+    /// Full-node freeze (`SIGSTOP`/GC/VM live-migration analog): pause peer/gossip delivery,
+    /// actor mailbox, and watchtower forwarding WITHOUT closing TCP connections while virtual
+    /// time and CKB height keep advancing.
+    FreezeNode {
+        node: usize,
+        duration: Duration,
     },
 }
 
@@ -257,6 +278,24 @@ pub(in crate::scenario) enum Injection {
     IdleTimeout {
         control: LinkControl,
         previously_disconnected: u64,
+    },
+    ClogLink {
+        control: LinkControl,
+        previously_clogged: u64,
+        previously_dropped: u64,
+        from: usize,
+        to: usize,
+    },
+    CorruptWireBytes {
+        sender: LinkControl,
+        receiver: LinkControl,
+        previously_corrupted: u64,
+        previously_malformed: u64,
+    },
+    FreezeNode {
+        node: usize,
+        mailbox: Option<MailboxDelay>,
+        previously_paused: u64,
     },
 }
 
@@ -671,6 +710,56 @@ impl Fault {
                     previously_disconnected,
                 }
             }
+            Self::ClogLink { from, to, duration } => {
+                let control = harness.links[&(from, to)].clone();
+                let previously_clogged = control.clogged_frames();
+                let previously_dropped = control.clog_dropped_frames();
+                control.set_clogged_until(Some(harness.elapsed() + duration));
+                Injection::ClogLink {
+                    control,
+                    previously_clogged,
+                    previously_dropped,
+                    from,
+                    to,
+                }
+            }
+            Self::CorruptWireBytes {
+                from,
+                to,
+                mode,
+                seed,
+            } => {
+                let sender = harness.links[&(from, to)].clone();
+                let receiver = harness.links[&(to, from)].clone();
+                let previously_corrupted = sender.corrupted_frames();
+                let previously_malformed = receiver.malformed_disconnects();
+                receiver.set_allow_malformed_disconnect(true);
+                sender.set_corrupt_bytes(Some(CorruptBytesRule {
+                    mode,
+                    seed,
+                    remaining: 1,
+                }));
+                Injection::CorruptWireBytes {
+                    sender,
+                    receiver,
+                    previously_corrupted,
+                    previously_malformed,
+                }
+            }
+            Self::FreezeNode { node, duration } => {
+                let previously_paused = harness.node_freeze_pauses[node]
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                harness.set_node_frozen(node, true);
+                let mailbox = harness.nodes.borrow()[node]
+                    .node
+                    .as_ref()
+                    .map(|live| slow_mailbox(&live.actor.get_cell(), duration));
+                Injection::FreezeNode {
+                    node,
+                    mailbox,
+                    previously_paused,
+                }
+            }
             Self::FloodWire {
                 from,
                 to,
@@ -782,6 +871,30 @@ impl Injection {
                 control,
                 previously_disconnected,
             } => control.idle_disconnects() > *previously_disconnected,
+            Self::ClogLink {
+                control,
+                previously_clogged,
+                ..
+            } => control.clogged_frames() > *previously_clogged,
+            Self::CorruptWireBytes {
+                sender,
+                receiver,
+                previously_corrupted,
+                previously_malformed,
+            } => {
+                sender.corrupted_frames() > *previously_corrupted
+                    || receiver.malformed_disconnects() > *previously_malformed
+            }
+            Self::FreezeNode {
+                node,
+                mailbox,
+                previously_paused,
+            } => {
+                mailbox.as_ref().is_some_and(|m| m.hits() > 0)
+                    || harness.node_freeze_pauses[*node]
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        > *previously_paused
+            }
         }
     }
 
@@ -830,7 +943,11 @@ impl Injection {
         assert!(self.hit(harness), "SQLite fault must hit before crashing");
         let _ = harness.disks[node].begin_power_loss();
         harness.crash(node);
-        let _ = harness.disks[node].complete_power_loss();
+        // After a real SyncIo / WriteIo / TornWrite failure mid-transaction, `MemFile::dirty`
+        // holds genuine unsynced dirty WAL/DB slices; apply seeded reordered dirty-subset power
+        // loss so SQLite WAL recovery exercises pre-fsync write reordering on live Swarm nodes.
+        let reorder_seed = harness.step_count ^ ((node as u64 + 1).wrapping_mul(0x517C_C1B7));
+        let _ = harness.disks[node].complete_power_loss_reordered(reorder_seed);
         harness.disks[node].clear();
         harness.snapshot_offline_hold_deadlines(node);
     }
@@ -942,6 +1059,41 @@ impl Injection {
             }
             Self::TcpChunking { control, .. } => control.set_chunk_size(None),
             Self::IdleTimeout { control, .. } => control.set_idle_timeout(None),
+            Self::ClogLink {
+                control,
+                previously_dropped,
+                from,
+                to,
+                ..
+            } => {
+                control.set_clogged_until(None);
+                if control.clog_dropped_frames() > previously_dropped {
+                    // Dropped overflow frames over a live TCP stream require a clean reconnect
+                    // so channel state resynchronizes via `ReestablishChannelV2`.
+                    harness.reset_link(from, to);
+                }
+            }
+            Self::CorruptWireBytes {
+                sender,
+                receiver,
+                previously_corrupted,
+                previously_malformed,
+            } => {
+                sender.set_corrupt_bytes(None);
+                // If sender already emitted a corrupted frame that is still in flight under WAN
+                // latency / freeze, hand off a single-use allowance to `receiver` so the late
+                // frame disconnects cleanly instead of crashing the receiver host task.
+                if sender.corrupted_frames() > previously_corrupted
+                    && receiver.malformed_disconnects() == previously_malformed
+                {
+                    receiver.add_pending_malformed_frame();
+                }
+                receiver.set_allow_malformed_disconnect(false);
+            }
+            Self::FreezeNode { node, mailbox, .. } => {
+                drop(mailbox);
+                harness.set_node_frozen(node, false);
+            }
         }
     }
 }

@@ -143,6 +143,22 @@ const RECONNECT_DELAY: Duration = Duration::from_millis(25);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_FRAME_SIZE: usize = fnn::fiber::network::MAX_SERVICE_PROTOCOAL_DATA_SIZE;
 const QUEUE_FRAMES: usize = 1;
+const CLOG_QUEUE_LIMIT: usize = 8;
+
+/// Deterministic mutation mode for live-frame wire byte corruption.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CorruptBytesMode {
+    BitFlip,
+    ZeroSlice,
+    Shuffle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CorruptBytesRule {
+    pub mode: CorruptBytesMode,
+    pub seed: u64,
+    pub remaining: usize,
+}
 
 #[derive(Default)]
 struct SimulatedGossipLinkTransport {
@@ -813,7 +829,8 @@ pub(crate) struct LinkControl {
     adv_delay_rx: Rc<Cell<Option<AdversarialDelayRule>>>,
     adv_delay_tx: Rc<Cell<Option<AdversarialDelayRule>>>,
     adv_delayed_frames: Rc<Cell<u64>>,
-    allow_malformed_disconnect: Rc<Cell<bool>>,
+    allow_malformed_refs: Rc<Cell<u32>>,
+    pending_malformed_frames: Rc<Cell<u32>>,
     malformed_disconnects: Rc<Cell<u64>>,
     frame_capture: Rc<Cell<bool>>,
     last_captured: Rc<RefCell<Option<FiberMessage>>>,
@@ -827,9 +844,49 @@ pub(crate) struct LinkControl {
     base_drop_rate_ppm: Rc<Cell<u64>>,
     base_drop_rng: Rc<Cell<u64>>,
     base_drop_hits: Rc<Cell<u64>>,
+    clogged_until: watch::Sender<Option<Duration>>,
+    clogged_frames: Rc<Cell<u64>>,
+    clog_dropped_frames: Rc<Cell<u64>>,
+    corrupt_bytes: Rc<Cell<Option<CorruptBytesRule>>>,
+    corrupted_frames: Rc<Cell<u64>>,
 }
 
 impl LinkControl {
+    pub fn set_clogged_until(&self, until: Option<Duration>) {
+        self.clogged_until.send_replace(until);
+    }
+
+    pub fn clogged_frames(&self) -> u64 {
+        self.clogged_frames.get()
+    }
+
+    pub fn clog_dropped_frames(&self) -> u64 {
+        self.clog_dropped_frames.get()
+    }
+
+    pub fn set_corrupt_bytes(&self, rule: Option<CorruptBytesRule>) {
+        self.corrupt_bytes.set(rule);
+    }
+
+    pub fn corrupted_frames(&self) -> u64 {
+        self.corrupted_frames.get()
+    }
+
+    fn take_corrupt_bytes(&self) -> Option<(CorruptBytesMode, u64)> {
+        let mut rule = self.corrupt_bytes.get()?;
+        if rule.remaining == 0 {
+            self.corrupt_bytes.set(None);
+            return None;
+        }
+        rule.remaining -= 1;
+        let out_seed = rule.seed;
+        rule.seed = rule.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.corrupt_bytes
+            .set((rule.remaining > 0).then_some(rule));
+        self.corrupted_frames
+            .set(self.corrupted_frames.get().saturating_add(1));
+        Some((rule.mode, out_seed))
+    }
     pub fn set_base_drop_rate(&self, ppm: u64, link_seed: u64) {
         self.base_drop_rate_ppm.set(ppm);
         if ppm > 0 && self.base_drop_rng.get() == 0 {
@@ -948,7 +1005,29 @@ impl LinkControl {
 
     #[allow(dead_code)]
     pub fn set_allow_malformed_disconnect(&self, allow: bool) {
-        self.allow_malformed_disconnect.set(allow);
+        let cur = self.allow_malformed_refs.get();
+        if allow {
+            self.allow_malformed_refs.set(cur.saturating_add(1));
+        } else {
+            self.allow_malformed_refs.set(cur.saturating_sub(1));
+        }
+    }
+
+    pub fn add_pending_malformed_frame(&self) {
+        self.pending_malformed_frames
+            .set(self.pending_malformed_frames.get().saturating_add(1));
+    }
+
+    fn consume_allow_malformed_disconnect(&self) -> bool {
+        if self.allow_malformed_refs.get() > 0 {
+            return true;
+        }
+        let pending = self.pending_malformed_frames.get();
+        if pending > 0 {
+            self.pending_malformed_frames.set(pending - 1);
+            return true;
+        }
+        false
     }
 
     #[allow(dead_code)]
@@ -1178,6 +1257,8 @@ pub(crate) struct Host {
     pub diversify_node_config: bool,
     pub fiber_overrides: Option<crate::scenario::swarm::SwarmFiberOverrides>,
     pub lsp: Option<LspHostConfig>,
+    pub frozen: watch::Sender<bool>,
+    pub freeze_pauses: Arc<AtomicU64>,
 }
 
 pub(crate) async fn catch_unwind_future<F: std::future::Future>(
@@ -1527,6 +1608,11 @@ impl Host {
                         stop_on_sqlite_fault!(fault);
                     }
                     let event = notification.context("Fiber events closed")?;
+                    if *self.frozen.borrow() {
+                        self.freeze_pauses.fetch_add(1, Ordering::Relaxed);
+                        let mut frozen_rx = self.frozen.subscribe();
+                        let _ = frozen_rx.wait_for(|f| !*f).await;
+                    }
                     if self.watchtower.is_some() {
                         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             fnn::event_handler::forward_event_to_watchtower_store(
@@ -1676,8 +1762,14 @@ impl Host {
             let session_id = transport.register_session(outbox);
             let _ = gossip.peer_connected(peer.key, session_id.into(), outbound);
             let (mut reader, mut writer) = socket.into_split();
+            let mut frozen_rd = self.frozen.subscribe();
+            let mut frozen_wr = self.frozen.subscribe();
             let read_loop = async {
                 loop {
+                    if *frozen_rd.borrow() {
+                        self.freeze_pauses.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let _ = frozen_rd.wait_for(|f| !*f).await;
                     let mut hdr = [0u8; 4];
                     if reader.read_exact(&mut hdr).await.is_err() {
                         break;
@@ -1690,6 +1782,10 @@ impl Host {
                     if reader.read_exact(&mut payload).await.is_err() {
                         break;
                     }
+                    if *frozen_rd.borrow() {
+                        self.freeze_pauses.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let _ = frozen_rd.wait_for(|f| !*f).await;
                     if let Ok(msg) = GossipMessage::from_molecule_slice(&payload) {
                         let _ = gossip.receive_message(peer.key, msg);
                     }
@@ -1697,6 +1793,10 @@ impl Host {
             };
             let write_loop = async {
                 while let Some(payload) = outgoing.recv().await {
+                    if *frozen_wr.borrow() {
+                        self.freeze_pauses.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let _ = frozen_wr.wait_for(|f| !*f).await;
                     if peer.control.should_base_drop() {
                         record(
                             &self.trace,
@@ -1877,15 +1977,26 @@ impl Host {
         peer_policy: &fnn::simulation::SimulatedPeerPolicy,
     ) -> Result<()> {
         let (mut reader, mut writer) = socket.into_split();
+        let mut frozen_rd = self.frozen.subscribe();
+        let mut frozen_wr = self.frozen.subscribe();
         let read = async {
             let mut deferred = tokio::task::JoinSet::new();
             let mut idle_rx = peer.control.idle_timeout.subscribe();
             loop {
+                if *frozen_rd.borrow() {
+                    self.freeze_pauses.fetch_add(1, Ordering::Relaxed);
+                }
+                let _ = frozen_rd.wait_for(|f| !*f).await;
                 let mut hdr = [0u8; 4];
                 let mut hdr_pos = 0usize;
                 let len = loop {
                     if hdr_pos == 4 {
                         break u32::from_be_bytes(hdr) as usize;
+                    }
+                    if *frozen_rd.borrow() {
+                        self.freeze_pauses.fetch_add(1, Ordering::Relaxed);
+                        let _ = frozen_rd.wait_for(|f| !*f).await;
+                        continue;
                     }
                     let timeout_opt = *idle_rx.borrow_and_update();
                     let sleep = async {
@@ -1897,6 +2008,13 @@ impl Host {
                     };
                     tokio::select! {
                         biased;
+                        res = frozen_rd.changed() => {
+                            if res.is_ok() && *frozen_rd.borrow() {
+                                self.freeze_pauses.fetch_add(1, Ordering::Relaxed);
+                                let _ = frozen_rd.wait_for(|f| !*f).await;
+                            }
+                            continue;
+                        }
                         Some(result) = deferred.join_next(), if !deferred.is_empty() => {
                             result.context("deferred peer frame task failed")??;
                             continue;
@@ -1929,7 +2047,7 @@ impl Host {
                 };
                 if len > MAX_FRAME_SIZE {
                     peer_policy.record_invalid(&peer.key);
-                    if peer.control.allow_malformed_disconnect.get() {
+                    if peer.control.consume_allow_malformed_disconnect() {
                         peer.control
                             .malformed_disconnects
                             .set(peer.control.malformed_disconnects.get() + 1);
@@ -1946,12 +2064,16 @@ impl Host {
                 }
                 let mut bytes = vec![0; len];
                 reader.read_exact(&mut bytes).await?;
+                if *frozen_rd.borrow() {
+                    self.freeze_pauses.fetch_add(1, Ordering::Relaxed);
+                    let _ = frozen_rd.wait_for(|f| !*f).await;
+                }
                 peer.control.fail(TcpFault::Read)?;
                 let message = match FiberMessage::from_molecule_slice(&bytes) {
                     Ok(message) => message,
                     Err(error) => {
                         peer_policy.record_invalid(&peer.key);
-                        if peer.control.allow_malformed_disconnect.get() {
+                        if peer.control.consume_allow_malformed_disconnect() {
                             peer.control
                                 .malformed_disconnects
                                 .set(peer.control.malformed_disconnects.get() + 1);
@@ -2047,8 +2169,14 @@ impl Host {
                         ) => Some(ann.channel_id),
                         _ => None,
                     };
+                    let mut frozen_deferred = self.frozen.subscribe();
+                    let freeze_pauses_deferred = self.freeze_pauses.clone();
                     deferred.spawn_local(async move {
                         tokio::time::sleep(delay).await;
+                        if *frozen_deferred.borrow() {
+                            freeze_pauses_deferred.fetch_add(1, Ordering::Relaxed);
+                            let _ = frozen_deferred.wait_for(|f| !*f).await;
+                        }
                         record(
                             &trace,
                             format_args!(
@@ -2118,9 +2246,70 @@ impl Host {
         let write = async {
             let mut paused = peer.control.paused.subscribe();
             let mut injected = peer.control.injected_notify.subscribe();
+            let mut clogged_rx = peer.control.clogged_until.subscribe();
+            let mut clog_buffer: VecDeque<PeerFrameBytes> = VecDeque::new();
             loop {
+                if *frozen_wr.borrow() {
+                    self.freeze_pauses.fetch_add(1, Ordering::Relaxed);
+                }
+                let _ = frozen_wr.wait_for(|f| !*f).await;
                 paused.wait_for(|paused| !paused).await?;
                 injected.borrow_and_update();
+                // Directed link gray stall (`clogged_until`): keep TCP alive, pause forwarding
+                // while buffering outbound frames up to `CLOG_QUEUE_LIMIT` (dropping overflow),
+                // and burst queued frames when unclogged. If overflow dropped any frame, reset
+                // the TCP stream cleanly instead of bursting post-drop frames out-of-order.
+                let mut clog_dropped_any = false;
+                loop {
+                    let until_opt = *clogged_rx.borrow_and_update();
+                    let now = turmoil::sim_elapsed().unwrap_or_default();
+                    let Some(until) = until_opt.filter(|&u| now < u) else {
+                        break;
+                    };
+                    let remaining = until.saturating_sub(now);
+                    tokio::select! {
+                        biased;
+                        _ = tokio::time::sleep(remaining) => {
+                            break;
+                        }
+                        res = clogged_rx.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
+                        }
+                        frame = outgoing.recv() => {
+                            let Some(frame) = frame else {
+                                return Ok(());
+                            };
+                            peer.control
+                                .clogged_frames
+                                .set(peer.control.clogged_frames.get().saturating_add(1));
+                            if clog_buffer.len() >= CLOG_QUEUE_LIMIT {
+                                clog_buffer.pop_front();
+                                clog_dropped_any = true;
+                                peer.control
+                                    .clog_dropped_frames
+                                    .set(peer.control.clog_dropped_frames.get().saturating_add(1));
+                                record(
+                                    &self.trace,
+                                    format_args!(
+                                        "{} clog-overflow dropped outbound frame to {} (limit={CLOG_QUEUE_LIMIT})",
+                                        NAMES[self.index], NAMES[peer.index]
+                                    ),
+                                );
+                            }
+                            clog_buffer.push_back(frame);
+                        }
+                    }
+                }
+                if clog_dropped_any {
+                    clog_buffer.clear();
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "simulated link-clog overflow reset",
+                    )
+                    .into());
+                }
                 if let Some(action) = peer.control.pop_wire_action() {
                     match action {
                         InjectedWireAction::SendFrame(message) => {
@@ -2161,22 +2350,35 @@ impl Host {
                         .set(peer.control.injected_sent.get() + 1);
                     continue;
                 }
-                // Observe a newly paused writer or newly queued injected action while waiting for the next frame.
-                let bytes = tokio::select! {
-                    biased;
-                    result = paused.changed() => {
-                        result?;
-                        continue;
-                    }
-                    result = injected.changed() => {
-                        result?;
-                        continue;
-                    }
-                    bytes = outgoing.recv() => {
-                        let Some(bytes) = bytes else {
-                            return Ok(());
-                        };
-                        bytes
+                // Drain any gray-clog burst buffer first before awaiting new outbound frames.
+                let bytes = if let Some(buffered) = clog_buffer.pop_front() {
+                    buffered
+                } else {
+                    // Observe a newly paused writer, newly queued injected action, freeze, or clog while waiting.
+                    tokio::select! {
+                        biased;
+                        result = paused.changed() => {
+                            result?;
+                            continue;
+                        }
+                        result = frozen_wr.changed() => {
+                            result?;
+                            continue;
+                        }
+                        result = clogged_rx.changed() => {
+                            result?;
+                            continue;
+                        }
+                        result = injected.changed() => {
+                            result?;
+                            continue;
+                        }
+                        bytes = outgoing.recv() => {
+                            let Some(bytes) = bytes else {
+                                return Ok(());
+                            };
+                            bytes
+                        }
                     }
                 };
                 let control = &peer.control;
@@ -2257,6 +2459,22 @@ impl Host {
                     );
                 }
                 for _ in 0..copies {
+                    if let Some((mode, corrupt_seed)) = peer.control.take_corrupt_bytes() {
+                        let mut mutated = bytes.to_vec();
+                        corrupt_wire_payload(&mut mutated, mode, corrupt_seed);
+                        record(
+                            &self.trace,
+                            format_args!(
+                                "{} corrupted outbound wire frame to {} mode={mode:?} len={}",
+                                NAMES[self.index],
+                                NAMES[peer.index],
+                                mutated.len()
+                            ),
+                        );
+                        writer.write_u32(mutated.len() as u32).await?;
+                        writer.write_all(&mutated).await?;
+                        continue;
+                    }
                     if *peer.control.fault.borrow() == Some(TcpFault::MidFrameEof) {
                         peer.control.fault.take();
                         peer.control.hits.borrow_mut().push(TcpFault::MidFrameEof);
@@ -2306,6 +2524,35 @@ impl Host {
                 Ok(())
             }
             result => result,
+        }
+    }
+}
+
+fn corrupt_wire_payload(buf: &mut [u8], mode: CorruptBytesMode, seed: u64) {
+    use rand::Rng as _;
+    if buf.is_empty() {
+        return;
+    }
+    let mut prng = crate::prng::SimPrng::from_seed(seed).fork("wire_corrupt");
+    match mode {
+        CorruptBytesMode::BitFlip => {
+            // Flip bits in the first 4 bytes (molecule union/header tag) AND a random body byte
+            // so deserialization reliably rejects the corrupted frame as malformed.
+            let hdr_idx = prng.random_range(0..buf.len().min(4));
+            buf[hdr_idx] ^= 0xFF;
+            if buf.len() > 4 {
+                let body_idx = prng.random_range(4..buf.len());
+                buf[body_idx] ^= 1u8 << (prng.below_u64(8) as u8);
+            }
+        }
+        CorruptBytesMode::ZeroSlice => {
+            let len = (buf.len() / 2).clamp(1, 32).min(buf.len());
+            buf[..len].fill(0x00);
+        }
+        CorruptBytesMode::Shuffle => {
+            prng.shuffle(buf);
+            // Guarantee at least one header byte is invalidated even for uniform buffers.
+            buf[0] = buf[0].wrapping_add(0xA5);
         }
     }
 }

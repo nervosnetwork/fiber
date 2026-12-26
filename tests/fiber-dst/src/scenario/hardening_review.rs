@@ -2614,6 +2614,7 @@ impl Driver {
 
         // Restore the original channel state and wait for the public mesh to reestablish.
         // Cold hosted tenant channels can remain offline until tenant activation.
+        self.runtime.invalidate_shadow_channel(node, &stale_ch_id);
         reopened_store.insert_channel_actor_state(orig_ch);
         reopened_store.remove_payment_hold_tlc(&payment_hash, &stale_ch_id, synth_tlc_id);
         drop(reopened_store);

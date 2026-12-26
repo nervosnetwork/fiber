@@ -16,7 +16,7 @@ use fnn::fiber::{
     PaymentStatus,
 };
 use fnn::invoice::{CkbInvoiceStatus, InvoiceStore};
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::Rng;
 
 use crate::oracle::{
     ConsistencyOracle, Endpoint, HoldDeadlinePreservationOracle, LivenessOracle,
@@ -47,7 +47,7 @@ pub(crate) fn select_boundaries(seed: u64, total: u64, limit: usize) -> Vec<u64>
     if limit >= 2 {
         selected.insert(total);
     }
-    let mut rng = StdRng::seed_from_u64(seed ^ 0x5752_4954_4542_4E44);
+    let mut rng = crate::prng::SimPrng::from_seed(seed).fork("write_boundary_select");
     while selected.len() < limit {
         selected.insert(rng.random_range(1..=total));
     }
@@ -55,9 +55,9 @@ pub(crate) fn select_boundaries(seed: u64, total: u64, limit: usize) -> Vec<u64>
 }
 
 fn deterministic_payment_material(seed: u64, tag: u64) -> (Hash256, Hash256, u128) {
-    let mut rng = StdRng::seed_from_u64(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ tag);
-    let mut preimage_bytes = [0u8; 32];
-    rng.fill(&mut preimage_bytes);
+    let mut rng = crate::prng::SimPrng::from_seed(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ tag)
+        .fork("write_boundary_pay");
+    let preimage_bytes = rng.random_array::<32>();
     let preimage = Hash256::from(preimage_bytes);
     let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
     let jitter = u128::from(rng.random_range(1u64..=50));
@@ -108,6 +108,12 @@ impl Driver {
                 Ok((received && has_hold && committed).then_some(()))
             },
         )?;
+        // Capture a byte-level snapshot of Node 1's populated SQLite DB (containing the live
+        // channel + active received hold TLC) for `migration_write_boundary_sweep` so the
+        // `mig_20261121_payment_hash_index` crash sweep genuinely backfills non-empty index rows.
+        let populated_hold_snapshot = self.runtime.disks[1]
+            .snapshot_disk()
+            .map_err(|e| anyhow!("snapshot populated node 1 disk for migration sweep: {e}"))?;
         let mut settle_reply = self.runtime.request(1, |reply| {
             FiberActorCommand::SettleInvoice(base_hash, base_preimage, reply)
         })?;
@@ -158,7 +164,7 @@ impl Driver {
         }
 
         // 3. Seeded exact Nth-write TornWrite probe to exercise arm_fail_on_write end-to-end.
-        let mut rng = StdRng::seed_from_u64(seed ^ 0x544F_524E_5752_4954);
+        let mut rng = crate::prng::SimPrng::from_seed(seed).fork("write_boundary_torn");
         let write_k = rng.random_range(1..=baseline_writes);
         let torn_hit = self
             .run_single_write_boundary_probe(
@@ -181,10 +187,39 @@ impl Driver {
             "write-boundary sweep must trigger at least one deterministic boundary crash"
         );
         self.coverage.hit("write_boundary_sweep_completed");
+        self.migration_write_boundary_sweep(seed, &populated_hold_snapshot)?;
         self.probe(&ch)?;
         self.runtime.note(format_args!(
             "write_boundary sweep passed: sync_boundaries={} crashed_boundaries={crashed_boundaries}",
             sync_boundaries.len()
+        ));
+        Ok(())
+    }
+
+    /// Deterministically crash `open_store_with_migration` at every `xSync` boundary during a
+    /// real schema migration (`20261113000001` -> `LATEST_DB_VERSION` backfilling payment-hash
+    /// indexes on a populated channel+hold-TLC database), apply reordered pre-fsync dirty-page
+    /// power loss, reopen cleanly, and assert all 28-prefix store invariants + payment-hash index
+    /// consistency.
+    pub(super) fn migration_write_boundary_sweep(
+        &mut self,
+        seed: u64,
+        populated_snapshot: &crate::sqlite_vfs::DiskSnapshot,
+    ) -> Result<()> {
+        let dir = self.runtime.storage_root.join("migration-write-boundary");
+        let (crashed, backfilled_rows) =
+            run_migration_write_boundary_sweep_in(&dir, seed, Some(populated_snapshot))?;
+        ensure!(
+            crashed >= 1,
+            "migration_write_boundary_sweep must trigger at least one deterministic xSync crash"
+        );
+        ensure!(
+            backfilled_rows >= 1,
+            "migration_write_boundary_sweep must backfill >=1 payment-hash index row on populated DB"
+        );
+        self.coverage.hit("migration_write_boundary_sweep_completed");
+        self.runtime.note(format_args!(
+            "migration_write_boundary_sweep passed: crashed_boundaries={crashed} backfilled_rows={backfilled_rows}"
         ));
         Ok(())
     }
@@ -382,9 +417,154 @@ enum BoundaryArm {
     Write { nth: u64, fault: DiskFault },
 }
 
+/// Standalone deterministic write-boundary crash sweep over real `open_store_with_migration(...)`
+/// from `20261113000001` -> `LATEST_DB_VERSION`, reusable by both live scenarios (with a populated
+/// channel/hold-TLC `DiskSnapshot`) and unit tests. Runs inside `allow_faults_for_standalone_disk`
+/// so an enclosing `Harness`'s `DriverFaultGuard` never suppresses its VFS faults/counters.
+pub(crate) fn run_migration_write_boundary_sweep_in(
+    dir: &std::path::Path,
+    seed: u64,
+    populated_snapshot: Option<&crate::sqlite_vfs::DiskSnapshot>,
+) -> Result<(u64, usize)> {
+    use fiber_store::migration::{LATEST_DB_VERSION, MIGRATION_VERSION_KEY};
+    use fiber_store::StorageBackend as _;
+    use fnn::fiber_types::schema::{
+        CHANNEL_PAYMENT_HASHES_PREFIX, PAYMENT_HASH_CHANNEL_ID_PREFIX,
+    };
+    use fnn::simulation;
+    use fnn::store::open_store_with_migration;
+
+    crate::sqlite_vfs::allow_faults_for_standalone_disk(|| {
+        let disk = crate::sqlite_vfs::SimulatedDisk::new_in_memory(dir)
+            .map_err(|e| anyhow!("init migration sweep disk: {e}"))?;
+        if let Some(snap) = populated_snapshot {
+            let rebased = snap
+                .rebased_to(dir)
+                .map_err(|e| anyhow!("rebase populated migration snapshot: {e}"))?;
+            disk.restore_disk_snapshot(&rebased)
+                .map_err(|e| anyhow!("restore populated migration snapshot: {e}"))?;
+        }
+        {
+            // Downgrade DB version to `20261113000001` and strip payment-hash indexes so
+            // `mig_20261121_payment_hash_index` performs real index backfill writes.
+            let store = open_store_with_migration(
+                dir,
+                true,
+                0,
+                Box::new(|_| true),
+                Box::new(|_| {}),
+            )
+            .map_err(|e| anyhow!("seed migration baseline store: {e}"))?;
+            store.put(MIGRATION_VERSION_KEY, b"20261113000001");
+            for prefix in [PAYMENT_HASH_CHANNEL_ID_PREFIX, CHANNEL_PAYMENT_HASHES_PREFIX] {
+                let keys: Vec<Vec<u8>> = store
+                    .prefix_iterator(vec![prefix])
+                    .map(|(k, _)| k.to_vec())
+                    .collect();
+                for key in keys {
+                    store.delete(key);
+                }
+            }
+        }
+        let pre_mig_snapshot = disk
+            .snapshot_disk()
+            .map_err(|e| anyhow!("snapshot pre-migration disk: {e}"))?;
+
+        // 1. Clean baseline migration to measure exact `xSync` count M and backfilled row count.
+        disk.reset_counters();
+        let baseline_backfilled = {
+            let migrated = open_store_with_migration(
+                dir,
+                true,
+                0,
+                Box::new(|_| true),
+                Box::new(|_| {}),
+            )
+            .map_err(|e| anyhow!("baseline migration failed: {e}"))?;
+            ensure!(
+                migrated.get(MIGRATION_VERSION_KEY).as_deref()
+                    == Some(LATEST_DB_VERSION.as_bytes()),
+                "baseline migration did not reach LATEST_DB_VERSION"
+            );
+            simulation::verify_all_store_invariants(&migrated)
+                .map_err(|e| anyhow!("baseline migration violated store invariants: {e}"))?;
+            simulation::verify_payment_hash_index(&migrated)
+                .map_err(|e| anyhow!("baseline migration violated payment-hash index: {e}"))?;
+            migrated
+                .prefix_iterator(vec![PAYMENT_HASH_CHANNEL_ID_PREFIX])
+                .count()
+        };
+        let total_syncs = disk.sync_count();
+        ensure!(
+            total_syncs >= 1,
+            "expected >=1 xSync during real migration, observed {total_syncs}"
+        );
+
+        // 2. Crash at each selected `xSync` boundary (1..=min(M, 16)), apply reordered dirty power
+        //    loss, reopen cleanly, and verify idempotent completion + all 28-prefix invariants.
+        let boundaries = select_boundaries(seed ^ 0x4D49_4753, total_syncs, 16);
+        let mut crashed = 0u64;
+        for &k in &boundaries {
+            disk.clear();
+            disk.restore_disk_snapshot(&pre_mig_snapshot)
+                .map_err(|e| anyhow!("restore pre-migration snapshot for k={k}: {e}"))?;
+            disk.reset_counters();
+            disk.arm_fail_on_sync(k, DiskFault::SyncIo);
+
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                open_store_with_migration(dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
+            }));
+            let hit = disk.hit().is_some();
+            if hit {
+                crashed += 1;
+            }
+            let _ = disk.begin_power_loss();
+            drop(attempt);
+            let _ = disk.complete_power_loss_reordered(seed ^ k);
+            disk.clear();
+
+            let recovered = open_store_with_migration(
+                dir,
+                true,
+                0,
+                Box::new(|_| true),
+                Box::new(|_| {}),
+            )
+            .map_err(|e| anyhow!("post-crash migration recovery failed at k={k}: {e}"))?;
+            ensure!(
+                recovered.get(MIGRATION_VERSION_KEY).as_deref()
+                    == Some(LATEST_DB_VERSION.as_bytes()),
+                "post-crash migration recovery at k={k} did not reach LATEST_DB_VERSION"
+            );
+            simulation::verify_all_store_invariants(&recovered).map_err(|e| {
+                anyhow!("post-crash migration at k={k} violated store invariants: {e}")
+            })?;
+            simulation::verify_payment_hash_index(&recovered).map_err(|e| {
+                anyhow!("post-crash migration at k={k} violated payment-hash index: {e}")
+            })?;
+            let recovered_rows = recovered
+                .prefix_iterator(vec![PAYMENT_HASH_CHANNEL_ID_PREFIX])
+                .count();
+            ensure!(
+                recovered_rows == baseline_backfilled,
+                "post-crash migration at k={k} backfilled {recovered_rows} != baseline {baseline_backfilled}"
+            );
+        }
+        Ok((crashed, baseline_backfilled))
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::select_boundaries;
+    use super::{run_migration_write_boundary_sweep_in, select_boundaries};
+
+    #[test]
+    fn migration_write_boundary_sweep_survives_every_xsync_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let (crashed, _backfilled) =
+            run_migration_write_boundary_sweep_in(dir.path(), 777, None).unwrap();
+        assert!(crashed >= 1);
+    }
 
     #[test]
     fn select_boundaries_is_exhaustive_when_within_limit_and_deterministic_when_sampled() {

@@ -4714,6 +4714,7 @@ impl Driver {
                     }
                 }
                 self.runtime.invalidate_pre_crash_recovery_expectation(a);
+                self.runtime.invalidate_shadow_channel(a, &stale_ch);
                 self.runtime.restart(a);
                 self.until("stale node A restarted and linked to B", |s| {
                     Ok((s.runtime.node_available(a) && s.runtime.link(a, b)).then_some(()))

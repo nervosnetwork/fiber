@@ -69,6 +69,10 @@ pub(crate) struct Harness {
     pub(crate) secrets: Vec<(String, String)>,
     pub(crate) step_count: u64,
     pub(crate) max_message_latency: Duration,
+    pub(crate) node_frozen: Vec<tokio::sync::watch::Sender<bool>>,
+    pub(crate) node_freeze_pauses: Vec<Arc<std::sync::atomic::AtomicU64>>,
+    pub(crate) shadow: RefCell<crate::oracle::ShadowModel>,
+    last_shadow_batches: RefCell<Vec<u64>>,
     partitioned_links: BTreeMap<(usize, usize), usize>,
     partitioned_towers: RefCell<BTreeMap<(usize, bool), usize>>,
     // A fixture can take ownership of peer advertisement delivery.
@@ -201,6 +205,12 @@ impl Harness {
             (0..wallet_count).map(|_| WalletSlot::default()).collect(),
         ));
         let mut disks = Vec::with_capacity(count);
+        let node_frozen: Vec<_> = (0..count)
+            .map(|_| tokio::sync::watch::Sender::new(false))
+            .collect();
+        let node_freeze_pauses: Vec<_> = (0..count)
+            .map(|_| Arc::new(std::sync::atomic::AtomicU64::new(0)))
+            .collect();
         let mut secrets: Vec<(String, String)> = Vec::new();
         let mut wallet_dirs: Vec<PathBuf> = Vec::new();
         let mut wallet_lock_hashes: Vec<[u8; 32]> = Vec::new();
@@ -263,6 +273,8 @@ impl Harness {
                 diversify_node_config,
                 fiber_overrides,
                 lsp: lsp_cfg,
+                frozen: node_frozen[index].clone(),
+                freeze_pauses: node_freeze_pauses[index].clone(),
             };
             world.host(NAMES[index], move || {
                 let host = host.clone();
@@ -380,6 +392,10 @@ impl Harness {
             secrets,
             step_count: 0,
             max_message_latency: max_lat,
+            node_frozen,
+            node_freeze_pauses,
+            shadow: RefCell::new(crate::oracle::ShadowModel::default()),
+            last_shadow_batches: RefCell::new(vec![0; count]),
             partitioned_links: BTreeMap::new(),
             partitioned_towers: RefCell::new(BTreeMap::new()),
             captured_gossip: None,
@@ -542,6 +558,97 @@ impl Harness {
             crate::oracle::HoldDeadlinePreservationOracle::audit(self)?;
         }
         self.audit_midrun_storage_and_recovery()?;
+        self.audit_shadow_model_incremental()?;
+        Ok(())
+    }
+
+    /// Freeze or unfreeze `node` (`SIGSTOP`/GC/VM live-migration analog): pauses peer/gossip
+    /// frame delivery and watchtower event forwarding WITHOUT closing TCP connections while
+    /// virtual time and CKB block height continue advancing.
+    pub(crate) fn set_node_frozen(&mut self, node: usize, frozen: bool) {
+        if let Some(tx) = self.node_frozen.get(node) {
+            tx.send_replace(frozen);
+            self.note(format_args!(
+                "{} {}",
+                if frozen { "freeze" } else { "unfreeze" },
+                NAMES[node]
+            ));
+        }
+    }
+
+    /// Whether `node` is currently frozen via [`Self::set_node_frozen`].
+    #[allow(dead_code)]
+    pub(crate) fn is_node_frozen(&self, node: usize) -> bool {
+        self.node_frozen
+            .get(node)
+            .is_some_and(|tx| *tx.borrow())
+    }
+
+    /// Forget tracked online [`crate::oracle::ShadowModel`] state for `(node, channel_id)` when a
+    /// probe intentionally injects an offline `Stale` or synthetic `Closed` mutation.
+    pub(crate) fn invalidate_shadow_channel(&self, node: usize, channel_id: &Hash256) {
+        self.shadow.borrow_mut().invalidate_channel(node, channel_id);
+    }
+
+    /// Forget tracked online [`crate::oracle::ShadowModel`] invoice state for `(node, hash)` when
+    /// a probe intentionally resets an invoice status in SQLite to simulate a pre-transition crash.
+    pub(crate) fn invalidate_shadow_invoice(&self, node: usize, payment_hash: &Hash256) {
+        self.shadow
+            .borrow_mut()
+            .invalidate_invoice(node, payment_hash);
+    }
+
+    /// Forget all tracked online [`crate::oracle::ShadowModel`] state for `node` when a probe
+    /// intentionally rolls back `node`'s disk via `restore_disk_snapshot`.
+    pub(crate) fn invalidate_shadow_node(&self, node: usize) {
+        self.shadow.borrow_mut().invalidate_node(node);
+    }
+
+    /// Incrementally audit the global online [`crate::oracle::ShadowModel`] whenever a live node
+    /// commits new SQLite batches (every 64 steps; individual `channel()` / `payment_status()`
+    /// reads are already audited live on every call), catching transient illegal `ChannelState`,
+    /// `PaymentStatus`, and `CkbInvoiceStatus` regressions before they can self-heal.
+    fn audit_shadow_model_incremental(&self) -> Result<()> {
+        if let Some(err) = self.shadow.borrow().first_violation() {
+            anyhow::bail!("{err}");
+        }
+        if !self.step_count.is_multiple_of(64) {
+            return Ok(());
+        }
+        let _fault_guard = crate::sqlite_vfs::DriverFaultGuard::new();
+        let mut last_batches = self.last_shadow_batches.borrow_mut();
+        let mut shadow = self.shadow.borrow_mut();
+        for node in 0..self.peers.len() {
+            if !self.node_available(node) || self.disks[node].fatal_hit().is_some() {
+                continue;
+            }
+            let batches = self.disks[node].batch_commits();
+            if batches == last_batches[node] {
+                continue;
+            }
+            last_batches[node] = batches;
+            if let Ok(store) = self.store(node) {
+                shadow.audit_store(node, &store)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Force an immediate full audit of all available nodes against the online `ShadowModel`.
+    pub(crate) fn audit_shadow_model_now(&self) -> Result<()> {
+        if let Some(err) = self.shadow.borrow().first_violation() {
+            anyhow::bail!("{err}");
+        }
+        let _fault_guard = crate::sqlite_vfs::DriverFaultGuard::new();
+        let mut shadow = self.shadow.borrow_mut();
+        for node in 0..self.peers.len() {
+            if !self.node_available(node) || self.disks[node].fatal_hit().is_some() {
+                continue;
+            }
+            if let Ok(store) = self.store(node) {
+                shadow.audit_store(node, &store)?;
+            }
+        }
         Ok(())
     }
 
@@ -823,6 +930,10 @@ impl Harness {
         // V2 deserialization verifies persisted signing state. Only repeat that work
         // when SQLite shows a new record.
         let state = Rc::new(records.decode());
+        let _ = self
+            .shadow
+            .borrow_mut()
+            .observe_channel(node, *channel, state.state);
         snapshots.insert(
             key,
             ChannelSnapshot {
@@ -885,12 +996,20 @@ impl Harness {
             return None;
         }
         let node = nodes[from].node.as_ref()?;
-        node.store
+        let status = node
+            .store
             .get_payment_session(hash)
-            .map(|session| session.effective_status(&node.store))
+            .map(|session| session.effective_status(&node.store));
+        if let Some(st) = status {
+            let _ = self.shadow.borrow_mut().observe_payment(from, hash, st);
+        }
+        status
     }
 
     pub(crate) fn crash(&mut self, node: usize) {
+        if let Some(tx) = self.node_frozen.get(node) {
+            tx.send_replace(false);
+        }
         self.note(format_args!("crash {}", NAMES[node]));
         // Snapshot active hold-TLC deadlines and clean-crash logical digest before tearing down
         // the node so `HoldDeadlinePreservationOracle` and `RecoveryEquivalenceChecker` can verify

@@ -255,6 +255,7 @@ impl Driver {
         // Reset invoice status back to Open (crash before Open -> Received transition).
         store1.update_invoice_status(&payment_hash, CkbInvoiceStatus::Open)?;
         drop(store1);
+        self.runtime.invalidate_shadow_invoice(1, &payment_hash);
 
         // Crash and restart Node 1. On first restart, startup recovery must ignore the queued-fail
         // competitor and recover ch_winner's valid committed TLC into payment_hold_tlcs.
@@ -395,6 +396,7 @@ impl Driver {
         );
         // Restore the synthetic DB-only Closed(UNCOOPERATIVE_LOCAL) mutation so global
         // OnChainConservationOracle sees consistent on-disk vs on-chain UTXO state.
+        self.runtime.invalidate_shadow_channel(1, &ch);
         self.runtime.store(1)?.insert_channel_actor_state(orig_state);
         self.runtime
             .note("Probe StoppedChannelHoldExpiryLoop passed");

@@ -1607,6 +1607,8 @@ impl Driver {
                     udt_breach_pair.1,
                 )?;
             }
+            self.run_storage_corruption_fail_closed_probe(seed)?;
+            self.run_partial_core_liveness_phase(seed, topology, &edges)?;
         }
         // Pillar 4 Global Oracles: Failed-Op Atomicity + Resource & Lifecycle invariants.
         crate::oracle::FailedOpAtomicityOracle::audit(&self.runtime, &self.coverage)?;
@@ -1712,6 +1714,463 @@ impl Driver {
                 recovery.len()
             ));
         }
+        Ok(())
+    }
+
+    /// Exercise `SilentBitrot`, `PhantomWrite`, and `MisdirectPage` against a real migrated
+    /// Fiber SQLite store backed by `SimulatedDisk`, asserting deterministic fail-closed /
+    /// integrity detection (on separate fresh connections so page cache never masks bitrot),
+    /// real lost-write verification, and clean `DiskSnapshot` restoration. Runs inside
+    /// `allow_faults_for_standalone_disk` so the live `Harness`'s `DriverFaultGuard` never
+    /// suppresses faults on this isolated scratch disk.
+    fn run_storage_corruption_fail_closed_probe(&mut self, seed: u64) -> Result<()> {
+        use crate::sqlite_vfs::{allow_faults_for_standalone_disk, DiskFault, SimulatedDisk};
+        use fiber_store::StorageBackend as _;
+        use fnn::store::open_store_with_migration;
+
+        let dir = self
+            .runtime
+            .storage_root
+            .join(format!("storage-corrupt-probe-{seed}"));
+        allow_faults_for_standalone_disk(|| {
+            let disk = SimulatedDisk::new_in_memory(&dir)
+                .map_err(|e| anyhow::anyhow!("storage corruption probe disk: {e}"))?;
+            let mut prng = SimPrng::from_seed(seed).fork("storage_corrupt_probe");
+            let sentinel_val: [u8; 64] = prng.random_array();
+            {
+                let store = open_store_with_migration(
+                    &dir,
+                    true,
+                    0,
+                    Box::new(|_| true),
+                    Box::new(|_| {}),
+                )
+                .map_err(|e| anyhow::anyhow!("storage corruption probe open: {e}"))?;
+                for i in 0..16u8 {
+                    store.put([0xE0, i], sentinel_val);
+                }
+            }
+            let clean_snap = disk
+                .snapshot_disk()
+                .map_err(|e| anyhow::anyhow!("storage corruption probe snapshot: {e}"))?;
+            ensure!(
+                clean_snap.file_count() >= 1,
+                "storage corruption probe snapshot captured 0 files"
+            );
+            let db_path = dir.join("data.sqlite");
+
+            // 1. SilentBitrot: deterministic persistent 1-bit flip on xRead verified across TWO
+            //    separate fresh connections (bypassing SQLite page cache), asserting fail-closed
+            //    corruption detection (never silently passing as `ok`).
+            disk.arm(DiskFault::SilentBitrot);
+            let check_fresh = || -> std::result::Result<String, String> {
+                let conn = crate::sqlite_vfs::open_readonly_connection(&db_path)
+                    .map_err(|e| e.to_string())?;
+                conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())
+            };
+            let r1 = check_fresh();
+            let r2 = check_fresh();
+            ensure!(
+                disk.hit() == Some(DiskFault::SilentBitrot),
+                "SilentBitrot did not fire on real SQLite read"
+            );
+            ensure!(
+                r1 == r2,
+                "SilentBitrot was not persistent across separate fresh connections: r1={r1:?} r2={r2:?}"
+            );
+            let detected = match &r1 {
+                Err(msg) => {
+                    msg.contains("malformed")
+                        || msg.contains("not a database")
+                        || msg.contains("corrupt")
+                }
+                Ok(status) => status != "ok",
+            };
+            ensure!(
+                detected,
+                "SilentBitrot failed to trigger fail-closed SQLITE_CORRUPT or integrity_check failure: {r1:?}"
+            );
+            disk.clear();
+            disk.restore_disk_snapshot(&clean_snap)
+                .map_err(|e| anyhow::anyhow!("restore after SilentBitrot: {e}"))?;
+
+            // 2. PhantomWrite: silently drops xWrite while returning SQLITE_OK; reopen fresh store
+            //    and prove the phantom key is genuinely absent while durable sentinel survives.
+            {
+                let store = open_store_with_migration(
+                    &dir,
+                    true,
+                    0,
+                    Box::new(|_| true),
+                    Box::new(|_| {}),
+                )
+                .map_err(|e| anyhow::anyhow!("reopen for PhantomWrite: {e}"))?;
+                disk.arm(DiskFault::PhantomWrite);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    store.put([0xE1, 0x01], [0x55; 128]);
+                }));
+                ensure!(
+                    disk.hit() == Some(DiskFault::PhantomWrite),
+                    "PhantomWrite did not fire on real SQLite write"
+                );
+            }
+            disk.clear();
+            {
+                let after_phantom = open_store_with_migration(
+                    &dir,
+                    true,
+                    0,
+                    Box::new(|_| true),
+                    Box::new(|_| {}),
+                );
+                if let Ok(reopened) = after_phantom {
+                    ensure!(
+                        reopened.get([0xE1, 0x01]).is_none(),
+                        "PhantomWrite key unexpectedly persisted after dropped xWrite"
+                    );
+                    ensure!(
+                        reopened.get([0xE0, 7]).as_deref() == Some(sentinel_val.as_slice()),
+                        "PhantomWrite corrupted pre-existing synced sentinel key"
+                    );
+                }
+            }
+            disk.restore_disk_snapshot(&clean_snap)
+                .map_err(|e| anyhow::anyhow!("restore after PhantomWrite: {e}"))?;
+
+            // 3. MisdirectPage: writes page payload to adjacent 4KiB offset; reopen fresh store
+            //    and assert SQLite either fails closed (`SQLITE_CORRUPT`) OR cleanly truncates the
+            //    misdirected WAL frame so the misdirected key never silently commits corrupted.
+            {
+                let store = open_store_with_migration(
+                    &dir,
+                    true,
+                    0,
+                    Box::new(|_| true),
+                    Box::new(|_| {}),
+                )
+                .map_err(|e| anyhow::anyhow!("reopen for MisdirectPage: {e}"))?;
+                disk.arm(DiskFault::MisdirectPage);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    store.put([0xE2, 0x01], [0xAA; 512]);
+                }));
+                ensure!(
+                    disk.hit() == Some(DiskFault::MisdirectPage),
+                    "MisdirectPage did not fire on real SQLite write"
+                );
+            }
+            disk.clear();
+            {
+                match open_store_with_migration(&dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
+                {
+                    Err(_) => {} // Fail-closed on corrupt DB/WAL: valid!
+                    Ok(reopened) => {
+                        let key_absent = reopened.get([0xE2, 0x01]).is_none();
+                        let integrity = crate::sqlite_vfs::open_readonly_connection(&db_path)
+                            .and_then(|c| {
+                                c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+                            });
+                        let corrupt_detected = match integrity {
+                            Err(_) => true,
+                            Ok(ref s) => s != "ok",
+                        };
+                        ensure!(
+                            key_absent || corrupt_detected,
+                            "MisdirectPage neither failed closed nor truncated misdirected write"
+                        );
+                    }
+                }
+            }
+            disk.restore_disk_snapshot(&clean_snap)
+                .map_err(|e| anyhow::anyhow!("restore after MisdirectPage: {e}"))?;
+
+            let verified = open_store_with_migration(
+                &dir,
+                true,
+                0,
+                Box::new(|_| true),
+                Box::new(|_| {}),
+            )
+            .map_err(|e| anyhow::anyhow!("verify restored store: {e}"))?;
+            ensure!(
+                verified.get([0xE0, 7]).as_deref() == Some(sentinel_val.as_slice()),
+                "DiskSnapshot restoration lost committed sentinel key"
+            );
+            Ok(())
+        })?;
+        self.coverage.hit("swarm_storage_corruption_fail_closed");
+        Ok(())
+    }
+
+    /// `Safety -> Partial-Core Liveness` phase: select a connected core subgraph `CoreMask` and
+    /// keep one non-core node permanently crashed OR permanently partitioned while verifying that
+    /// (1) core-to-core payments still succeed inside `CoreMask`, (2) a core channel touching the
+    /// dead/partitioned non-core peer force-closes and settles on-chain without blocking, and
+    /// (3) `PartialCoreLivenessOracle` distinguishes expected non-core pending reasons from fatal
+    /// core blockers.
+    fn run_partial_core_liveness_phase(
+        &mut self,
+        seed: u64,
+        topology: &Topology,
+        _edges: &[Edge],
+    ) -> Result<()> {
+        use crate::oracle::{CoreMask, PartialCoreLivenessOracle};
+        use crate::scenario::faults::Fault;
+        use fnn::invoice::InvoiceStore as _;
+
+        if topology.nodes < 4 || self.runtime.watchtowers.is_none() {
+            return Ok(());
+        }
+        let mut prng = SimPrng::from_seed(seed).fork("partial_core_liveness");
+        // Find a non-LSP victim node whose removal keeps the remaining `core_nodes` connected.
+        let mut candidates: Vec<(usize, usize)> = Vec::new();
+        for victim in 0..topology.nodes {
+            if self.runtime.lsp_node == Some(victim) || !self.runtime.node_available(victim) {
+                continue;
+            }
+            let remaining: BTreeSet<usize> = (0..topology.nodes)
+                .filter(|&n| n != victim && self.runtime.node_available(n))
+                .collect();
+            if remaining.len() < 3 {
+                continue;
+            }
+            let start = *remaining.iter().next().expect("non-empty core");
+            let mut visited = BTreeSet::new();
+            let mut queue = std::collections::VecDeque::new();
+            visited.insert(start);
+            queue.push_back(start);
+            while let Some(cur) = queue.pop_front() {
+                for &(u, v) in &topology.links {
+                    let next = if u == cur {
+                        v
+                    } else if v == cur {
+                        u
+                    } else {
+                        continue;
+                    };
+                    if remaining.contains(&next) && !visited.contains(&next) {
+                        visited.insert(next);
+                        queue.push_back(next);
+                    }
+                }
+            }
+            if visited.len() != remaining.len() {
+                continue;
+            }
+            if let Some(core_peer) = topology.links.iter().find_map(|&(u, v)| {
+                if u == victim && remaining.contains(&v) && self.runtime.link(v, victim) {
+                    Some(v)
+                } else if v == victim && remaining.contains(&u) && self.runtime.link(u, victim) {
+                    Some(u)
+                } else {
+                    None
+                }
+            }) {
+                candidates.push((victim, core_peer));
+            }
+        }
+        let Some(&(victim, core_peer)) = candidates
+            .get(if candidates.is_empty() {
+                0
+            } else {
+                prng.random_range(0..candidates.len())
+            })
+        else {
+            return Ok(());
+        };
+        let core_nodes: BTreeSet<usize> = (0..topology.nodes)
+            .filter(|&n| n != victim && self.runtime.node_available(n))
+            .collect();
+        // Pick a connected core-to-core edge for the liveness payment inside `CoreMask`.
+        let Some((pay_from, pay_to)) = topology.links.iter().copied().find(|&(u, v)| {
+            core_nodes.contains(&u) && core_nodes.contains(&v) && self.runtime.link(u, v)
+        }) else {
+            return Ok(());
+        };
+
+        // Open a fresh channel `(core_peer, victim)` and a fresh core channel `(pay_from, pay_to)`
+        // before permanently killing or partitioning `victim`.
+        let victim_edge = self.public_edge(core_peer, victim, FUNDING_AMOUNT / 2, 0)?;
+        let victim_ch = victim_edge.channel;
+        let victim_funding_tx = victim_edge.funding_tx;
+        let core_edge = self.public_edge(pay_from, pay_to, FUNDING_AMOUNT / 2, 0)?;
+        let core_ch = core_edge.channel;
+        let core_funding_op = self
+            .runtime
+            .channel(pay_from, &core_ch)
+            .and_then(|st| st.get_funding_transaction_outpoint())
+            .context("partial-core liveness missing core funding outpoint")?;
+        self.start_watchtowers([core_peer, victim])?;
+        self.drain_external_watchtowers()?;
+
+        // Keep `victim` permanently dead (50%) or permanently partitioned (50%) throughout the
+        // partial-core liveness verification phase.
+        let keep_dead = prng.random_ratio(1, 2);
+        let mut mask = CoreMask {
+            core_nodes: core_nodes.clone(),
+            dead_non_core: BTreeSet::new(),
+            partitioned_non_core: BTreeSet::new(),
+        };
+        let mut victim_partitions = Vec::new();
+        let victim_crash = if keep_dead {
+            mask.dead_non_core.insert(victim);
+            Some(Fault::Crash(victim).inject(&mut self.runtime)?)
+        } else {
+            mask.partitioned_non_core.insert(victim);
+            for &(u, v) in &topology.links {
+                if u == victim || v == victim {
+                    let peer = if u == victim { v } else { u };
+                    victim_partitions.push(
+                        Fault::Partition {
+                            from: victim,
+                            to: peer,
+                            one_way: false,
+                        }
+                        .inject(&mut self.runtime)?,
+                    );
+                }
+            }
+            None
+        };
+        for _ in 0..4 {
+            self.step()?;
+        }
+
+        // 1. Force-close `(core_peer, victim)` from `core_peer` while `victim` remains permanently
+        //    offline/partitioned and verify `core_peer` settles on-chain cleanly.
+        let mut fc_reply = self.runtime.request(core_peer, |reply| {
+            FiberActorCommand::ControlFiberChannel(fnn::fiber::channel::ChannelCommandWithId {
+                channel_id: victim_ch,
+                command: fnn::fiber::channel::ChannelCommand::Shutdown(
+                    fnn::fiber::channel::ShutdownCommand {
+                        close_script: None,
+                        fee_rate: None,
+                        force: true,
+                    },
+                    reply,
+                ),
+            })
+        })?;
+        self.until("partial-core force-close accepted", |_| {
+            crate::scenario::receive(&mut fc_reply)?
+                .transpose()
+                .map_err(|e| anyhow::anyhow!("partial-core force-close: {e}"))
+        })?;
+        let commitment = self.until("partial-core commitment confirmed on-chain", |s| {
+            Ok(s.runtime.chain.funding_spend(victim_funding_tx))
+        })?;
+        // Drive ONLY `core_peer`'s watchtower + chain scan while `victim` stays permanently
+        // dead or partitioned.
+        self.scan_onchain([core_peer])?;
+        self.until(
+            "partial-core force-close settles on core_peer while victim stays down",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(25) {
+                    s.scan_onchain([core_peer])?;
+                }
+                let settled = s.runtime.chain.commitment_settled(commitment);
+                let core_closed = s.runtime.channel(core_peer, &victim_ch).is_some_and(|st| {
+                    st.is_closed() && !st.is_waiting_onchain_settlement()
+                });
+                Ok((settled && core_closed).then_some(()))
+            },
+        )?;
+
+        // 2. Execute a live payment inside `CoreMask` (`pay_from -> pay_to`) while `victim` is
+        //    still permanently dead/partitioned.
+        let core_preimage = Hash256::from(prng.random_array::<32>());
+        let core_pay_hash: Hash256 =
+            fnn::fiber::HashAlgorithm::CkbHash.hash(core_preimage).into();
+        let core_amount = 100_000u128;
+        let core_inv = self.create_public_hold_invoice(pay_to, core_amount, core_pay_hash)?;
+        self.send_direct_routed_payment(
+            pay_from,
+            pay_to,
+            core_funding_op,
+            core_inv,
+            core_amount,
+            core_pay_hash,
+        )?;
+        self.until("partial-core payment Received on core payee", |s| {
+            Ok((s.runtime.store(pay_to)?.get_invoice_status(&core_pay_hash)
+                == Some(fnn::invoice::CkbInvoiceStatus::Received))
+            .then_some(()))
+        })?;
+        let mut settle_rx = self.runtime.request(pay_to, |reply| {
+            FiberActorCommand::SettleInvoice(core_pay_hash, core_preimage, reply)
+        })?;
+        self.until("partial-core payment settled", |_| {
+            crate::scenario::receive(&mut settle_rx)?
+                .transpose()
+                .map_err(|e| anyhow::anyhow!("partial-core settle: {e:?}"))
+        })?;
+        self.until("partial-core payment reaches Success and core_ch drains", |s| {
+            let paid = s.runtime.payment_status(pay_from, core_pay_hash)
+                == Some(fnn::fiber::PaymentStatus::Success);
+            let drained = [pay_from, pay_to].into_iter().all(|n| {
+                s.runtime.channel(n, &core_ch).is_some_and(|st| {
+                    !st.tlc_state.waiting_ack && !st.any_tlc_pending() && !st.reestablishing
+                })
+            });
+            Ok((paid && drained).then_some(()))
+        })?;
+
+        // 3. Assert `PartialCoreLivenessOracle` reports ZERO fatal core blockers while cleanly
+        //    classifying any remaining channels touching `victim` as expected non-core pending.
+        let non_core_pending = PartialCoreLivenessOracle::assert_core_liveness(
+            &self.runtime,
+            &mask,
+            &[(pay_from, core_pay_hash)],
+            &[(core_peer, victim_ch)],
+        )?;
+        self.runtime.note(format_args!(
+            "partial-core liveness verified: core={} victim={} keep_dead={keep_dead} expected_non_core_pending={}",
+            mask.core_nodes.len(),
+            NAMES[victim],
+            non_core_pending.len(),
+        ));
+        self.coverage.hit("swarm_partial_core_liveness_verified");
+
+        // 4. Restore `victim` so global post-run full-mesh consistency & liveness oracles converge.
+        if let Some(crash) = victim_crash {
+            crash.heal(&mut self.runtime);
+        }
+        for part in victim_partitions {
+            part.heal(&mut self.runtime);
+        }
+        self.until("partial-core victim restored online", |s| {
+            Ok((s.runtime.node_available(victim) && s.runtime.link(core_peer, victim))
+                .then_some(()))
+        })?;
+        if keep_dead {
+            self.start_watchtowers([victim, core_peer])?;
+        }
+        self.scan_onchain([victim])?;
+        self.until("partial-core victim observes settled force-close", |s| {
+            if s.runtime.elapsed().as_millis().is_multiple_of(25) {
+                s.scan_onchain([victim])?;
+            }
+            let settled_close = s
+                .runtime
+                .channel(victim, &victim_ch)
+                .is_some_and(|st| st.is_closed() && !st.is_waiting_onchain_settlement());
+            let no_reestablishing = (0..topology.nodes).all(|n| {
+                !s.runtime.node_available(n)
+                    || s.runtime.store(n).is_ok_and(|store| {
+                        use fnn::fiber::channel::ChannelActorStateStore as _;
+                        !store.get_all_channel_states().into_iter().any(|st| {
+                            !st.is_closed()
+                                && st.reestablishing
+                                && s.runtime
+                                    .peers
+                                    .iter()
+                                    .position(|pk| *pk == st.remote_pubkey)
+                                    .is_some_and(|peer| s.runtime.node_available(peer))
+                        })
+                    })
+            });
+            Ok((settled_close && no_reestablishing).then_some(()))
+        })?;
         Ok(())
     }
 

@@ -253,7 +253,7 @@ impl ErrorOracle {
     /// class actually fired during the run (`disk_fault_mask` from `Disk::hit_fault_mask()`).
     pub(crate) fn check(
         &self,
-        disk_fault_mask: u8,
+        disk_fault_mask: u16,
         coverage: &CoverageTracker,
     ) -> Result<()> {
         use crate::sqlite_vfs::DiskFault;
@@ -281,7 +281,11 @@ impl ErrorOracle {
             | DiskFault::ReadIo.bit();
         let full_mask = DiskFault::DiskFull.bit();
         let locked_mask = DiskFault::Locked.bit();
-        let any_fatal_disk_fault = (disk_fault_mask & (io_mask | full_mask | locked_mask)) != 0;
+        let corrupt_mask = DiskFault::SilentBitrot.bit()
+            | DiskFault::PhantomWrite.bit()
+            | DiskFault::MisdirectPage.bit();
+        let any_fatal_disk_fault =
+            (disk_fault_mask & (io_mask | full_mask | locked_mask | corrupt_mask)) != 0;
         let errors = self.errors.lock().expect("error oracle lock");
         for entry in errors.iter() {
             if entry.level == Level::WARN {
@@ -330,11 +334,19 @@ impl ErrorOracle {
                     && (entry.message.contains("database is locked")
                         || entry.message.contains("database table is locked")
                         || entry.message.contains("SQLITE_LOCKED"));
-                if !(matches_io || matches_full || matches_locked || is_injected_sqlite_poison_cascade)
+                let matches_corrupt = (disk_fault_mask & corrupt_mask) != 0
+                    && (entry.message.contains("database disk image is malformed")
+                        || entry.message.contains("SQLITE_CORRUPT")
+                        || entry.message.contains("file is not a database"));
+                if !(matches_io
+                    || matches_full
+                    || matches_locked
+                    || matches_corrupt
+                    || is_injected_sqlite_poison_cascade)
                 {
                     coverage.record_never_violation("never:unexpected_actor_panic");
                     bail!(
-                        "ErrorOracle caught unexpected actor panic (disk_fault_mask=0x{disk_fault_mask:02x}): [{}] {}",
+                        "ErrorOracle caught unexpected actor panic (disk_fault_mask=0x{disk_fault_mask:04x}): [{}] {}",
                         entry.target,
                         entry.message
                     );
