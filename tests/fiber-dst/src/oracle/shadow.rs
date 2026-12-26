@@ -16,7 +16,7 @@ use fnn::fiber::channel::ChannelActorStateStore;
 use fnn::fiber::graph::NetworkGraphStateStore;
 use fnn::fiber::payment::PaymentSessionExt;
 use fnn::fiber::{ChannelState, Hash256, PaymentStatus};
-use fnn::fiber_types::CloseFlags;
+use fnn::fiber_types::{CloseFlags, PaymentSessionKey};
 use fnn::invoice::{CkbInvoiceStatus, InvoiceStore};
 use fnn::store::Store;
 
@@ -172,7 +172,7 @@ pub fn is_legal_invoice_transition(prev: CkbInvoiceStatus, next: CkbInvoiceStatu
 #[derive(Default, Debug)]
 pub struct ShadowModel {
     channels: BTreeMap<(usize, Hash256), ChannelState>,
-    payments: BTreeMap<(usize, Hash256), PaymentStatus>,
+    payments: BTreeMap<(usize, PaymentSessionKey), PaymentStatus>,
     invoices: BTreeMap<(usize, Hash256), CkbInvoiceStatus>,
     transitions_checked: u64,
     violations: Vec<String>,
@@ -213,20 +213,31 @@ impl ShadowModel {
         Ok(())
     }
 
-    /// Observe and validate a payment status for `(node, payment_hash)`.
+    /// Observe and validate a payment status for `(node, payment_hash)` (unscoped public payment).
     pub fn observe_payment(
         &mut self,
         node: usize,
         payment_hash: Hash256,
         status: PaymentStatus,
     ) -> Result<()> {
+        self.observe_payment_key(node, PaymentSessionKey::from(payment_hash), status)
+    }
+
+    /// Observe and validate a payment status for `(node, session_key)`, preserving cross-tenant
+    /// LSP isolation when multiple independent deliveries share the same hashlock.
+    pub fn observe_payment_key(
+        &mut self,
+        node: usize,
+        session_key: PaymentSessionKey,
+        status: PaymentStatus,
+    ) -> Result<()> {
         self.transitions_checked = self.transitions_checked.saturating_add(1);
-        let key = (node, payment_hash);
+        let key = (node, session_key);
         if let Some(&prev) = self.payments.get(&key) {
             if !is_legal_payment_transition(prev, status) {
                 let name = NAMES.get(node).copied().unwrap_or("?");
                 let msg = format!(
-                    "ShadowModel: illegal PaymentStatus transition on node {name} payment {payment_hash}: {prev:?} -> {status:?}"
+                    "ShadowModel: illegal PaymentStatus transition on node {name} payment {session_key}: {prev:?} -> {status:?}"
                 );
                 self.violations.push(msg.clone());
                 bail!("{msg}");
@@ -292,10 +303,10 @@ impl ShadowModel {
         payments.extend(store.get_payment_sessions_with_status(PaymentStatus::Inflight));
         payments.extend(store.get_payment_sessions_with_status(PaymentStatus::Success));
         payments.extend(store.get_payment_sessions_with_status(PaymentStatus::Failed));
-        payments.sort_unstable_by_key(|s| s.payment_hash());
+        payments.sort_unstable_by_key(|s| s.session_key());
         for session in &payments {
             let effective = session.effective_status(&cached);
-            self.observe_payment(node, session.payment_hash(), effective)?;
+            self.observe_payment_key(node, session.session_key(), effective)?;
         }
         // Scan all persisted invoice status rows directly via `CKB_INVOICE_STATUS_PREFIX` so even
         // transient invoice regressions (`Paid -> Open`, `Cancelled -> Received`) are caught.
