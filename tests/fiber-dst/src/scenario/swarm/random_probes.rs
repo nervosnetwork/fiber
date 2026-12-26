@@ -5254,27 +5254,20 @@ impl Driver {
             let holds = store.get_payment_hold_tlcs(hash29);
             Ok((is_open && !holds.is_empty()).then_some(()))
         })?;
-        // Crash & restart payee while holding incomplete non-hold shard 1.
+        // Crash `u` while holding incomplete non-hold shard 1, stay offline past
+        // `DEFAULT_HOLD_TLC_TIMEOUT` (60s), then restart `u`. On restart `retry_hold_tlc_sets`
+        // runs with `now >= hold_expire_at` and must immediately time out and remove shard 1
+        // instead of skipping timeout because `get_preimage().is_some()` (Bug #29).
         let payee_crash2 = Fault::Crash(u).inject(&mut self.runtime)?;
         for _ in 0..4 {
             self.step()?;
         }
-        payee_crash2.heal(&mut self.runtime);
-        self.until("Bug #29 payee online after restart with shard still held", |s| {
-            Ok((s.runtime.node_available(u) && s.runtime.link(u, v)).then_some(()))
-        })?;
-        ensure!(
-            !self
-                .runtime
-                .store(u)?
-                .get_payment_hold_tlcs(hash29)
-                .is_empty(),
-            "Bug #29 probe expected incomplete non-hold shard to remain held right after restart before timeout"
-        );
-        // Advance virtual clock past `DEFAULT_HOLD_TLC_TIMEOUT` (60s) and verify shard 1 times out
-        // and is removed instead of remaining wedged forever (Bug #29).
         let expire_at = self.clock_ms() + 65_000;
         self.advance_clock_past(expire_at);
+        payee_crash2.heal(&mut self.runtime);
+        self.until("Bug #29 payee online after restart", |s| {
+            Ok((s.runtime.node_available(u) && s.runtime.link(u, v)).then_some(()))
+        })?;
         self.until(
             "Bug #29 incomplete non-hold MPP shard timed out after restart",
             |s| {
