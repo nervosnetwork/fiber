@@ -250,6 +250,20 @@ impl PartialCoreLivenessOracle {
         core_payments: &[(usize, Hash256)],
         expected_closed_non_core_channels: &[(usize, Hash256)],
     ) -> Result<Vec<PendingReason>> {
+        let core_side_settled_on_chain = |st: &fnn::fiber::channel::ChannelActorState| -> bool {
+            if !st.is_waiting_onchain_settlement() {
+                return true;
+            }
+            // In Fiber V2 settlement, each party sweeps its own output in turn; while a non-core
+            // peer stays dead/partitioned, its successor commitment cell remains live on-chain so
+            // `WAITING_ONCHAIN_SETTLEMENT` stays set even after the core watchtower has already
+            // swept the core node's balance. Require confirmed `commitment_spend` on-chain!
+            st.shutdown_transaction_hash
+                .as_ref()
+                .is_some_and(|commit_tx| {
+                    harness.chain.commitment_spend(commit_tx.clone().into()).is_some()
+                })
+        };
         let mut reasons = Vec::new();
         for &node in &mask.core_nodes {
             if !harness.node_available(node) {
@@ -300,16 +314,16 @@ impl PartialCoreLivenessOracle {
                         });
                     }
                 } else if mask.is_dead_non_core(peer) {
-                    if ch.is_waiting_onchain_settlement() {
+                    if ch.is_waiting_onchain_settlement() && !core_side_settled_on_chain(&ch) {
                         reasons.push(PendingReason::CoreWatchtowerStalled {
                             node,
                             channel: ch.id,
                             detail: format!(
-                                "force-close touching dead non-core peer {} still WAITING_ONCHAIN_SETTLEMENT",
+                                "force-close touching dead non-core peer {} has no core settlement spend on-chain",
                                 NAMES[peer]
                             ),
                         });
-                    } else if !ch.is_closed() {
+                    } else if !ch.is_closed() || ch.is_waiting_onchain_settlement() {
                         reasons.push(PendingReason::NonCorePeerDead {
                             channel: ch.id,
                             core_node: node,
@@ -317,16 +331,16 @@ impl PartialCoreLivenessOracle {
                         });
                     }
                 } else if mask.is_partitioned_non_core(peer) {
-                    if ch.is_waiting_onchain_settlement() {
+                    if ch.is_waiting_onchain_settlement() && !core_side_settled_on_chain(&ch) {
                         reasons.push(PendingReason::CoreWatchtowerStalled {
                             node,
                             channel: ch.id,
                             detail: format!(
-                                "force-close touching partitioned non-core peer {} still WAITING_ONCHAIN_SETTLEMENT",
+                                "force-close touching partitioned non-core peer {} has no core settlement spend on-chain",
                                 NAMES[peer]
                             ),
                         });
-                    } else if !ch.is_closed() {
+                    } else if !ch.is_closed() || ch.is_waiting_onchain_settlement() {
                         reasons.push(PendingReason::NonCorePeerPartitioned {
                             channel: ch.id,
                             core_node: node,
@@ -348,13 +362,13 @@ impl PartialCoreLivenessOracle {
         }
         for &(core_node, ch_id) in expected_closed_non_core_channels {
             match harness.channel(core_node, &ch_id) {
-                Some(st) if st.is_closed() && !st.is_waiting_onchain_settlement() => {}
+                Some(st) if st.is_closed() && core_side_settled_on_chain(&st) => {}
                 Some(st) => {
                     reasons.push(PendingReason::CoreWatchtowerStalled {
                         node: core_node,
                         channel: ch_id,
                         detail: format!(
-                            "expected settled force-close on core node {}, still {:?}",
+                            "expected core-side settled force-close on core node {}, still {:?}",
                             NAMES[core_node], st.state
                         ),
                     });

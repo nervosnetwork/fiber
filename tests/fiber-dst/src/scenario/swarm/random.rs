@@ -2101,9 +2101,10 @@ impl Driver {
                     s.scan_onchain([core_peer])?;
                 }
                 let core_spent = s.runtime.chain.commitment_spend(commitment).is_some();
-                let core_closed = s.runtime.channel(core_peer, &victim_ch).is_some_and(|st| {
-                    st.is_closed() && !st.is_waiting_onchain_settlement()
-                });
+                let core_closed = s
+                    .runtime
+                    .channel(core_peer, &victim_ch)
+                    .is_some_and(|st| st.is_closed());
                 Ok((core_spent && core_closed).then_some(()))
             },
         )?;
@@ -2177,16 +2178,17 @@ impl Driver {
         if keep_dead {
             self.start_watchtowers([victim, core_peer])?;
         }
-        self.scan_onchain([victim])?;
+        self.scan_onchain([core_peer, victim])?;
         self.until("partial-core victim observes settled force-close", |s| {
             if s.runtime.elapsed().as_millis().is_multiple_of(25) {
-                s.scan_onchain([victim])?;
+                s.scan_onchain([core_peer, victim])?;
             }
             let full_settled = s.runtime.chain.commitment_settled(commitment);
-            let settled_close = s
-                .runtime
-                .channel(victim, &victim_ch)
-                .is_some_and(|st| st.is_closed() && !st.is_waiting_onchain_settlement());
+            let settled_close = [core_peer, victim].into_iter().all(|n| {
+                s.runtime
+                    .channel(n, &victim_ch)
+                    .is_some_and(|st| st.is_closed() && !st.is_waiting_onchain_settlement())
+            });
             let no_reestablishing = (0..topology.nodes).all(|n| {
                 !s.runtime.node_available(n)
                     || s.runtime.store(n).is_ok_and(|store| {
