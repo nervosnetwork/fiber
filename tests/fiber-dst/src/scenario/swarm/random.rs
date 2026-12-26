@@ -71,7 +71,7 @@ impl ConcurrencyTier {
     fn planned_orders(self, seed: u64, base_payments: usize) -> usize {
         let mut rng = domain_rng(seed, b"concsize");
         match self {
-            Self::Normal => base_payments.max(176),
+            Self::Normal => base_payments.max(192),
             Self::High => rng.random_range(185..=260).max(base_payments),
             Self::Burst => rng.random_range(380..=780).max(base_payments),
             Self::Extreme => rng.random_range(1550..=2100).max(base_payments),

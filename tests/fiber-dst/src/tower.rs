@@ -552,7 +552,29 @@ impl Tower {
                             | NetworkServiceEvent::ChannelAbandon(..)
                             | NetworkServiceEvent::ChannelFundingAborted(..)
                     );
-                    let result = forward_event_to_client(event, &client).await;
+                    let mut backoff_ms = 50u64;
+                    let mut attempt = 0usize;
+                    let result = loop {
+                        attempt += 1;
+                        match forward_event_to_client(event.clone(), &client).await {
+                            Ok(()) => break Ok(()),
+                            Err(error) => {
+                                let non_retryable = error
+                                    .contains("simulated dropped watchtower RPC request")
+                                    || error.contains("InvalidParams")
+                                    || error.contains("Unauthorized")
+                                    || error.contains("Forbidden")
+                                    || error.contains("quota exceeded")
+                                    || error.contains("invalid params")
+                                    || error.contains("not authorized");
+                                if non_retryable || attempt >= 12 {
+                                    break Err(error);
+                                }
+                                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                                backoff_ms = (backoff_ms * 2).min(500);
+                            }
+                        }
+                    };
                     pending.fetch_sub(1, Ordering::Relaxed);
                     if is_removal {
                         pending_removals.fetch_sub(1, Ordering::Relaxed);

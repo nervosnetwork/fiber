@@ -665,6 +665,7 @@ impl SimulatedDisk {
         state.fatal_hit = None;
         state.power_loss_active = false;
         state.pending_power_loss = None;
+        state.torn_wal_write = None;
     }
 
     /// Freeze durable disk writes/checkpoints immediately BEFORE crashing a live node so SQLite's
@@ -1077,6 +1078,13 @@ unsafe extern "C" fn delete_file(
         if code == ffi::SQLITE_OK {
             if let (Some(state), Some(path)) = (state.as_mut(), file_path) {
                 state.images.remove(&path);
+                if state
+                    .torn_wal_write
+                    .as_ref()
+                    .is_some_and(|(p, _, _)| p == &path)
+                {
+                    state.torn_wal_write = None;
+                }
             }
         }
         code
@@ -1495,6 +1503,14 @@ unsafe extern "C" fn truncate_file(file: *mut sqlite3_file, size: sqlite3_int64)
             image.after_mutation(&tail.path, code);
             image.record_file_size();
         }
+        if code == ffi::SQLITE_OK
+            && state
+                .torn_wal_write
+                .as_ref()
+                .is_some_and(|(p, _, _)| p == &tail.path)
+        {
+            state.torn_wal_write = None;
+        }
         code
     }
 }
@@ -1550,6 +1566,13 @@ unsafe extern "C" fn sync(file: *mut sqlite3_file, _flags: c_int) -> c_int {
             if needs_snapshot {
                 image.last_disk_meta = FileMeta::read(&tail.path);
             }
+        }
+        if state
+            .torn_wal_write
+            .as_ref()
+            .is_some_and(|(p, _, _)| p == &tail.path)
+        {
+            state.torn_wal_write = None;
         }
         ffi::SQLITE_OK
     }
@@ -1786,6 +1809,7 @@ unsafe extern "C" fn mem_delete(
             mem_files,
             retired_shm_regions,
             active_shm_handles,
+            torn_wal_write,
             ..
         } = &mut *state;
         if let Some(mut removed) = mem_files.remove(&file_path) {
@@ -1793,6 +1817,12 @@ unsafe extern "C" fn mem_delete(
             if *active_shm_handles == 0 {
                 retired_shm_regions.clear();
             }
+        }
+        if torn_wal_write
+            .as_ref()
+            .is_some_and(|(p, _, _)| p == &file_path)
+        {
+            *torn_wal_write = None;
         }
     }
     ffi::SQLITE_OK
@@ -2111,6 +2141,13 @@ unsafe extern "C" fn mem_truncate(file: *mut sqlite3_file, size: sqlite3_int64) 
         mem_file.data.resize(new_len, 0);
         mem_file.dirty.push(MemDirtyOp::Truncate(new_len));
     }
+    if state
+        .torn_wal_write
+        .as_ref()
+        .is_some_and(|(p, _, _)| p == &handle.path)
+    {
+        state.torn_wal_write = None;
+    }
     ffi::SQLITE_OK
 }
 
@@ -2125,6 +2162,13 @@ unsafe extern "C" fn mem_sync(file: *mut sqlite3_file, _flags: c_int) -> c_int {
     }
     if let Some(mem_file) = state.mem_files.get_mut(&handle.path) {
         mem_file.sync_incremental();
+    }
+    if state
+        .torn_wal_write
+        .as_ref()
+        .is_some_and(|(p, _, _)| p == &handle.path)
+    {
+        state.torn_wal_write = None;
     }
     ffi::SQLITE_OK
 }

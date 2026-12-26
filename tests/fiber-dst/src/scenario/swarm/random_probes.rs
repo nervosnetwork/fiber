@@ -1647,18 +1647,29 @@ impl Driver {
             }
         }
         if payers.len() < 2 {
+            // Open a fresh direct channel to `lsp_node` from a connected public peer so the
+            // victim's 100 CKB payment always has a guaranteed routable path even after
+            // continuous chaos force-closes depleted earlier edges.
             for node in 0..node_count {
-                if node == lsp_node || payers.contains(&node) || !self.runtime.node_available(node)
+                if node == lsp_node
+                    || payers.contains(&node)
+                    || !self.runtime.node_available(node)
+                    || !self.runtime.link(node, lsp_node)
                 {
                     continue;
                 }
-                let has_liquidity = self.runtime.store(node).ok().is_some_and(|store| {
-                    store.get_all_channel_states().into_iter().any(|ch| {
-                        ch.state == ChannelState::ChannelReady
-                            && ch.get_local_balance() >= 200 * 100_000_000
-                    })
-                });
-                if has_liquidity {
+                if self
+                    .open_between(
+                        node,
+                        lsp_node,
+                        FUNDING_AMOUNT,
+                        super::RELAY_FEE_PPM,
+                        true,
+                        OpeningFault::None,
+                    )
+                    .is_ok()
+                {
+                    self.runtime.sync_gossip()?;
                     payers.push(node);
                     if payers.len() >= 2 {
                         break;
@@ -4740,7 +4751,7 @@ impl Driver {
         let chosen = if let Some(&pick) = candidates.choose(rng) {
             pick
         } else {
-            let [a, b, c, _] = core;
+            let [a, b, _, d] = core;
             let e1 = self.open_between(
                 a,
                 b,
@@ -4751,14 +4762,14 @@ impl Driver {
             )?;
             let e2 = self.open_between(
                 b,
-                c,
+                d,
                 FUNDING_AMOUNT,
                 super::RELAY_FEE_PPM,
                 true,
                 OpeningFault::None,
             )?;
             self.runtime.sync_gossip()?;
-            (a, b, c, e1.channel, e2.channel)
+            (a, b, d, e1.channel, e2.channel)
         };
         let (payer, relay, payee, ch1, ch2) = chosen;
 

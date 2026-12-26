@@ -7,6 +7,23 @@ use crate::backend::{BatchWriter, StorageBackend, TakeWhileFn};
 use crate::error::StoreError;
 use crate::iterator::{IteratorDirection, KVPair};
 
+#[cfg(feature = "simulation")]
+fn key_matches_prefix(key: &[u8], prefix: &[u8]) -> bool {
+    if key.starts_with(prefix) {
+        return true;
+    }
+    const NS_MAGIC: &[u8] = b"\xfffnn/node-namespace/v1/";
+    if let Some(rest) = key.strip_prefix(NS_MAGIC) {
+        if rest.len() >= 4 {
+            let ns_len = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+            if let Some(logical) = rest.get(4 + ns_len..) {
+                return logical.starts_with(prefix);
+            }
+        }
+    }
+    false
+}
+
 /// SQLite-backed key-value store.
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -161,7 +178,7 @@ impl StorageBackend for Store {
         let key_bytes = key.as_ref();
         #[cfg(feature = "simulation")]
         let _batch_scope = self.batch_faults.as_ref().and_then(|faults| {
-            faults.enter_batch(&|prefix| key_bytes.starts_with(prefix), &|_| false)
+            faults.enter_batch(&|prefix| key_matches_prefix(key_bytes, prefix), &|_| false)
         });
         let mut stmt = conn
             .prepare_cached("INSERT OR REPLACE INTO kv_store (key, value) VALUES (?1, ?2)")
@@ -175,7 +192,7 @@ impl StorageBackend for Store {
         let key_bytes = key.as_ref();
         #[cfg(feature = "simulation")]
         let _batch_scope = self.batch_faults.as_ref().and_then(|faults| {
-            faults.enter_batch(&|_| false, &|prefix| key_bytes.starts_with(prefix))
+            faults.enter_batch(&|_| false, &|prefix| key_matches_prefix(key_bytes, prefix))
         });
         let mut stmt = conn
             .prepare_cached("DELETE FROM kv_store WHERE key = ?1")
@@ -370,14 +387,14 @@ impl BatchWriter for Batch {
         let _batch_scope = self.batch_faults.as_ref().and_then(|faults| {
             faults.enter_batch(
                 &|prefix| {
-                    self.operations
-                        .iter()
-                        .any(|op| matches!(op, BatchOp::Put { key, .. } if key.starts_with(prefix)))
+                    self.operations.iter().any(|op| {
+                        matches!(op, BatchOp::Put { key, .. } if key_matches_prefix(key, prefix))
+                    })
                 },
                 &|prefix| {
-                    self.operations
-                        .iter()
-                        .any(|op| matches!(op, BatchOp::Delete { key } if key.starts_with(prefix)))
+                    self.operations.iter().any(|op| {
+                        matches!(op, BatchOp::Delete { key } if key_matches_prefix(key, prefix))
+                    })
                 },
             )
         });

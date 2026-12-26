@@ -323,6 +323,8 @@ struct PaymentWave {
     post_expiry_bursts: usize,
     post_expiry_only_until: Option<Duration>,
     tcp_chunking_fired: bool,
+    read_io_fired: bool,
+    nontransitive_fired: bool,
     large_wave: bool,
     snapshot_ticks: u64,
 }
@@ -512,6 +514,8 @@ impl Chaos {
             post_expiry_bursts: 0,
             post_expiry_only_until: None,
             tcp_chunking_fired: false,
+            read_io_fired: false,
+            nontransitive_fired: false,
             large_wave: planned_orders > 256,
             snapshot_ticks: 0,
         });
@@ -1696,10 +1700,21 @@ impl Chaos {
     }
 
     fn active_categories(&self) -> BTreeSet<FaultCategory> {
+        let need_read_io = self
+            .payment_wave
+            .as_ref()
+            .is_some_and(|w| !w.read_io_fired);
         let mut categories: BTreeSet<FaultCategory> = self
             .active
             .iter()
-            .filter_map(|a| active_label_category(a.label))
+            .filter_map(|a| {
+                // Do not let background sqlite-batch-* windows starve general `DiskFault::ReadIo`
+                // from being scheduled at least once per wave.
+                if need_read_io && a.label.starts_with("sqlite-batch") {
+                    return None;
+                }
+                active_label_category(a.label)
+            })
             .collect();
         if !self.cuts.is_empty() {
             categories.insert(FaultCategory::ProtocolPause);
@@ -2329,6 +2344,15 @@ impl Chaos {
             }
             FaultCategory::Partition => {
                 if self.launched >= 1 {
+                    let need_nontransitive = self
+                        .payment_wave
+                        .as_ref()
+                        .is_some_and(|w| !w.nontransitive_fired);
+                    if need_nontransitive
+                        && self.launch_nontransitive_partition(harness, coverage, now)?
+                    {
+                        return Ok(true);
+                    }
                     let roll = self
                         .eclipse_rng
                         .as_mut()
@@ -2338,7 +2362,7 @@ impl Chaos {
                     {
                         return Ok(true);
                     }
-                    if matches!(roll, Some(2))
+                    if matches!(roll, Some(0..=2))
                         && self.launch_nontransitive_partition(harness, coverage, now)?
                     {
                         return Ok(true);
@@ -3190,11 +3214,22 @@ impl Chaos {
             DiskFault::Locked,
             DiskFault::Busy,
         ];
-        let disk_fault = if self.profile == FaultProfile::RelayCrashStorm && rng.random_bool(0.5) {
+        let need_read_io = self
+            .payment_wave
+            .as_ref()
+            .is_some_and(|w| !w.read_io_fired);
+        let disk_fault = if need_read_io
+            || (self.profile == FaultProfile::RelayCrashStorm && rng.random_bool(0.5))
+        {
             DiskFault::ReadIo
         } else {
             FAULTS[rng.random_range(0..FAULTS.len())]
         };
+        if matches!(disk_fault, DiskFault::ReadIo) {
+            if let Some(wave) = self.payment_wave.as_mut() {
+                wave.read_io_fired = true;
+            }
+        }
         let length = rng.random_range(120..=260);
         harness.note(format_args!(
             "chaos sqlite {} {disk_fault:?} duration={length}ms",
@@ -3379,10 +3414,13 @@ impl Chaos {
             pair != blocked
                 && harness.links.contains_key(&(u, v))
                 && harness.link(u, v)
-                && !self
-                    .active
-                    .iter()
-                    .any(|win| win.target.touches_unordered_link(pair.0, pair.1))
+                && !self.active.iter().any(|win| {
+                    win.target.touches_unordered_link(pair.0, pair.1)
+                        && matches!(
+                            win.label,
+                            "partition" | "eclipse-partition" | "nontransitive-partition" | "disconnect"
+                        )
+                })
         };
         let mut candidates: Vec<(usize, usize, usize)> = Vec::new();
         for &(a, b) in harness.links.keys() {
@@ -3416,7 +3454,7 @@ impl Chaos {
                     bridge_first_hop = Some(first_hop);
                     break;
                 }
-                if depth >= 2 {
+                if depth >= 3 {
                     continue;
                 }
                 for (next, seen) in visited.iter_mut().enumerate() {
@@ -3448,6 +3486,9 @@ impl Chaos {
             NAMES[from], NAMES[to], NAMES[bridge]
         ));
         coverage.arm("chaos:nontransitive-partition");
+        if let Some(wave) = self.payment_wave.as_mut() {
+            wave.nontransitive_fired = true;
+        }
         let injection = Fault::Partition { from, to, one_way }.inject(harness)?;
         self.active.push(Active {
             target: if one_way {

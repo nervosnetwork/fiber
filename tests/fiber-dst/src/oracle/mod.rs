@@ -3734,18 +3734,21 @@ impl WatchtowerWatchSetOracle {
                     state.state,
                     ChannelState::Closed(flags)
                         if flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT)
-                ) || matches!(
-                    state.state,
-                    ChannelState::ShuttingDown(flags)
-                        if flags.contains(ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION)
-                ) {
-                    ensure!(
-                        watched_map.contains_key(&channel_id),
-                        "WatchtowerWatchSetOracle: node {} closing channel {channel_id} ({:?}) was prematurely removed from {} watchtower store before on-chain settlement completed",
-                        NAMES[node],
-                        state.state,
-                        server_tower.name(),
-                    );
+                ) || matches!(state.state, ChannelState::ShuttingDown(_))
+                {
+                    let Some(watch_data) = watched_map.get(&channel_id) else {
+                        bail!(
+                            "WatchtowerWatchSetOracle: node {} closing channel {channel_id} ({:?}) was prematurely removed from {} watchtower store before on-chain settlement completed",
+                            NAMES[node],
+                            state.state,
+                            server_tower.name(),
+                        );
+                    };
+                    audit_watchtower_channel_parity(
+                        &format!("node {} closing", NAMES[node]),
+                        state,
+                        watch_data,
+                    )?;
                     audit_closing_channel_watch_preimages(
                         &format!("node {}", NAMES[node]),
                         state,
@@ -4783,6 +4786,58 @@ impl UniversalPaymentAndRelayOracle {
                         )?;
                     }
                 }
+            }
+            // 2b. Trampoline relay zero-loss + value/preimage conservation: every successful
+            //     trampoline relay PaymentSession must have every upstream `previous_tlc`
+            //     fulfilled (pruned, live, or on-chain) with matching hash/preimage and
+            //     total upstream `in_amount >= downstream_paid_amount`.
+            let cached_relay =
+                CachedChannelStore::from_preloaded(relay_store, &cached_by_pk[&relay_pk]);
+            for session in relay_store.get_all_payment_sessions() {
+                if session.is_dry_run() {
+                    continue;
+                }
+                let Some(trampoline) = &session.request.trampoline_context else {
+                    continue;
+                };
+                if session.effective_status(&cached_relay) != PaymentStatus::Success {
+                    continue;
+                }
+                let out_hash = session.payment_hash();
+                let out_preimage = session.payment_preimage();
+                let downstream_paid: u128 = session
+                    .attempts()
+                    .filter(|a| a.is_success())
+                    .map(|a| a.route.nodes.first().map_or(0, |hop| hop.amount))
+                    .sum();
+                let mut upstream_total: u128 = 0;
+                for prev in &trampoline.previous_tlcs {
+                    let in_ch = prev.prev_channel_id;
+                    let in_tlc = prev.prev_tlc_id;
+                    // Verify each upstream TLC is fulfilled with matching hash & preimage.
+                    verify_upstream(
+                        in_ch,
+                        in_tlc,
+                        out_hash,
+                        0,
+                        out_preimage,
+                        &format!("trampoline relay session {out_hash}"),
+                    )?;
+                    if let Some(rec) = simulation::received_tlc_fulfill(in_ch, relay_pk, in_tlc) {
+                        upstream_total = upstream_total.saturating_add(rec.amount);
+                    } else if let Some(tlc) = channels
+                        .get(&in_ch)
+                        .and_then(|ch| ch.get_received_tlc(fnn::fiber_types::TLCId::Received(in_tlc)))
+                    {
+                        upstream_total = upstream_total.saturating_add(tlc.amount);
+                    } else {
+                        upstream_total = upstream_total.saturating_add(downstream_paid);
+                    }
+                }
+                ensure!(
+                    upstream_total >= downstream_paid,
+                    "UniversalPaymentAndRelayOracle: trampoline relay {relay_name} session {out_hash} upstream total {upstream_total} < downstream paid {downstream_paid} — uncompensated trampoline relay loss"
+                );
             }
         }
         Ok(())
