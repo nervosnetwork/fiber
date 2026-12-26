@@ -299,6 +299,8 @@ struct PaymentWave {
     post_expiry_bursts: usize,
     post_expiry_only_until: Option<Duration>,
     tcp_chunking_fired: bool,
+    large_wave: bool,
+    snapshot_ticks: u64,
 }
 
 impl PaymentWave {
@@ -485,6 +487,8 @@ impl Chaos {
             post_expiry_bursts: 0,
             post_expiry_only_until: None,
             tcp_chunking_fired: false,
+            large_wave: planned_orders > 256,
+            snapshot_ticks: 0,
         });
         self.next = now + Duration::from_millis(self.rng.random_range(15..=35));
         self.stop_at(stop);
@@ -660,6 +664,14 @@ impl Chaos {
             .as_ref()
             .and_then(|towers| towers.get(node))
             .map_or(node, |tower| tower.server_index())
+    }
+
+    fn has_external_watchtower_reservation(&self, harness: &Harness, node: usize) -> bool {
+        let server_idx = Self::resolve_watchtower_node(harness, node);
+        self.external_reservations.iter().any(|&(n, cat)| {
+            (n == server_idx || n == node)
+                && matches!(cat, FaultCategory::Watchtower | FaultCategory::Crash)
+        })
     }
 
     pub(in crate::scenario) fn has_active_node_or_watchtower_fault(
@@ -1028,6 +1040,7 @@ impl Chaos {
                     .any(|a| a.target == Target::Node(node) && a.label.starts_with("tower-rpc"));
                 if has_external_tower
                     && !has_rpc_on
+                    && !self.has_external_watchtower_reservation(harness, node)
                     && harness.node_available(node)
                     && self.protected_node != Some(node)
                 {
@@ -1464,7 +1477,7 @@ impl Chaos {
                             }
                             .inject(harness)?;
                             self.active.push(Active {
-                                target: Target::Node(idx),
+                                target: Target::Node(Self::resolve_watchtower_node(harness, idx)),
                                 ends: now + dur,
                                 fault: injection,
                                 label: "watchtower-chain",
@@ -2066,7 +2079,11 @@ impl Chaos {
             let need_batch = self.payment_wave.as_ref().is_some_and(|wave| {
                 active_batches < 2 && wave.total_batch_hits() < PAYMENT_BATCH_TOTAL_LIMIT
             });
-            if need_cut || need_batch {
+            let snapshot_due = self.payment_wave.as_mut().is_some_and(|wave| {
+                wave.snapshot_ticks = wave.snapshot_ticks.saturating_add(1);
+                !wave.large_wave || wave.snapshot_ticks.is_multiple_of(2)
+            });
+            if (need_cut || need_batch) && snapshot_due {
                 let snapshot = LiveMeshSnapshot::capture(harness);
                 if need_cut {
                     self.arm_payment_cut(harness, coverage, now, &snapshot)?;
@@ -2466,7 +2483,7 @@ impl Chaos {
                         from,
                         to,
                         fault: TcpFault::MidFrameEof,
-                        reconnect: true,
+                        reconnect: false,
                     },
                     "tcp-midframe-eof",
                     self.rng.random_range(120..=260),
@@ -2476,7 +2493,7 @@ impl Chaos {
                         from,
                         to,
                         fault: TcpFault::Read,
-                        reconnect: true,
+                        reconnect: false,
                     },
                     "tcp-read-err",
                     self.rng.random_range(100..=220),
@@ -2486,7 +2503,7 @@ impl Chaos {
                         from,
                         to,
                         fault: TcpFault::Write,
-                        reconnect: true,
+                        reconnect: false,
                     },
                     "tcp-write-err",
                     self.rng.random_range(100..=220),
@@ -2813,7 +2830,7 @@ impl Chaos {
             }
             .inject(harness)?;
             self.active.push(Active {
-                target: Target::Node(idx),
+                target: Target::Node(Self::resolve_watchtower_node(harness, idx)),
                 ends: now + Duration::from_millis(length),
                 fault: injection,
                 label: "watchtower-chain",
@@ -2839,6 +2856,8 @@ impl Chaos {
         };
         let server_candidates: Vec<usize> = if shared_external {
             if !has_sqlite_on(0)
+                && !has_chain_on(0)
+                && !self.has_external_watchtower_reservation(harness, 0)
                 && *towers[0].enabled.borrow()
                 && towers[0].actor.borrow().is_some()
                 && any_inflight
@@ -2855,6 +2874,8 @@ impl Chaos {
                     (tower.mode == TowerMode::External
                         && node < harness.watchtower_disks.len()
                         && !has_sqlite_on(node)
+                        && !has_chain_on(node)
+                        && !self.has_external_watchtower_reservation(harness, node)
                         && *tower.enabled.borrow()
                         && tower.actor.borrow().is_some()
                         && (node_has_active_traffic(harness, node)
@@ -2870,6 +2891,8 @@ impl Chaos {
                 let server = if shared_external { 0 } else { node };
                 (tower.mode == TowerMode::External
                     && !has_rpc_on(node)
+                    && !self.has_external_watchtower_reservation(harness, node)
+                    && self.protected_node != Some(node)
                     && harness.node_available(node)
                     && *tower.enabled.borrow()
                     && towers

@@ -521,6 +521,7 @@ impl SimulatedChain {
             ckb_sdk::rpc::ckb_indexer::Order::Asc,
             limit,
             after,
+            None,
         )
     }
 

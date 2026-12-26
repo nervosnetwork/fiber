@@ -133,6 +133,18 @@ impl<'a> Ledger<'a> {
             }
             let endpoints = [edge.sender, edge.receiver];
             let [a, b] = endpoints.map(|node| driver.runtime.channel(node, &edge.channel));
+            let coop_close = a.as_deref().zip(b.as_deref()).and_then(|(a, b)| {
+                Self::closed_coop_tx(driver, edge, a, b).map(|tx_hash| (tx_hash, [a, b]))
+            });
+            if let Some((close_tx_hash, states)) = coop_close {
+                self.audit_coop_close(driver, index, edge, close_tx_hash, states)?;
+                self.closed.insert(edge.channel);
+                driver.runtime.note(format_args!(
+                    "swarm audited coop-close channel={} tx={close_tx_hash}",
+                    edge.channel
+                ));
+                continue;
+            }
             let close = a.as_deref().zip(b.as_deref()).and_then(|(a, b)| {
                 Self::closed_commitment(driver, edge, a, b).map(|commitment| (commitment, [a, b]))
             });
@@ -200,12 +212,17 @@ impl<'a> Ledger<'a> {
             .any(|node| node_available_now[node] && !self.node_available_prev[node]);
         self.observe_calls += 1;
         let large_wave = self.payments.len() > 256;
+        let ultra_wave = self.payments.len() > 1000;
         let periodic_full = self
             .observe_calls
             .is_multiple_of(if large_wave { 200 } else { 50 });
-        let periodic_active = self
-            .observe_calls
-            .is_multiple_of(if large_wave { 16 } else { 8 });
+        let periodic_active = self.observe_calls.is_multiple_of(if ultra_wave {
+            64
+        } else if large_wave {
+            16
+        } else {
+            8
+        });
         if !force_full_ryw && !periodic_full && !periodic_active && !any_node_restarted {
             self.node_available_prev = node_available_now;
             return Ok(());
@@ -519,6 +536,12 @@ impl<'a> Ledger<'a> {
                 .map(|o| u128::from(Unpack::<u64>::unpack(&o.capacity())))
                 .sum();
 
+            let funding_capacity: u128 = states[0]
+                .get_funding_transaction_outpoint()
+                .and_then(|op| driver.runtime.chain.cell_output(&op))
+                .map(|out| u128::from(Unpack::<u64>::unpack(&out.capacity())))
+                .unwrap_or(commit_outputs);
+            let commit_fee = funding_capacity.saturating_sub(commit_outputs);
             let mut consumed_internal: BTreeSet<(Hash256, u32)> = BTreeSet::new();
             let mut external_inputs_by_lock: BTreeMap<[u8; 32], u128> = BTreeMap::new();
             let mut total_external_inputs: u128 = 0;
@@ -573,12 +596,24 @@ impl<'a> Ledger<'a> {
                     );
                 }
                 let fee = tx_in_cap - tx_out_cap;
-                if fee > 100_000_000 {
+                let tx_size_bytes = tx.data().serialized_size_in_block() as u128;
+                let max_rate = driver
+                    .runtime
+                    .chain
+                    .peak_min_fee_rate()
+                    .max(fnn::fiber::channel::DEFAULT_FEE_RATE)
+                    .max(states[0].commitment_fee_rate)
+                    .saturating_mul(2);
+                let authorized_fee = u128::from(max_rate)
+                    .saturating_mul(tx_size_bytes.saturating_add(512))
+                    .div_ceil(1_000)
+                    .saturating_add(1_000_000);
+                if fee > authorized_fee {
                     driver
                         .coverage
                         .record_never_violation("never:balance_conservation_violation");
                     anyhow::bail!(
-                        "Ledger::audit_close: settlement tx {tx_hash} fee {fee} exceeded 1 CKB bound"
+                        "Ledger::audit_close: settlement tx {tx_hash} fee {fee} exceeded authorized bound {authorized_fee} (rate={max_rate}, size={tx_size_bytes})"
                     );
                 }
                 total_settlement_fees = total_settlement_fees.saturating_add(fee);
@@ -660,17 +695,23 @@ impl<'a> Ledger<'a> {
                                 .saturating_add(u128::from(state.local_reserved_ckb_amount))
                         })
                         .sum();
-                    // Combined payout includes both endpoints' reserves before commitment + settlement fees (<= 4 CKB).
-                    if net_payout > expected_total || expected_total - net_payout >= 400_000_000 {
+                    // Exact zero-slack conservation: shared watchtower net payout equals total
+                    // endpoint balances + reserves minus exact on-chain commitment + settlement fees.
+                    let expected_net =
+                        expected_total.saturating_sub(commit_fee.saturating_add(total_settlement_fees));
+                    if net_payout != expected_net {
                         driver
                             .coverage
                             .record_never_violation("never:balance_conservation_violation");
                         anyhow::bail!(
-                            "Ledger::audit_close: shared watchtower payout mismatch on channel {} commitment={commitment}: net_payout={net_payout} expected_total={expected_total}",
+                            "Ledger::audit_close: shared watchtower exact payout mismatch on channel {} commitment={commitment}: net_payout={net_payout} expected_net={expected_net} (expected_total={expected_total}, commit_fee={commit_fee}, settlement_fees={total_settlement_fees})",
                             edge.channel
                         );
                     }
                 } else {
+                    let exact_fee_budget = commit_fee.saturating_add(total_settlement_fees);
+                    let mut sum_net_payout: u128 = 0;
+                    let mut sum_expected: u128 = 0;
                     for (side, state) in states.into_iter().enumerate() {
                         let node = endpoints[side];
                         let wallet_lock = crate::chain::SimulatedChain::wallet_lock_script(
@@ -698,17 +739,28 @@ impl<'a> Ledger<'a> {
                         };
                         let expected = self.balances[edge_index][side]
                             .saturating_add(u128::from(state.local_reserved_ckb_amount));
-                        // Expected payout includes reserve before commitment + settlement fees (<= 2 CKB).
-                        if net_payout > expected || expected - net_payout >= 200_000_000 {
+                        sum_net_payout = sum_net_payout.saturating_add(net_payout);
+                        sum_expected = sum_expected.saturating_add(expected);
+                        if net_payout > expected || expected - net_payout > exact_fee_budget {
                             driver
                                 .coverage
                                 .record_never_violation("never:balance_conservation_violation");
                             anyhow::bail!(
-                                "Ledger::audit_close: per-endpoint payout mismatch for node {} channel {} commitment={commitment}: net_payout={net_payout} expected={expected}",
+                                "Ledger::audit_close: per-endpoint payout mismatch for node {} channel {} commitment={commitment}: net_payout={net_payout} expected={expected} exact_fee_budget={exact_fee_budget}",
                                 NAMES[node],
                                 edge.channel
                             );
                         }
+                    }
+                    let expected_combined = sum_expected.saturating_sub(exact_fee_budget);
+                    if sum_net_payout != expected_combined {
+                        driver
+                            .coverage
+                            .record_never_violation("never:balance_conservation_violation");
+                        anyhow::bail!(
+                            "Ledger::audit_close: combined per-endpoint payout mismatch on channel {} commitment={commitment}: sum_net={sum_net_payout} expected_combined={expected_combined} (commit_fee={commit_fee}, settlement_fees={total_settlement_fees})",
+                            edge.channel
+                        );
                     }
                 }
             } else if let Some(udt_type) = states[0].funding_udt_type_script.as_ref() {
@@ -1054,6 +1106,85 @@ impl<'a> Ledger<'a> {
                     .min()
             })
             .min()
+    }
+
+    fn closed_coop_tx(
+        driver: &Driver,
+        edge: &Edge,
+        a: &ChannelActorState,
+        b: &ChannelActorState,
+    ) -> Option<Hash256> {
+        let (ChannelState::Closed(a_flags), ChannelState::Closed(b_flags)) = (a.state, b.state)
+        else {
+            return None;
+        };
+        if !a_flags.contains(CloseFlags::COOPERATIVE)
+            || !b_flags.contains(CloseFlags::COOPERATIVE)
+            || a.any_tlc_pending()
+            || b.any_tlc_pending()
+        {
+            return None;
+        }
+        let close_tx = driver.runtime.chain.funding_spend(edge.funding_tx)?;
+        let a_hash = a.shutdown_transaction_hash.clone().map(Hash256::from)?;
+        let b_hash = b.shutdown_transaction_hash.clone().map(Hash256::from)?;
+        (a_hash == close_tx && b_hash == close_tx).then_some(close_tx)
+    }
+
+    fn audit_coop_close(
+        &self,
+        driver: &Driver,
+        edge_index: usize,
+        edge: &Edge,
+        close_tx_hash: Hash256,
+        states: [&ChannelActorState; 2],
+    ) -> Result<()> {
+        use ckb_types::prelude::Unpack;
+        let close_tx = driver
+            .runtime
+            .chain
+            .confirmed_transaction(close_tx_hash)
+            .with_context(|| {
+                format!(
+                    "Ledger::audit_coop_close: missing confirmed coop-close tx {close_tx_hash} for channel {}",
+                    edge.channel
+                )
+            })?;
+        let funding_cap = states[0]
+            .get_funding_transaction_outpoint()
+            .and_then(|op| driver.runtime.chain.cell_output(&op))
+            .map(|out| u128::from(Unpack::<u64>::unpack(&out.capacity())))
+            .with_context(|| {
+                format!(
+                    "Ledger::audit_coop_close: missing funding cell for channel {}",
+                    edge.channel
+                )
+            })?;
+        let close_out_cap: u128 = close_tx
+            .outputs()
+            .into_iter()
+            .map(|o| u128::from(Unpack::<u64>::unpack(&o.capacity())))
+            .sum();
+        ensure!(
+            close_out_cap <= funding_cap,
+            "Ledger::audit_coop_close: channel {} coop close inflated CKB ({close_out_cap} > {funding_cap})",
+            edge.channel
+        );
+        let close_fee = funding_cap - close_out_cap;
+        let expected_total: u128 = states
+            .iter()
+            .enumerate()
+            .map(|(side, st)| {
+                self.balances[edge_index][side]
+                    .saturating_add(u128::from(st.local_reserved_ckb_amount))
+            })
+            .sum();
+        ensure!(
+            close_out_cap == expected_total.saturating_sub(close_fee),
+            "Ledger::audit_coop_close: channel {} CKB total mismatch (out={close_out_cap}, expected_total={expected_total}, fee={close_fee})",
+            edge.channel
+        );
+        Ok(())
     }
 
     fn closed_commitment(

@@ -407,6 +407,13 @@ impl BatchCommitHook for BatchFaults {
         let mut state = lock(&self.0);
         state.logical_read_ops = state.logical_read_ops.saturating_add(ops);
     }
+
+    fn should_flush_read_cache(&self) -> bool {
+        if faults_suppressed_for_driver() {
+            return false;
+        }
+        matches!(lock(&self.0).armed, Some(DiskFault::ReadIo))
+    }
 }
 
 /// Fault control associated with one simulated node's database directory.
@@ -1178,6 +1185,9 @@ unsafe extern "C" fn open(
         }
         let original = (*file).pMethods;
         let mut methods = *original;
+        methods.iVersion = methods.iVersion.min(2);
+        methods.xFetch = None;
+        methods.xUnfetch = None;
         methods.xClose = Some(close);
         methods.xRead = Some(read);
         methods.xWrite = Some(write);

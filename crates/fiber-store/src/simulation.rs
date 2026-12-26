@@ -18,6 +18,12 @@ pub trait BatchCommitHook: Send + Sync + Debug {
     /// Record logical key/row reads executed against the store (captures warm-cache query
     /// amplification even when SQLite's page cache serves 100% of reads without VFS `xRead`).
     fn record_read(&self, _ops: u64) {}
+
+    /// Return true while a simulated read-I/O fault (`DiskFault::ReadIo`) is armed so SQLite
+    /// flushes its warm page cache (`PRAGMA shrink_memory`) and genuinely exercises VFS `xRead`.
+    fn should_flush_read_cache(&self) -> bool {
+        false
+    }
 }
 
 /// Pair of registered SQLite VFS name and its associated batch commit hook.

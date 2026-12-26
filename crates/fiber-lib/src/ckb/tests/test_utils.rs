@@ -558,6 +558,7 @@ pub trait SimulatedChainDriver: Send + Sync + std::fmt::Debug {
         order: ckb_sdk::rpc::ckb_indexer::Order,
         limit: u32,
         after: Option<ckb_jsonrpc_types::JsonBytes>,
+        visible_tip: Option<u64>,
     ) -> ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Cell>;
     /// Query committed transactions from `MockChainState` using full CKB indexer semantics.
     fn query_transactions(
@@ -1487,14 +1488,21 @@ impl MockCkbChainClient {
             return None;
         }
         let tip = state
-            .txs
-            .values()
-            .filter_map(|resp| match resp.tx_status {
-                TxStatus::Committed(number, _, _) => Some(number),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0);
+            .driver
+            .as_ref()
+            .filter(|driver| driver.is_active())
+            .map(|driver| driver.current_tip(state).number())
+            .unwrap_or_else(|| {
+                state
+                    .txs
+                    .values()
+                    .filter_map(|resp| match resp.tx_status {
+                        TxStatus::Committed(number, _, _) => Some(number),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0)
+            });
         Some(tip.saturating_sub(lag))
     }
 }
@@ -1555,16 +1563,22 @@ impl CkbChainClient for MockCkbChainClient {
         }
         let hash: Hash256 = hash.into();
         let state = self.state.read().unwrap();
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let visible_tip = self.visible_tip_limit(&state);
         // Match real CkbRpcClient::get_transaction_status (`verbosity = 1`, pool-aware):
         // returns full mempool & committed status with `transaction: None`.
         Ok(state
             .txs
             .get(&hash)
-            .map(|response| {
+            .and_then(|response| {
                 let tx_status = match &response.tx_status {
                     TxStatus::Pending => ckb_jsonrpc_types::TxStatus::pending(),
                     TxStatus::Proposed => ckb_jsonrpc_types::TxStatus::proposed(),
                     TxStatus::Committed(number, block_hash, index) => {
+                        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                        if visible_tip.is_some_and(|limit| *number > limit) {
+                            return None;
+                        }
                         ckb_jsonrpc_types::TxStatus::committed(
                             (*number).into(),
                             block_hash.clone(),
@@ -1576,14 +1590,14 @@ impl CkbChainClient for MockCkbChainClient {
                     }
                     TxStatus::Unknown => ckb_jsonrpc_types::TxStatus::unknown(),
                 };
-                ckb_jsonrpc_types::TransactionWithStatusResponse {
+                Some(ckb_jsonrpc_types::TransactionWithStatusResponse {
                     transaction: None,
                     tx_status,
                     cycles: None,
                     time_added_to_pool: None,
                     min_replace_fee: None,
                     fee: None,
-                }
+                })
             })
             .into())
     }
@@ -1603,12 +1617,8 @@ impl CkbChainClient for MockCkbChainClient {
         let state = self.state.read().unwrap();
         #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
         if let Some(driver) = state.driver.as_ref().filter(|driver| driver.is_active()) {
-            let mut page = driver.query_cells(&state, &search_key, order, limit, after);
-            if let Some(visible_tip) = self.visible_tip_limit(&state) {
-                page.objects
-                    .retain(|cell| cell.block_number.value() <= visible_tip);
-            }
-            return Ok(page);
+            let visible_tip = self.visible_tip_limit(&state);
+            return Ok(driver.query_cells(&state, &search_key, order, limit, after, visible_tip));
         }
         let _ = (search_key, order, limit, after);
         Ok(ckb_sdk::rpc::ckb_indexer::Pagination {
@@ -1813,14 +1823,22 @@ impl CkbChainClient for MockCkbChainClient {
             block_hash: None,
         };
         let state = self.state.read().unwrap();
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let visible_tip = self.visible_tip_limit(&state);
         let tx_hash: Hash256 = out_point.tx_hash().into();
         let output_index: u32 = out_point.index().unpack();
         let Some(response) = state.txs.get(&tx_hash) else {
             return Ok(unknown());
         };
-        let TxStatus::Committed(_, block_hash, _) = &response.tx_status else {
+        let TxStatus::Committed(created_block, block_hash, _) = &response.tx_status else {
             return Ok(unknown());
         };
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if visible_tip.is_some_and(|limit| *created_block > limit) {
+            return Ok(unknown());
+        }
+        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+        let _ = created_block;
         let Some(tx) = &response.transaction else {
             return Ok(unknown());
         };
@@ -1828,7 +1846,21 @@ impl CkbChainClient for MockCkbChainClient {
             return Ok(unknown());
         };
         let spent_committed = state.txs.values().any(|response| {
-            matches!(response.tx_status, TxStatus::Committed(..))
+            let committed_visible = match response.tx_status {
+                TxStatus::Committed(block, ..) => {
+                    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                    {
+                        visible_tip.is_none_or(|limit| block <= limit)
+                    }
+                    #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+                    {
+                        let _ = block;
+                        true
+                    }
+                }
+                _ => false,
+            };
+            committed_visible
                 && response
                     .transaction
                     .as_ref()
@@ -1864,6 +1896,10 @@ impl CkbChainClient for MockCkbChainClient {
             hook.before_client_request("get_tip_block_number").await?;
         }
         let state = self.state.read().unwrap();
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(visible_tip) = self.visible_tip_limit(&state) {
+            return Ok(visible_tip);
+        }
         #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
         if let Some(driver) = state.driver.as_ref() {
             return Ok(driver.current_tip(&state).number());

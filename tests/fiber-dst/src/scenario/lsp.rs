@@ -2807,12 +2807,13 @@ impl Driver {
                                     .then_some(()))
                             })?;
                         }
-                        // LSP SQLite DiskFault mid-delivery + restart recovery!
+                        // LSP SQLite DiskFault mid-delivery + abrupt power-loss WAL rollback!
                         12 => {
-                            let disk_fault = if rng.random_bool(0.5) {
-                                DiskFault::WriteIo
-                            } else {
-                                DiskFault::SyncIo
+                            let disk_fault = match rng.random_range(0..4) {
+                                0 => DiskFault::WriteIo,
+                                1 => DiskFault::TornWrite,
+                                2 => DiskFault::DiskFull,
+                                _ => DiskFault::SyncIo,
                             };
                             self.runtime.disks[lsp_node].arm(disk_fault);
                             let _ = self.pay(
@@ -2843,7 +2844,9 @@ impl Driver {
                             for _ in 0..4 {
                                 self.step()?;
                             }
+                            let _ = self.runtime.disks[lsp_node].begin_power_loss();
                             self.runtime.crash(lsp_node);
+                            let _ = self.runtime.disks[lsp_node].complete_power_loss();
                             self.runtime.disks[lsp_node].clear();
                             self.runtime.snapshot_offline_hold_deadlines(lsp_node);
                             self.runtime.restart(lsp_node);
@@ -3689,7 +3692,13 @@ impl Driver {
             .with_adversarial(seed ^ 0x6c73_7063_6861_6f73)
             .with_storage_chaos(seed ^ 0x6c73_7063_6861_6f73);
         let _ = lsp_node;
-        lsp_chaos.stop_at(self.runtime.elapsed() + Duration::from_millis(220));
+        let lsp_wave_now = self.runtime.elapsed();
+        lsp_chaos.begin_payment_wave(
+            seed ^ 0x6c73_7063_6861_6f73,
+            lsp_wave_now,
+            lsp_wave_now + Duration::from_millis(220),
+            inflight.len(),
+        );
         self.chaos = Some(lsp_chaos);
         self.coverage.hit("public_chaos_during_lsp");
 
@@ -5552,7 +5561,7 @@ impl Driver {
         let Some(towers) = &self.runtime.watchtowers else {
             return Ok(());
         };
-        if towers[lsp_node].mode != crate::tower::TowerMode::BuiltIn || !rng.random_ratio(1, 3) {
+        if towers[lsp_node].mode != crate::tower::TowerMode::BuiltIn || !rng.random_ratio(2, 3) {
             return Ok(());
         }
 

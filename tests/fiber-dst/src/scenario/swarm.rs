@@ -221,7 +221,9 @@ enum InWaveOfferState {
 }
 
 enum InWaveConflictRpcState {
-    Idle,
+    Idle {
+        retries: u8,
+    },
     AwaitReplies {
         payment_idx: usize,
         node: usize,
@@ -230,6 +232,27 @@ enum InWaveConflictRpcState {
         cancel_rx: Option<oneshot::Receiver<Result<(), CancelInvoiceError>>>,
         settle_ok: Option<bool>,
         cancel_ok: Option<bool>,
+        deadline_tick: usize,
+        retries: u8,
+    },
+    Done,
+}
+
+enum InWaveCoopCloseState {
+    Idle {
+        next_tick: usize,
+        retries: u8,
+    },
+    AwaitShutdownReply {
+        channel: Hash256,
+        funding_tx: Hash256,
+        rx: oneshot::Receiver<Result<(), String>>,
+        deadline_tick: usize,
+        retries: u8,
+    },
+    AwaitConfirmed {
+        channel: Hash256,
+        funding_tx: Hash256,
         deadline_tick: usize,
     },
     Done,
@@ -310,6 +333,7 @@ pub(super) struct InWaveChaosScheduler {
     offer_state: InWaveOfferState,
     conflict_rpc_state: InWaveConflictRpcState,
     force_close_state: InWaveForceCloseState,
+    coop_close_state: InWaveCoopCloseState,
     in_flight_ops: usize,
     gossip_flood_done: bool,
     clock_skew_applied: bool,
@@ -327,6 +351,7 @@ impl InWaveChaosScheduler {
         let update_tick = rng.random_range(2..=8);
         let offer_tick = rng.random_range(3..=10);
         let fc_tick = rng.random_range(6..=14);
+        let cc_tick = rng.random_range(10..=20);
         Self {
             rng,
             edges: edges
@@ -342,9 +367,13 @@ impl InWaveChaosScheduler {
             offer_state: InWaveOfferState::Idle {
                 next_tick: offer_tick,
             },
-            conflict_rpc_state: InWaveConflictRpcState::Idle,
+            conflict_rpc_state: InWaveConflictRpcState::Idle { retries: 0 },
             force_close_state: InWaveForceCloseState::Idle {
                 next_tick: fc_tick,
+                retries: 0,
+            },
+            coop_close_state: InWaveCoopCloseState::Idle {
+                next_tick: cc_tick,
                 retries: 0,
             },
             in_flight_ops: 0,
@@ -362,12 +391,24 @@ impl InWaveChaosScheduler {
         }
     }
 
+    fn coop_close_channel(&self) -> Option<Hash256> {
+        match &self.coop_close_state {
+            InWaveCoopCloseState::AwaitShutdownReply { channel, .. }
+            | InWaveCoopCloseState::AwaitConfirmed { channel, .. } => Some(*channel),
+            _ => None,
+        }
+    }
+
     fn has_active_close(&self) -> bool {
         matches!(
             self.force_close_state,
             InWaveForceCloseState::AwaitShutdownReply { .. }
                 | InWaveForceCloseState::AwaitCommitmentConfirmed { .. }
                 | InWaveForceCloseState::ReorgHold { .. }
+        ) || matches!(
+            self.coop_close_state,
+            InWaveCoopCloseState::AwaitShutdownReply { .. }
+                | InWaveCoopCloseState::AwaitConfirmed { .. }
         )
     }
 
@@ -382,6 +423,7 @@ impl InWaveChaosScheduler {
         self.advance_pending_offer(driver, tick, in_flight)?;
         self.advance_compound_adversarial(driver, tick, in_flight, payments)?;
         self.advance_force_close(driver, tick, in_flight)?;
+        self.advance_coop_close(driver, tick, in_flight)?;
         // Drive live GossipActor maintenance (`ChannelUpdate` & `BroadcastMessagesFilter` active
         // sync over real Turmoil TCP) periodically during active payment waves.
         if in_flight > 0 && tick > 0 && tick.is_multiple_of(10) {
@@ -475,9 +517,9 @@ impl InWaveChaosScheduler {
         let current = std::mem::replace(&mut self.conflict_rpc_state, InWaveConflictRpcState::Done);
         self.conflict_rpc_state = match current {
             InWaveConflictRpcState::Done => InWaveConflictRpcState::Done,
-            InWaveConflictRpcState::Idle => {
+            InWaveConflictRpcState::Idle { retries } => {
                 if tick < 8 {
-                    InWaveConflictRpcState::Idle
+                    InWaveConflictRpcState::Idle { retries }
                 } else if let Some((idx, node, hash, pre)) =
                     payments.iter().enumerate().find_map(|(idx, p)| {
                         let hold = p.order.hold?;
@@ -540,6 +582,7 @@ impl InWaveChaosScheduler {
                         settle_ok: None,
                         cancel_ok: None,
                         deadline_tick: tick + 40,
+                        retries,
                     }
                 } else if tick >= 30
                     && !payments.iter().any(|p| {
@@ -554,7 +597,7 @@ impl InWaveChaosScheduler {
                 {
                     InWaveConflictRpcState::Done
                 } else {
-                    InWaveConflictRpcState::Idle
+                    InWaveConflictRpcState::Idle { retries }
                 }
             }
             InWaveConflictRpcState::AwaitReplies {
@@ -566,6 +609,7 @@ impl InWaveChaosScheduler {
                 mut settle_ok,
                 mut cancel_ok,
                 deadline_tick,
+                retries,
             } => {
                 if let Some(rx) = settle_rx.as_mut() {
                     match rx.try_recv() {
@@ -611,10 +655,12 @@ impl InWaveChaosScheduler {
                         payments[payment_idx].hold_state = HoldState::Acknowledged;
                         driver.coverage.hit("in_wave_conflicting_rpc_real_hold_tlc");
                         InWaveConflictRpcState::Done
-                    } else if tick > deadline_tick {
-                        InWaveConflictRpcState::Done
+                    } else if retries < 4 {
+                        InWaveConflictRpcState::Idle {
+                            retries: retries + 1,
+                        }
                     } else {
-                        InWaveConflictRpcState::Idle
+                        InWaveConflictRpcState::Done
                     }
                 } else {
                     InWaveConflictRpcState::AwaitReplies {
@@ -626,6 +672,7 @@ impl InWaveChaosScheduler {
                         settle_ok,
                         cancel_ok,
                         deadline_tick,
+                        retries,
                     }
                 }
             }
@@ -690,10 +737,12 @@ impl InWaveChaosScheduler {
                                     && link_online >= 1
                                     && node_degree.get(&s).copied().unwrap_or(0) >= 2
                                     && node_degree.get(&r).copied().unwrap_or(0) >= 2;
+                                let coop_ch = self.coop_close_channel();
                                 if (tick < self.hot_ramp_ticks && self.hot_link == Some(key))
                                     || (link_online < 2 && !non_bridge_ok)
                                     || self.disabled_channels.contains(&(s, ch))
                                     || update_ch == Some(ch)
+                                    || coop_ch == Some(ch)
                                     || !driver.runtime.channel_online(s, r, &ch)
                                     || !driver.runtime.node_available(s)
                                     || !driver.runtime.node_available(r)
@@ -1172,6 +1221,190 @@ impl InWaveChaosScheduler {
         Ok(())
     }
 
+    fn advance_coop_close(
+        &mut self,
+        driver: &mut Driver,
+        tick: usize,
+        in_flight: usize,
+    ) -> Result<()> {
+        let current = std::mem::replace(&mut self.coop_close_state, InWaveCoopCloseState::Done);
+        self.coop_close_state = match current {
+            InWaveCoopCloseState::Done => InWaveCoopCloseState::Done,
+            InWaveCoopCloseState::Idle { next_tick, retries } => {
+                if tick < next_tick || (in_flight == 0 && tick < next_tick + 24) {
+                    InWaveCoopCloseState::Idle { next_tick, retries }
+                } else {
+                    let mut online_per_link: std::collections::BTreeMap<(usize, usize), usize> =
+                        std::collections::BTreeMap::new();
+                    let mut node_degree: std::collections::BTreeMap<usize, usize> =
+                        std::collections::BTreeMap::new();
+                    for &(s, r, ch, _) in &self.edges {
+                        if driver.runtime.channel_online(s, r, &ch) {
+                            let key = (s.min(r), s.max(r));
+                            *online_per_link.entry(key).or_default() += 1;
+                            *node_degree.entry(s).or_default() += 1;
+                            *node_degree.entry(r).or_default() += 1;
+                        }
+                    }
+                    let update_ch = match &self.update_state {
+                        InWaveUpdateState::AwaitOverflow { channel, .. }
+                        | InWaveUpdateState::AwaitDisable { channel, .. }
+                        | InWaveUpdateState::AwaitEnable { channel, .. } => Some(*channel),
+                        _ => None,
+                    };
+                    let fc_ch = self.force_close_channel();
+                    let candidates: Vec<(usize, usize, Hash256, Hash256, bool)> = self
+                        .edges
+                        .iter()
+                        .copied()
+                        .filter_map(|(s, r, ch, ftx)| {
+                            let key = (s.min(r), s.max(r));
+                            let link_online = online_per_link.get(&key).copied().unwrap_or(0);
+                            let safe_redundant = link_online >= 2
+                                || (tick >= next_tick + 20
+                                    && link_online >= 1
+                                    && node_degree.get(&s).copied().unwrap_or(0) >= 3
+                                    && node_degree.get(&r).copied().unwrap_or(0) >= 3);
+                            if (tick < self.hot_ramp_ticks && self.hot_link == Some(key))
+                                || !safe_redundant
+                                || self.disabled_channels.contains(&(s, ch))
+                                || update_ch == Some(ch)
+                                || fc_ch == Some(ch)
+                                || !driver.runtime.channel_online(s, r, &ch)
+                                || !driver.runtime.node_available(s)
+                                || !driver.runtime.node_available(r)
+                            {
+                                return None;
+                            }
+                            let has_tlc = driver
+                                .runtime
+                                .channel(s, &ch)
+                                .is_some_and(|st| st.any_tlc_pending());
+                            Some((s, r, ch, ftx, has_tlc))
+                        })
+                        .collect();
+                    let picked = candidates.iter().copied().find(|c| c.4).or_else(|| {
+                        (tick >= next_tick + 16)
+                            .then(|| candidates.first().copied())
+                            .flatten()
+                    });
+                    if let Some((s, r, ch, ftx, has_tlc)) = picked {
+                        let (closer, peer) = if self.rng.random() { (s, r) } else { (r, s) };
+                        let mutual = self.rng.random_bool(0.5);
+                        if let Ok(rx) = driver.runtime.request(closer, |reply| {
+                            FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                                channel_id: ch,
+                                command: ChannelCommand::Shutdown(
+                                    fnn::fiber::channel::ShutdownCommand {
+                                        close_script: None,
+                                        fee_rate: None,
+                                        force: false,
+                                    },
+                                    reply,
+                                ),
+                            })
+                        }) {
+                            if mutual {
+                                let _ = driver.runtime.request(peer, |reply| {
+                                    FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                                        channel_id: ch,
+                                        command: ChannelCommand::Shutdown(
+                                            fnn::fiber::channel::ShutdownCommand {
+                                                close_script: None,
+                                                fee_rate: None,
+                                                force: false,
+                                            },
+                                            reply,
+                                        ),
+                                    })
+                                });
+                            }
+                            driver.runtime.note(format_args!(
+                                "in-wave mid-flight coop-close {}-{} channel={ch} has_tlc={has_tlc} mutual={mutual}",
+                                NAMES[closer], NAMES[peer]
+                            ));
+                            InWaveCoopCloseState::AwaitShutdownReply {
+                                channel: ch,
+                                funding_tx: ftx,
+                                rx,
+                                deadline_tick: tick + 40,
+                                retries,
+                            }
+                        } else {
+                            InWaveCoopCloseState::Idle {
+                                next_tick: tick + 4,
+                                retries,
+                            }
+                        }
+                    } else {
+                        InWaveCoopCloseState::Idle { next_tick, retries }
+                    }
+                }
+            }
+            InWaveCoopCloseState::AwaitShutdownReply {
+                channel,
+                funding_tx,
+                mut rx,
+                deadline_tick,
+                retries,
+            } => match rx.try_recv() {
+                Ok(Ok(())) => InWaveCoopCloseState::AwaitConfirmed {
+                    channel,
+                    funding_tx,
+                    deadline_tick: tick + 260,
+                },
+                Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed) => {
+                    if retries < 6 {
+                        InWaveCoopCloseState::Idle {
+                            next_tick: tick + 6,
+                            retries: retries + 1,
+                        }
+                    } else {
+                        InWaveCoopCloseState::Done
+                    }
+                }
+                Err(oneshot::error::TryRecvError::Empty) if tick > deadline_tick => {
+                    if retries < 6 {
+                        InWaveCoopCloseState::Idle {
+                            next_tick: tick + 6,
+                            retries: retries + 1,
+                        }
+                    } else {
+                        InWaveCoopCloseState::Done
+                    }
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {
+                    InWaveCoopCloseState::AwaitShutdownReply {
+                        channel,
+                        funding_tx,
+                        rx,
+                        deadline_tick,
+                        retries,
+                    }
+                }
+            },
+            InWaveCoopCloseState::AwaitConfirmed {
+                channel,
+                funding_tx,
+                deadline_tick,
+            } => {
+                if driver.runtime.chain.funding_spend(funding_tx).is_some() {
+                    driver.coverage.hit("in_wave_coop_close_active_tlc");
+                    InWaveCoopCloseState::Done
+                } else if tick > deadline_tick {
+                    InWaveCoopCloseState::Done
+                } else {
+                    InWaveCoopCloseState::AwaitConfirmed {
+                        channel,
+                        funding_tx,
+                        deadline_tick,
+                    }
+                }
+            }
+        };
+        Ok(())
+    }
+
     fn advance_update_channel(
         &mut self,
         driver: &mut Driver,
@@ -1186,14 +1419,17 @@ impl InWaveChaosScheduler {
                     InWaveUpdateState::Idle { next_tick }
                 } else {
                     let fc_ch = self.force_close_channel();
+                    let cc_ch = self.coop_close_channel();
                     let hot_link = (tick < self.hot_ramp_ticks).then_some(self.hot_link).flatten();
                     let online_edges: Vec<(usize, usize, Hash256)> = self
                         .edges
                         .iter()
                         .copied()
                         .filter_map(|(s, r, ch, _)| {
-                            (fc_ch != Some(ch) && hot_link != Some(super::swarm::random::link(s, r)))
-                                .then_some((s, r, ch))
+                            (fc_ch != Some(ch)
+                                && cc_ch != Some(ch)
+                                && hot_link != Some(super::swarm::random::link(s, r)))
+                            .then_some((s, r, ch))
                         })
                         .filter(|&(sender, receiver, channel)| {
                             driver.runtime.channel_online(sender, receiver, &channel)
@@ -1832,6 +2068,14 @@ impl InWaveChaosScheduler {
             }
             InWaveForceCloseState::Idle { .. } | InWaveForceCloseState::Done => {}
         }
+        if let InWaveCoopCloseState::AwaitShutdownReply { funding_tx, .. }
+        | InWaveCoopCloseState::AwaitConfirmed { funding_tx, .. } =
+            std::mem::replace(&mut self.coop_close_state, InWaveCoopCloseState::Done)
+        {
+            if driver.runtime.chain.funding_spend(funding_tx).is_some() {
+                driver.coverage.hit("in_wave_coop_close_active_tlc");
+            }
+        }
         if let InWaveConflictRpcState::AwaitReplies {
             node,
             hash,
@@ -2189,7 +2433,10 @@ impl Driver {
                 window.advance(tick, &mut self.runtime, &self.coverage)?;
             }
             let payments_len = payments.len();
-            for payment in payments.iter_mut() {
+            for (idx, payment) in payments.iter_mut().enumerate() {
+                if completed[idx] {
+                    continue;
+                }
                 let order = &payment.order;
                 if matches!(payment.admission, Admission::Scheduled)
                     && tick >= order.tick
@@ -2333,7 +2580,13 @@ impl Driver {
                     ));
                 }
                 if let Some(plan) = order.hold {
-                    let wait_poll_stride = if payments_len > 256 { 4 } else { 2 };
+                    let wait_poll_stride = if payments_len > 1000 {
+                        12
+                    } else if payments_len > 256 {
+                        4
+                    } else {
+                        2
+                    };
                     let skip_hold_poll = matches!(
                         payment.admission,
                         Admission::Scheduled

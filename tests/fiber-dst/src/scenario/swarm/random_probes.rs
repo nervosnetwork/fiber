@@ -1571,12 +1571,60 @@ impl Driver {
             self.coverage.hit("chaos_rpc_watchtower_notify_isolation");
         }
 
-        // 2. LSP-01 chaos op: two distinct hosted tenants register the SAME payment_hash;
-        //    attacker settles a 1-shannon delivery first, then victim receives and settles
-        //    its delivery for the same payment_hash without cross-tenant blocking.
+        // 2. LSP-02 chaos op (unconditional — requires zero public payers!): saturate
+        //    max_active_tenants=2 with idle tenants in seeded LRU order, activate cold tenant[0]
+        //    without manual eviction, verify the exact LRU tenant is evicted, then restore.
         if lsp_state.tenant_ids.len() < 3 {
             return Ok(());
         }
+        let victim_w = 1usize;
+        let attacker_w = 2usize;
+        let victim_id = lsp_state.tenant_ids[victim_w].clone();
+        let attacker_id = lsp_state.tenant_ids[attacker_w].clone();
+        let cold_id = lsp_state.tenant_ids[0].clone();
+        let _ = self.lsp_call(|reply| {
+            LspServiceMessage::EvictTenant(cold_id.clone(), reply)
+        });
+        for w in [victim_w, attacker_w] {
+            if !is_wallet_online(&self.runtime, w) {
+                self.runtime.restart_wallet(w);
+                self.wait_wallet_online(w)?;
+            }
+        }
+        let (lru_id, mru_id) = if rng.random_bool(0.5) {
+            (victim_id.clone(), attacker_id.clone())
+        } else {
+            (attacker_id.clone(), victim_id.clone())
+        };
+        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(lru_id.clone(), reply))?;
+        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(mru_id.clone(), reply))?;
+        self.wait_tenant_idle(&lru_id)?;
+        self.wait_tenant_idle(&mru_id)?;
+
+        let _ = self
+            .lsp_call(|reply| LspServiceMessage::EnsureTenant(cold_id.clone(), reply))
+            .context("chaos LSP-02 VIOLATION: cold tenant blocked by idle active slots")?;
+        let statuses = self.lsp_call(LspServiceMessage::ListTenants)?;
+        let is_active = |id: &fnn::lsp::TenantId| {
+            statuses
+                .iter()
+                .find(|s| &s.record.tenant_id == id)
+                .is_some_and(|s| s.runtime_status == fnn::lsp::TenantRuntimeStatus::Active)
+        };
+        ensure!(
+            !is_active(&lru_id) && is_active(&mru_id) && is_active(&cold_id),
+            "chaos LSP-02 expected LRU {lru_id} evicted while {mru_id} & {cold_id} active; got {:?}",
+            statuses
+        );
+        // Restore victim & attacker active via automatic LRU eviction of cold_id.
+        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(mru_id.clone(), reply))?;
+        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(lru_id.clone(), reply))?;
+        self.wait_tenant_idle(&lru_id)?;
+        self.coverage.hit("chaos_lsp_active_tenant_lru_eviction");
+
+        // 3. LSP-01 chaos op: two distinct hosted tenants register the SAME payment_hash;
+        //    attacker settles a 1-shannon delivery first, then victim receives and settles
+        //    its delivery for the same payment_hash without cross-tenant blocking.
         let mut payers = Vec::new();
         for node in 0..node_count {
             if node == lsp_node || !self.runtime.node_available(node) {
@@ -1601,22 +1649,6 @@ impl Driver {
         }
         let payer_a = payers[0];
         let payer_b = payers[1];
-        let victim_w = 1usize;
-        let attacker_w = 2usize;
-        let victim_id = lsp_state.tenant_ids[victim_w].clone();
-        let attacker_id = lsp_state.tenant_ids[attacker_w].clone();
-        let _ = self.lsp_call(|reply| {
-            LspServiceMessage::EvictTenant(lsp_state.tenant_ids[0].clone(), reply)
-        });
-        for w in [victim_w, attacker_w] {
-            if !is_wallet_online(&self.runtime, w) {
-                self.runtime.restart_wallet(w);
-                self.wait_wallet_online(w)?;
-            }
-        }
-        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(victim_id.clone(), reply))?;
-        let _ =
-            self.lsp_call(|reply| LspServiceMessage::EnsureTenant(attacker_id.clone(), reply))?;
         self.wait_tenant_channel_online(&victim_id, lsp_state.tenant_channels[victim_w])?;
         self.wait_tenant_channel_online(&attacker_id, lsp_state.tenant_channels[attacker_w])?;
 
@@ -1704,41 +1736,6 @@ impl Driver {
         self.wait_tenant_idle(&attacker_id)?;
         self.wait_tenant_idle(&victim_id)?;
         self.coverage.hit("chaos_lsp_cross_tenant_duplicate_hash");
-
-        // 3. LSP-02 chaos op: saturate max_active_tenants=2 with idle victim/attacker in seeded
-        //    LRU order, activate cold tenant[0] without manual eviction, verify the exact LRU
-        //    tenant is evicted, then re-activate the evicted tenant via auto-LRU eviction.
-        let cold_id = lsp_state.tenant_ids[0].clone();
-        let (lru_id, mru_id) = if rng.random_bool(0.5) {
-            (victim_id.clone(), attacker_id.clone())
-        } else {
-            (attacker_id.clone(), victim_id.clone())
-        };
-        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(lru_id.clone(), reply))?;
-        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(mru_id.clone(), reply))?;
-        self.wait_tenant_idle(&lru_id)?;
-        self.wait_tenant_idle(&mru_id)?;
-
-        let _ = self
-            .lsp_call(|reply| LspServiceMessage::EnsureTenant(cold_id.clone(), reply))
-            .context("chaos LSP-02 VIOLATION: cold tenant blocked by idle active slots")?;
-        let statuses = self.lsp_call(LspServiceMessage::ListTenants)?;
-        let is_active = |id: &fnn::lsp::TenantId| {
-            statuses
-                .iter()
-                .find(|s| &s.record.tenant_id == id)
-                .is_some_and(|s| s.runtime_status == fnn::lsp::TenantRuntimeStatus::Active)
-        };
-        ensure!(
-            !is_active(&lru_id) && is_active(&mru_id) && is_active(&cold_id),
-            "chaos LSP-02 expected LRU {lru_id} evicted while {mru_id} & {cold_id} active; got {:?}",
-            statuses
-        );
-        // Restore victim & attacker active via automatic LRU eviction of cold_id.
-        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(mru_id.clone(), reply))?;
-        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(lru_id.clone(), reply))?;
-        self.wait_tenant_idle(&lru_id)?;
-        self.coverage.hit("chaos_lsp_active_tenant_lru_eviction");
         Ok(())
     }
 
@@ -2501,6 +2498,75 @@ impl Driver {
                         "swarm gossip chaos: spent FundingLock CA was accepted"
                     );
                     self.coverage.hit("swarm_gossip_phantom_ca_chaos");
+
+                    // Bug #15 + Bug #16 + PruneStaleGossipMessages verification on real GossipActor:
+                    // 1) TryBroadcastMessages must reject unannounced/future-timestamp/wrong-chain ChannelUpdates.
+                    let unannounced_op = OutPoint::new(Hash256::from([0x99; 32]).into(), 0);
+                    let poison_cu = fnn::fiber::types::ChannelUpdate {
+                        signature: None,
+                        chain_hash,
+                        channel_outpoint: unannounced_op.clone(),
+                        timestamp: u64::MAX,
+                        message_flags: fnn::fiber::types::ChannelUpdateMessageFlags::UPDATE_OF_NODE1,
+                        channel_flags: fnn::fiber::types::ChannelUpdateChannelFlags::empty(),
+                        tlc_expiry_delta: 1_000,
+                        tlc_minimum_value: 1_000,
+                        tlc_fee_proportional_millionths: 1_000,
+                    };
+                    handle
+                        .try_broadcast(vec![
+                            fnn::fiber::types::BroadcastMessageWithTimestamp::ChannelUpdate(
+                                poison_cu,
+                            ),
+                        ])
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    tick_rt(&rt, Duration::from_millis(20));
+                    ensure!(
+                        store.get_latest_channel_update(&unannounced_op, true).is_none(),
+                        "Bug #15 violation: unannounced/future-ts ChannelUpdate persisted via TryBroadcastMessages"
+                    );
+                    // 2) Same-millisecond bidirectional ChannelUpdate + T+1 update must not delete opposite direction.
+                    let same_ms_op = OutPoint::new(Hash256::from([0xaa; 32]).into(), 0);
+                    let mut cu1 = fnn::fiber::types::ChannelUpdate {
+                        signature: None,
+                        chain_hash,
+                        channel_outpoint: same_ms_op.clone(),
+                        timestamp: 1_700_000_100_000,
+                        message_flags: fnn::fiber::types::ChannelUpdateMessageFlags::UPDATE_OF_NODE1,
+                        channel_flags: fnn::fiber::types::ChannelUpdateChannelFlags::empty(),
+                        tlc_expiry_delta: 1_000,
+                        tlc_minimum_value: 1_000,
+                        tlc_fee_proportional_millionths: 1_000,
+                    };
+                    cu1.signature = Some(n1.sign(cu1.message_to_sign()));
+                    let mut cu2 = fnn::fiber::types::ChannelUpdate {
+                        signature: None,
+                        chain_hash,
+                        channel_outpoint: same_ms_op.clone(),
+                        timestamp: 1_700_000_100_000,
+                        message_flags: fnn::fiber::types::ChannelUpdateMessageFlags::UPDATE_OF_NODE2,
+                        channel_flags: fnn::fiber::types::ChannelUpdateChannelFlags::empty(),
+                        tlc_expiry_delta: 2_000,
+                        tlc_minimum_value: 1_000,
+                        tlc_fee_proportional_millionths: 1_000,
+                    };
+                    cu2.signature = Some(n2.sign(cu2.message_to_sign()));
+                    store.save_channel_update(cu1.clone());
+                    store.save_channel_update(cu2.clone());
+                    let mut cu1_next = cu1.clone();
+                    cu1_next.timestamp = 1_700_000_100_001;
+                    cu1_next.signature = Some(n1.sign(cu1_next.message_to_sign()));
+                    store.save_channel_update(cu1_next);
+                    ensure!(
+                        store.get_latest_channel_update(&same_ms_op, false).is_some(),
+                        "Bug #16 violation: node1 T+1 ChannelUpdate deleted node2's same-ms ChannelUpdate"
+                    );
+                    // 3) Exercise GossipActorMessage::PruneStaleGossipMessages on real GossipActor.
+                    handle
+                        .prune_stale(1_700_000_000_000)
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    tick_rt(&rt, Duration::from_millis(20));
+                    self.coverage.hit("swarm_gossip_try_broadcast_and_prune_hardened");
                 }
             }
         }

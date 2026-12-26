@@ -812,7 +812,9 @@ impl Injection {
             unreachable!("expected SQLite injection");
         };
         assert!(self.hit(harness), "SQLite fault must hit before crashing");
+        let _ = harness.disks[node].begin_power_loss();
         harness.crash(node);
+        let _ = harness.disks[node].complete_power_loss();
         harness.disks[node].clear();
         harness.snapshot_offline_hold_deadlines(node);
     }

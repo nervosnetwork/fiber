@@ -229,8 +229,9 @@ impl SimulatedChainDriver for SimulatedChainClock {
         order: Order,
         limit: u32,
         after: Option<JsonBytes>,
+        visible_tip: Option<u64>,
     ) -> Pagination<Cell> {
-        simulated_cells(state, key, order, limit, after, None)
+        simulated_cells(state, key, order, limit, after, visible_tip)
     }
 
     fn query_transactions(

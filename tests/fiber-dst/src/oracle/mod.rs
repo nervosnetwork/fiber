@@ -73,6 +73,15 @@ pub const SWARM_COVERAGE_PROBES: &[&str] = &[
     "in_wave_dry_run_concurrent_inflight",
     "in_wave_build_and_send_with_router",
     "in_wave_force_close",
+    "in_wave_coop_close_active_tlc",
+    "in_wave_conflicting_rpc_real_hold_tlc",
+    "in_wave_update_channel_numeric_policy",
+    "chaos_mutual_shutdown_tlc_race",
+    "peer_shutdown_during_hold_tlc",
+    "swarm_midhop_dynamic_channel_update_reroute",
+    "stale_backup_remote_force_close_reconciles",
+    "swarm_hot_edge_tlc_saturated",
+    "in_wave_bidirectional_hot_edge_saturation",
     "cch_lnd_forged_preimage_rejected",
     "in_wave_gossip_maintenance_tick",
 ];
@@ -2045,10 +2054,30 @@ pub(crate) fn audit_cch_orders(
                     "ConsistencyOracle: {label} failed CchOrder {hash} leaked payment_preimage"
                 );
             }
-            _ => {}
+            CchOrderStatus::Pending
+            | CchOrderStatus::IncomingAccepted
+            | CchOrderStatus::OutgoingInFlight => {
+                ensure!(
+                    order.payment_preimage.is_none(),
+                    "ConsistencyOracle: {label} non-settled {:?} CchOrder {hash} leaked payment_preimage",
+                    order.status
+                );
+            }
         }
         if let Some(fstore) = fiber_store {
             match (&order.incoming_invoice, order.status) {
+                (
+                    CchInvoice::Lightning(_),
+                    CchOrderStatus::Pending | CchOrderStatus::IncomingAccepted,
+                ) => {
+                    if let Some(session) = fstore.get_payment_session(hash) {
+                        ensure!(
+                            session.effective_status(fstore) != PaymentStatus::Success,
+                            "ConsistencyOracle: {label} {:?} ReceiveBTC CchOrder {hash} already has SUCCEEDED Fiber payment session",
+                            order.status
+                        );
+                    }
+                }
                 (CchInvoice::Lightning(_), CchOrderStatus::Failed) => {
                     if let Some(session) = fstore.get_payment_session(hash) {
                         ensure!(
@@ -2078,6 +2107,18 @@ pub(crate) fn audit_cch_orders(
                         "ConsistencyOracle: {label} {:?} ReceiveBTC CchOrder {hash} preimage disagrees with Fiber payment session",
                         order.status
                     );
+                }
+                (
+                    CchInvoice::Fiber(_),
+                    CchOrderStatus::Pending | CchOrderStatus::IncomingAccepted,
+                ) => {
+                    if let Some(inv_status) = fstore.get_invoice_status(&hash) {
+                        ensure!(
+                            inv_status != CkbInvoiceStatus::Paid,
+                            "ConsistencyOracle: {label} {:?} SendBTC CchOrder {hash} already has PAID incoming Fiber invoice",
+                            order.status
+                        );
+                    }
                 }
                 (CchInvoice::Fiber(_), CchOrderStatus::Failed) => {
                     if let Some(inv_status) = fstore.get_invoice_status(&hash) {
@@ -2112,6 +2153,12 @@ pub(crate) fn audit_cch_orders(
                         Hash256::from(HashAlgorithm::Sha256.hash(preimage)) == hash,
                         "ConsistencyOracle: {label} succeeded SendBTC CchOrder {hash} preimage hash mismatch"
                     );
+                    if let Some(stored_preimage) = fstore.get_preimage(&hash) {
+                        ensure!(
+                            stored_preimage == preimage,
+                            "ConsistencyOracle: {label} succeeded SendBTC CchOrder {hash} preimage disagrees with Fiber invoice store"
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -3225,10 +3272,12 @@ impl HostedChannelConservationOracle {
             return Ok(());
         }
         let lsp_store = harness.store(lsp_node)?;
+        let mut tenant_channel_ids: BTreeSet<Hash256> = BTreeSet::new();
         for ns in lsp_store.hosted_tenant_namespaces() {
             let tenant_store = lsp_store.namespaced(ns.clone());
             for tenant_ch in tenant_store.get_all_channel_states() {
                 let channel_id = tenant_ch.get_id();
+                tenant_channel_ids.insert(channel_id);
                 let Some(lsp_ch) = lsp_store.get_channel_actor_state(&channel_id) else {
                     if tenant_ch.state == ChannelState::ChannelReady {
                         coverage.record_never_violation("never:balance_conservation_violation");
@@ -3297,6 +3346,21 @@ impl HostedChannelConservationOracle {
         // session and the upstream TLC outcome (no uncompensated LSP loss or paying upstream
         // without downstream success).
         let lsp_meta = lsp_store.namespaced(NodeNamespace::lsp_metadata());
+        let public_peers: BTreeSet<fnn::fiber::types::Pubkey> =
+            harness.peers.iter().copied().collect();
+        for lsp_ch in lsp_store.get_all_channel_states() {
+            if lsp_ch.state == ChannelState::ChannelReady
+                && !public_peers.contains(&lsp_ch.remote_pubkey)
+                && !tenant_channel_ids.contains(&lsp_ch.get_id())
+            {
+                coverage.record_never_violation("never:balance_conservation_violation");
+                bail!(
+                    "HostedChannelConservationOracle: LSP has ChannelReady hosted channel {} (remote={:?}) missing from every tenant store",
+                    lsp_ch.get_id(),
+                    lsp_ch.remote_pubkey,
+                );
+            }
+        }
         let deliveries = lsp_meta.list_lsp_payment_deliveries().map_err(|err| {
             anyhow::anyhow!("HostedChannelConservationOracle: list_lsp_payment_deliveries: {err}")
         })?;
@@ -3348,6 +3412,19 @@ impl HostedChannelConservationOracle {
                             delivery_key.incoming_channel_id,
                             delivery_key.incoming_tlc_id,
                         );
+                    }
+                    let tenant_store = lsp_store
+                        .namespaced(NodeNamespace::hosted_tenant(delivery.tenant_id.as_str()));
+                    if let Some(inv_status) = tenant_store.get_invoice_status(&delivery.payment_hash)
+                    {
+                        if inv_status != CkbInvoiceStatus::Paid {
+                            coverage.record_never_violation("never:balance_conservation_violation");
+                            bail!(
+                                "HostedChannelConservationOracle: finalized Succeeded LSP delivery {} (tenant={}) has non-Paid tenant invoice status ({inv_status:?})",
+                                delivery.payment_hash,
+                                delivery.tenant_id,
+                            );
+                        }
                     }
                     if !upstream_fulfilled {
                         coverage.record_never_violation("never:balance_conservation_violation");
@@ -4102,6 +4179,21 @@ impl PublicChannelSymmetryOracle {
                 sides.len()
             );
             if sides.len() != 2 {
+                if let Some((node_a, a)) = sides.first() {
+                    if a.state == ChannelState::ChannelReady {
+                        if let Some(peer_idx) =
+                            harness.peers.iter().position(|pk| *pk == a.remote_pubkey)
+                        {
+                            if harness.node_available(peer_idx) {
+                                bail!(
+                                    "PublicChannelSymmetryOracle: one-sided channel loss — ChannelReady channel {channel_id} present on {} but missing from online peer {}",
+                                    NAMES[*node_a],
+                                    NAMES[peer_idx]
+                                );
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             let (node_a, a) = &sides[0];
@@ -4136,12 +4228,17 @@ impl PublicChannelSymmetryOracle {
                 a.shutdown_transaction_hash.as_ref(),
                 b.shutdown_transaction_hash.as_ref(),
             ) {
-                if matches!(a.state, ChannelState::Closed(f) if f.contains(CloseFlags::COOPERATIVE))
-                    && matches!(b.state, ChannelState::Closed(f) if f.contains(CloseFlags::COOPERATIVE))
-                {
+                let is_canonical_closed = |st: &ChannelActorState| {
+                    matches!(
+                        st.state,
+                        ChannelState::Closed(f)
+                            if !f.intersects(CloseFlags::FUNDING_ABORTED | CloseFlags::ABANDONED)
+                    )
+                };
+                if is_canonical_closed(a) && is_canonical_closed(b) {
                     ensure!(
                         tx_a == tx_b,
-                        "PublicChannelSymmetryOracle: cooperatively closed channel {channel_id} disagrees on shutdown_transaction_hash ({tx_a} vs {tx_b})"
+                        "PublicChannelSymmetryOracle: closed channel {channel_id} disagrees on shutdown_transaction_hash ({tx_a} vs {tx_b})"
                     );
                 }
             }

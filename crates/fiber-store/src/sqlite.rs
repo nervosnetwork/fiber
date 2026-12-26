@@ -102,11 +102,14 @@ impl StorageBackend for Store {
     }
 
     fn get<K: AsRef<[u8]>>(&self, key: K) -> Option<Vec<u8>> {
+        let conn = self.conn.lock().expect("lock poisoned");
         #[cfg(feature = "simulation")]
         if let Some(hook) = &self.batch_faults {
             hook.record_read(1);
+            if hook.should_flush_read_cache() {
+                let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            }
         }
-        let conn = self.conn.lock().expect("lock poisoned");
         match conn.query_row(
             "SELECT value FROM kv_store WHERE key = ?1",
             [key.as_ref()],
@@ -122,14 +125,17 @@ impl StorageBackend for Store {
         if keys.is_empty() {
             return Vec::new();
         }
-        #[cfg(feature = "simulation")]
-        if let Some(hook) = &self.batch_faults {
-            hook.record_read(keys.len() as u64);
-        }
         // One statement over all keys, so the values come from one database state even if a commit
         // lands right after. The connection is shared through this lock because `Connection` is not
         // `Sync`, and commits take the same lock, so a batch is never observed half applied.
         let conn = self.conn.lock().expect("lock poisoned");
+        #[cfg(feature = "simulation")]
+        if let Some(hook) = &self.batch_faults {
+            hook.record_read(keys.len() as u64);
+            if hook.should_flush_read_cache() {
+                let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            }
+        }
         let placeholders = vec!["?"; keys.len()].join(",");
         let mut statement = conn
             .prepare(&format!(
@@ -194,6 +200,12 @@ impl StorageBackend for Store {
         limit: usize,
     ) -> Vec<KVPair> {
         let conn = self.conn.lock().expect("lock poisoned");
+        #[cfg(feature = "simulation")]
+        if let Some(hook) = &self.batch_faults {
+            if hook.should_flush_read_cache() {
+                let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            }
+        }
 
         // Use LIMIT ?2 as a bind parameter so SQLite can cache the prepared
         // statement across calls with different limit values.  A limit of -1
