@@ -88,19 +88,19 @@ pub fn is_legal_channel_transition(prev: ChannelState, next: ChannelState) -> bo
             ChannelState::ShuttingDown(_) | ChannelState::Stale | ChannelState::Closed(_),
         ) => true,
         // Closed -> Closed must preserve the exact close-class once settled; while
-        // `WAITING_ONCHAIN_SETTLEMENT` is still active on both states, a competing force-close
-        // chain reorg may legitimately switch between live on-chain close classes
-        // (`UNCOOPERATIVE_LOCAL` <-> `UNCOOPERATIVE_REMOTE` / `COOPERATIVE`), never mixing with
-        // `ABANDONED`/`FUNDING_ABORTED` and never re-entering `WAITING_ONCHAIN_SETTLEMENT`.
+        // `WAITING_ONCHAIN_SETTLEMENT` is still active on `old_flags`, a competing force-close
+        // chain reorg may legitimately switch between uncooperative close classes
+        // (`UNCOOPERATIVE_LOCAL` <-> `UNCOOPERATIVE_REMOTE`), and the winning commitment may
+        // already have settled (`!new_wait`) before the next poll sample. Cooperative,
+        // `ABANDONED`/`FUNDING_ABORTED`, and already-settled close classes are strictly immutable,
+        // and `WAITING_ONCHAIN_SETTLEMENT` may never be re-entered once cleared.
         (ChannelState::Closed(old_flags), ChannelState::Closed(new_flags)) => {
             let abort_mask = CloseFlags::ABANDONED | CloseFlags::FUNDING_ABORTED;
             if (old_flags & abort_mask) != (new_flags & abort_mask) {
                 return false;
             }
-            let class_mask = CloseFlags::COOPERATIVE
-                | CloseFlags::UNCOOPERATIVE_LOCAL
-                | CloseFlags::UNCOOPERATIVE_REMOTE
-                | abort_mask;
+            let uncoop_mask = CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::UNCOOPERATIVE_REMOTE;
+            let class_mask = CloseFlags::COOPERATIVE | uncoop_mask | abort_mask;
             let old_wait = old_flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT);
             let new_wait = new_flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT);
             let old_conf = old_flags.contains(CloseFlags::ONCHAIN_SETTLEMENT_CONFIRMED);
@@ -113,11 +113,14 @@ pub fn is_legal_channel_transition(prev: ChannelState, next: ChannelState) -> bo
             if old_wait && new_wait && old_conf && !new_conf {
                 return false;
             }
-            if (old_flags & class_mask) != (new_flags & class_mask) {
-                // Only legal if BOTH states are still awaiting on-chain settlement (competing
-                // commitment reorg) and the new close class is non-empty.
-                let new_class = new_flags & class_mask;
-                return old_wait && new_wait && !new_class.is_empty();
+            let old_class = old_flags & class_mask;
+            let new_class = new_flags & class_mask;
+            if old_class != new_class {
+                let both_uncoop = !old_class.is_empty()
+                    && !new_class.is_empty()
+                    && (old_class & !uncoop_mask).is_empty()
+                    && (new_class & !uncoop_mask).is_empty();
+                return old_wait && both_uncoop;
             }
             true
         }

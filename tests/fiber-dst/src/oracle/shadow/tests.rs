@@ -133,10 +133,16 @@ fn transition_predicates_reject_all_backward_edges() {
         ),
         ChannelState::Closed(CloseFlags::COOPERATIVE),
     ));
-    assert!(!is_legal_channel_transition(
+    // Unsettled competing-reorg may switch between UNCOOPERATIVE_LOCAL and UNCOOPERATIVE_REMOTE
+    // (including settling before the next sample), while already-settled close classes are frozen.
+    assert!(is_legal_channel_transition(
         ChannelState::Closed(
-            CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::WAITING_ONCHAIN_SETTLEMENT
+            CloseFlags::UNCOOPERATIVE_REMOTE | CloseFlags::WAITING_ONCHAIN_SETTLEMENT
         ),
+        ChannelState::Closed(CloseFlags::UNCOOPERATIVE_LOCAL),
+    ));
+    assert!(!is_legal_channel_transition(
+        ChannelState::Closed(CloseFlags::UNCOOPERATIVE_LOCAL),
         ChannelState::Closed(CloseFlags::UNCOOPERATIVE_REMOTE),
     ));
     assert!(!is_legal_channel_transition(

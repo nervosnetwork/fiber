@@ -1810,8 +1810,10 @@ impl Driver {
             disk.restore_disk_snapshot(&clean_snap)
                 .map_err(|e| anyhow::anyhow!("restore after SilentBitrot: {e}"))?;
 
-            // 2. PhantomWrite: silently drops xWrite while returning SQLITE_OK; reopen fresh store
-            //    and prove the phantom key is genuinely absent while durable sentinel survives.
+            // 2. PhantomWrite: silently drops xWrite while returning SQLITE_OK; cut power before
+            //    dropping `store` so `sqlite3_close` cannot checkpoint RAM back onto disk, then
+            //    reopen fresh store and prove the phantom key is genuinely absent while durable
+            //    sentinel survives.
             {
                 let store = open_store_with_migration(
                     &dir,
@@ -1829,7 +1831,11 @@ impl Driver {
                     disk.hit() == Some(DiskFault::PhantomWrite),
                     "PhantomWrite did not fire on real SQLite write"
                 );
+                disk.begin_power_loss()
+                    .map_err(|e| anyhow::anyhow!("begin_power_loss after PhantomWrite: {e}"))?;
             }
+            disk.complete_power_loss()
+                .map_err(|e| anyhow::anyhow!("power loss after PhantomWrite: {e}"))?;
             disk.clear();
             {
                 let after_phantom = open_store_with_migration(
@@ -1853,9 +1859,11 @@ impl Driver {
             disk.restore_disk_snapshot(&clean_snap)
                 .map_err(|e| anyhow::anyhow!("restore after PhantomWrite: {e}"))?;
 
-            // 3. MisdirectPage: writes page payload to adjacent 4KiB offset; reopen fresh store
-            //    and assert SQLite either fails closed (`SQLITE_CORRUPT`) OR cleanly truncates the
-            //    misdirected WAL frame so the misdirected key never silently commits corrupted.
+            // 3. MisdirectPage: writes page payload to adjacent 4KiB offset; cut power before
+            //    dropping `store` so `sqlite3_close` cannot repair the WAL from RAM cache, then
+            //    reopen fresh store and assert SQLite either fails closed (`SQLITE_CORRUPT`) OR
+            //    cleanly truncates the misdirected WAL frame so the misdirected key never silently
+            //    commits corrupted.
             {
                 let store = open_store_with_migration(
                     &dir,
@@ -1873,7 +1881,11 @@ impl Driver {
                     disk.hit() == Some(DiskFault::MisdirectPage),
                     "MisdirectPage did not fire on real SQLite write"
                 );
+                disk.begin_power_loss()
+                    .map_err(|e| anyhow::anyhow!("begin_power_loss after MisdirectPage: {e}"))?;
             }
+            disk.complete_power_loss()
+                .map_err(|e| anyhow::anyhow!("power loss after MisdirectPage: {e}"))?;
             disk.clear();
             {
                 match open_store_with_migration(&dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
