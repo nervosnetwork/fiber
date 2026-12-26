@@ -2216,7 +2216,6 @@ fn test_wt02_reconcile_combined_terminal_witness_htlc_before_balance() {
         "unclaimed HTLC 1 in terminal sweep must still be recorded with preimage=None"
     );
 }
-
 #[test]
 fn test_build_settlement_tx_prioritizes_preimage_over_timeout_for_local_signer() {
     use crate::fiber::onchain_tlc_reconcile::tracked_settlement_tlcs;
