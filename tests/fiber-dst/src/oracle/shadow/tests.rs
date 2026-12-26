@@ -158,7 +158,12 @@ fn transition_predicates_reject_all_backward_edges() {
         ChannelState::ChannelReady
     ));
 
-    // Payment transitions: Failed retry/on-chain settle legal; Success terminal; Inflight !-> Created
+    // Payment transitions: inter-attempt retry (`Inflight -> Created`) & Failed retry/on-chain
+    // settle are legal; `Success` is strictly terminal.
+    assert!(is_legal_payment_transition(
+        PaymentStatus::Inflight,
+        PaymentStatus::Created
+    ));
     assert!(is_legal_payment_transition(
         PaymentStatus::Failed,
         PaymentStatus::Created
@@ -172,8 +177,12 @@ fn transition_predicates_reject_all_backward_edges() {
         PaymentStatus::Failed
     ));
     assert!(!is_legal_payment_transition(
-        PaymentStatus::Inflight,
+        PaymentStatus::Success,
         PaymentStatus::Created
+    ));
+    assert!(!is_legal_payment_transition(
+        PaymentStatus::Success,
+        PaymentStatus::Inflight
     ));
 
     // Invoice transitions: Expired -> Cancelled/Paid legal; Paid/Cancelled terminal; Received !-> Open

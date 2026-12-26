@@ -1297,6 +1297,19 @@ impl Driver {
             self.runtime.set_base_drop_rate_ppm(seed, 0);
             self.chaos.take();
             self.clear_node_clock_skews();
+            // Reset any link left half-open by a tail long-delay / clog / corrupt-wire frame at
+            // the end of chaos and wait for all topology links to re-establish bidirectionally.
+            for &(u, v) in links {
+                if !self.runtime.link(u, v) {
+                    self.runtime.reset_link(u, v);
+                }
+            }
+            self.until("topology links reconnected after chaos", |s| {
+                Ok(links
+                    .iter()
+                    .all(|&(u, v)| s.runtime.link(u, v))
+                    .then_some(()))
+            })?;
             self.runtime.sync_gossip()?;
             self.runtime.note("chaos recovery probes start");
         } else {

@@ -118,10 +118,11 @@ pub fn is_legal_channel_transition(prev: ChannelState, next: ChannelState) -> bo
 
 /// Legal state-transition classifier for [`PaymentStatus`].
 ///
-/// Production `send_payment_with_payment_data` allows retrying a `Failed` session (`Failed ->
-/// Created | Inflight | Success`), and on-chain preimage reconciliation can settle a previously
-/// `Failed` session to `Success`. `Success` is strictly terminal, and `Inflight` cannot regress
-/// back to `Created`.
+/// Production `calc_payment_status()` (`crates/fiber-types/src/payment.rs:1219-1229`) returns
+/// `Created` between failed retry attempts while `retry_times() < try_limit`, and
+/// `send_payment_with_payment_data` allows retrying a `Failed` session (`Failed -> Created |
+/// Inflight | Success`), while on-chain preimage reconciliation can settle a previously `Failed`
+/// session to `Success`. `Success` is strictly terminal and may never regress.
 pub fn is_legal_payment_transition(prev: PaymentStatus, next: PaymentStatus) -> bool {
     if prev == next {
         return true;
@@ -133,7 +134,7 @@ pub fn is_legal_payment_transition(prev: PaymentStatus, next: PaymentStatus) -> 
             PaymentStatus::Inflight | PaymentStatus::Success | PaymentStatus::Failed
         ) | (
             PaymentStatus::Inflight,
-            PaymentStatus::Success | PaymentStatus::Failed
+            PaymentStatus::Created | PaymentStatus::Success | PaymentStatus::Failed
         ) | (
             PaymentStatus::Failed,
             PaymentStatus::Created | PaymentStatus::Inflight | PaymentStatus::Success
