@@ -1526,6 +1526,7 @@ impl Driver {
                                 let msg = c.to_string();
                                 msg.contains("funding aborted on both endpoints")
                                     || msg.contains("timed out waiting for acceptance request")
+                                    || msg.contains("timed out waiting for quiet initial TCP connection")
                             }) =>
                     {
                         self.runtime.note(format_args!(
