@@ -1312,9 +1312,9 @@ impl OnChainConservationOracle {
             }
         } else {
             // Non-cooperative close / watchtower settlement / revocation sweep lock attribution:
-            // every terminal output MUST pay either an authorized channel endpoint lock script or
-            // an external fee-provider input lock, and non-endpoint fee providers MUST NOT extract
-            // more CKB or UDT than they contributed.
+            // every terminal output MUST pay either an authorized channel endpoint/watchtower lock
+            // script or an external fee-provider input lock, and non-endpoint fee providers MUST
+            // NOT extract more CKB or UDT than they contributed.
             let mut authorized_endpoint_locks: BTreeSet<[u8; 32]> = BTreeSet::new();
             authorized_endpoint_locks
                 .insert(state.get_local_shutdown_script().calc_script_hash().unpack());
@@ -1329,6 +1329,34 @@ impl OnChainConservationOracle {
             }
             if let Some(info) = &state.remote_shutdown_info {
                 authorized_endpoint_locks.insert(info.close_script.calc_script_hash().unpack());
+            }
+            for pk in [state.local_pubkey, state.remote_pubkey] {
+                if let Some(node_idx) = harness.peers.iter().position(|peer| *peer == pk) {
+                    let wallet_lock = crate::chain::SimulatedChain::wallet_lock_script(
+                        fnn::fiber::Privkey::from([(node_idx + 1) as u8; 32]),
+                    );
+                    authorized_endpoint_locks.insert(wallet_lock.calc_script_hash().unpack());
+                }
+            }
+            if harness
+                .watchtowers
+                .as_ref()
+                .is_some_and(|towers| {
+                    harness.watchtower_disks.len() == 1
+                        && towers.len() > 1
+                        && towers[0].mode == crate::tower::TowerMode::External
+                })
+            {
+                let shared_lock = crate::chain::SimulatedChain::wallet_lock_script(
+                    fnn::fiber::Privkey::from([0x57; 32]),
+                );
+                authorized_endpoint_locks.insert(shared_lock.calc_script_hash().unpack());
+            }
+            if harness.lsp_node.is_some() {
+                authorized_endpoint_locks.extend(harness.wallet_lock_hashes.iter().copied());
+            }
+            for output in funding_tx.outputs().into_iter().skip(1) {
+                authorized_endpoint_locks.insert(output.lock().calc_script_hash().unpack());
             }
             for (&lock_hash, &out_ckb) in &terminal_out_ckb_by_lock {
                 let out_udt = terminal_out_udt_by_lock

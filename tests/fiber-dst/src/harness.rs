@@ -60,6 +60,7 @@ pub(crate) struct Harness {
     pub(crate) lsp_slot: LspSlot,
     pub(crate) wallets: Wallets,
     pub(crate) wallet_dirs: Vec<PathBuf>,
+    pub(crate) wallet_lock_hashes: Vec<[u8; 32]>,
     pub(crate) secrets: Vec<(String, String)>,
     pub(crate) step_count: u64,
     partitioned_links: BTreeMap<(usize, usize), usize>,
@@ -184,6 +185,7 @@ impl Harness {
         let mut disks = Vec::with_capacity(count);
         let mut secrets: Vec<(String, String)> = Vec::new();
         let mut wallet_dirs: Vec<PathBuf> = Vec::new();
+        let mut wallet_lock_hashes: Vec<[u8; 32]> = Vec::new();
         for (index, key) in keys.into_iter().enumerate() {
             secrets.push((
                 format!("node_{}_privkey", NAMES[index]),
@@ -265,10 +267,16 @@ impl Harness {
                 ));
                 let wallet_dir = path.join(wallet_name);
                 wallet_dirs.push(wallet_dir.clone());
+                let wallet_funding_key = Privkey::from(funding_bytes);
+                let wallet_lock_hash: [u8; 32] =
+                    SimulatedChain::wallet_lock_script(wallet_funding_key.clone())
+                        .calc_script_hash()
+                        .unpack();
+                wallet_lock_hashes.push(wallet_lock_hash);
                 let wallet = WalletHost {
                     index: wallet_index,
                     root_key,
-                    funding_key: Privkey::from(funding_bytes),
+                    funding_key: wallet_funding_key,
                     lsp_index: setup.lsp_node,
                     lsp_pubkey: peers[setup.lsp_node],
                     lsp_slot: lsp_slot.clone(),
@@ -345,6 +353,7 @@ impl Harness {
             lsp_slot,
             wallets,
             wallet_dirs,
+            wallet_lock_hashes,
             secrets,
             step_count: 0,
             partitioned_links: BTreeMap::new(),
