@@ -4739,7 +4739,7 @@ impl Driver {
             if let Ok(inj) = (Fault::GossipLink {
                 from: relay,
                 to: peer,
-                fault: crate::host::GossipLinkFault::DropFrame,
+                fault: crate::host::GossipLinkFault::Blackhole,
             })
             .inject(&mut self.runtime)
             {

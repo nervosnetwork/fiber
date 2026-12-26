@@ -426,6 +426,7 @@ pub(crate) enum InjectedWireAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GossipLinkFault {
     DropFrame,
+    Blackhole,
     DelayFrame(Duration),
     PartialFrameEof,
 }
@@ -476,7 +477,10 @@ impl LinkControl {
     }
 
     fn take_gossip_fault(&self) -> Option<GossipLinkFault> {
-        let fault = self.gossip_fault.take()?;
+        let fault = match self.gossip_fault.get()? {
+            GossipLinkFault::Blackhole => GossipLinkFault::Blackhole,
+            _ => self.gossip_fault.take()?,
+        };
         self.gossip_fault_hits
             .set(self.gossip_fault_hits.get().saturating_add(1));
         Some(fault)
@@ -1194,7 +1198,7 @@ impl Host {
             let write_loop = async {
                 while let Some(payload) = outgoing.recv().await {
                     match peer.control.take_gossip_fault() {
-                        Some(GossipLinkFault::DropFrame) => {
+                        Some(GossipLinkFault::DropFrame | GossipLinkFault::Blackhole) => {
                             record(
                                 &self.trace,
                                 format_args!(
