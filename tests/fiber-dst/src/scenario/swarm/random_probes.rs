@@ -5381,7 +5381,9 @@ impl Driver {
         // --- Bug #29 probe: incomplete non-hold MPP shard (preimage stored) across restart ---
         // Use the reverse direct link `v -> u` with two fresh channels (`ch29_a`, `ch29_b`).
         let _ch29_a = self.public_edge(v, u, cap, 0)?.channel;
-        let ch29_b = self.public_edge(v, u, cap, 0)?.channel;
+        let ch29_b_edge = self.public_edge(v, u, cap, 0)?;
+        let ch29_b = ch29_b_edge.channel;
+        let ch29_b_funding = ch29_b_edge.funding_tx;
         self.step()?;
         let non_b29 = direct_cap_excluding(self, v, u, ch29_b);
         let amount29 = non_b29 + FUNDING_AMOUNT * 2;
@@ -5533,13 +5535,30 @@ impl Driver {
         })?;
         block_shard2.heal(&mut self.runtime);
         let _ = Fault::Disconnect(v, u).inject(&mut self.runtime)?;
+        // If `v` legitimately force-closed `ch29_b` during the `+122s` virtual clock jump while
+        // `block_shard2` blackholed `CommitmentSignedV2`/`ReestablishChannelV2`, finish its
+        // on-chain settlement so attempt 6 observes the on-chain TLC removal and drains cleanly.
+        if let Some(commitment) = self.runtime.chain.funding_spend(ch29_b_funding) {
+            self.start_watchtowers([v, u])?;
+            self.scan_onchain([v, u])?;
+            self.finish_onchain_close([v, u], ch29_b, commitment)?;
+        }
         // Under high WAN latency (`wan=20..250ms`), any post-restart retried shard may arrive
         // with a fresh `+120s` hold deadline or require extra ticks for `ReestablishChannelV2` +
         // `RemoveTlc` + `RevokeAndAckV2` round trips; advance past any residual hold deadline once
         // the initial drain pass hasn't finished yet.
         let mut drained = false;
+        let mut settled_force_close = false;
         for pass in 0..2 {
             for _ in 0..super::PHASE_TICKS {
+                if !settled_force_close {
+                    if let Some(commitment) = self.runtime.chain.funding_spend(ch29_b_funding) {
+                        self.start_watchtowers([v, u])?;
+                        self.scan_onchain([v, u])?;
+                        self.finish_onchain_close([v, u], ch29_b, commitment)?;
+                        settled_force_close = true;
+                    }
+                }
                 if self
                     .runtime
                     .payment_status(v, hash29)
@@ -5566,7 +5585,65 @@ impl Driver {
                 }
             }
         }
-        ensure!(drained, "timed out waiting for Bug #29 payment drained cleanly");
+        if !drained {
+            let v_status = self.runtime.payment_status(v, hash29);
+            let v_session = self.runtime.store(v).ok().and_then(|s| {
+                use fnn::fiber::graph::NetworkGraphStateStore as _;
+                s.get_payment_session(hash29)
+            });
+            let attempts_summary: Vec<_> = v_session
+                .as_ref()
+                .map(|sess| {
+                    sess.attempts()
+                        .map(|a| {
+                            (
+                                a.id,
+                                a.status,
+                                a.route.nodes.first().map(|h| h.channel_outpoint.clone()),
+                                a.last_error.clone(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let u_inv = self
+                .runtime
+                .store(u)
+                .ok()
+                .and_then(|s| s.get_invoice_status(&hash29));
+            let u_holds = self
+                .runtime
+                .store(u)
+                .ok()
+                .map(|s| s.get_payment_hold_tlcs(hash29))
+                .unwrap_or_default();
+            let ch_b_v = self.runtime.channel(v, &ch29_b).map(|st| {
+                (
+                    st.state,
+                    st.connectivity_state,
+                    st.reestablishing,
+                    st.tlc_state.waiting_ack,
+                    st.tlc_state.offered_tlcs.tlcs.len(),
+                    st.tlc_state.received_tlcs.tlcs.len(),
+                )
+            });
+            let ch_b_u = self.runtime.channel(u, &ch29_b).map(|st| {
+                (
+                    st.state,
+                    st.connectivity_state,
+                    st.reestablishing,
+                    st.tlc_state.waiting_ack,
+                    st.tlc_state.offered_tlcs.tlcs.len(),
+                    st.tlc_state.received_tlcs.tlcs.len(),
+                )
+            });
+            anyhow::bail!(
+                "timed out waiting for Bug #29 payment drained cleanly (v={} u={} v_status={v_status:?} u_inv={u_inv:?} u_holds={} ch29_b_v={ch_b_v:?} ch29_b_u={ch_b_u:?} attempts={attempts_summary:?})",
+                NAMES[v],
+                NAMES[u],
+                u_holds.len(),
+            );
+        }
         self.coverage.hit("swarm_bug29_nonhold_mpp_restart_timeout");
         Ok(())
     }
