@@ -102,7 +102,7 @@ pub fn run_coverage_fixture(name: &str, seed: u64) -> Result<Option<RunOutput>> 
             oracle.audit_secret_hygiene(&driver.runtime, &trace.borrow(), &coverage)?;
             Ok::<_, anyhow::Error>(compute_state_digest(&driver.runtime))
         })?;
-        oracle.check(false, &coverage)?;
+        oracle.check(0, &coverage)?;
         Ok::<_, anyhow::Error>(state)
     });
     let state_digest = result.with_context(|| {

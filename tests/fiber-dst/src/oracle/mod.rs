@@ -88,6 +88,16 @@ pub const SWARM_COVERAGE_PROBES: &[&str] = &[
     "swarm_bug20_invoiceless_preimage_oracle_blocked",
     "swarm_bug28_mpp_partial_settle_safe",
     "swarm_bug29_nonhold_mpp_restart_timeout",
+    "in_wave_multishard_mpp_split",
+    "in_wave_concurrent_mpp_burst",
+    "swarm_liquidity_oscillation_settled",
+    "chaos_same_hash_relay_restart",
+    "chaos_queued_forward_same_hash_restart",
+    "in_wave_force_close_reorg",
+    "in_wave_force_close_eclipse_opposing_skew",
+    "swarm_bug40_build_router_expiry_and_policy",
+    "swarm_bug44_early_opening_is_risk_of_penalty",
+    "swarm_bug50_self_payment_max_fee_enforced",
 ];
 
 /// Machine-readable report emitted by `--report-json` for mechanical telemetry and determinism gates.
@@ -957,7 +967,13 @@ impl OnChainConservationOracle {
             }
             let store = harness.store(node)?;
             let scope = format!("node {name}");
-            for state in store.get_all_channel_states() {
+            for (_, ch_id, ch_state) in store.get_channel_states(None) {
+                if !ch_state.is_closed() {
+                    continue;
+                }
+                let Some(state) = harness.channel(node, &ch_id) else {
+                    continue;
+                };
                 Self::audit_channel(
                     harness,
                     &scope,
@@ -974,7 +990,13 @@ impl OnChainConservationOracle {
                 for ns in store.hosted_tenant_namespaces() {
                     let tenant_store = store.namespaced(ns.clone());
                     let scope = format!("tenant {ns:?}");
-                    for state in tenant_store.get_all_channel_states() {
+                    for (_, ch_id, ch_state) in tenant_store.get_channel_states(None) {
+                        if !ch_state.is_closed() {
+                            continue;
+                        }
+                        let Some(state) = tenant_store.get_channel_actor_state(&ch_id) else {
+                            continue;
+                        };
                         Self::audit_channel(
                             harness,
                             &scope,
@@ -2815,19 +2837,29 @@ fn audit_opening_records_for_scope(
 
     for record in store.get_channel_open_records() {
         let actor_state = store.get_channel_actor_state(&record.channel_id);
-        if record.status == ChannelOpeningStatus::WaitingForPeer {
+        let is_non_terminal_opening = matches!(
+            record.status,
+            ChannelOpeningStatus::WaitingForPeer
+                | ChannelOpeningStatus::FundingTxBuilding
+                | ChannelOpeningStatus::FundingTxBroadcasted
+        );
+        if is_non_terminal_opening {
             if let Some(state) = actor_state.as_ref() {
                 if let ChannelState::Closed(flags) = state.state {
                     if flags.contains(CloseFlags::ABANDONED)
                         || flags.contains(CloseFlags::FUNDING_ABORTED)
                     {
                         bail!(
-                            "OpeningRecordOracle: {scope} channel {} is Closed({flags:?}) yet opening record is stuck in WaitingForPeer",
-                            record.channel_id
+                            "OpeningRecordOracle: {scope} channel {} is Closed({flags:?}) yet opening record is stuck in {:?}",
+                            record.channel_id,
+                            record.status
                         );
                     }
                 }
-            } else if record.is_acceptor && now_ms.saturating_sub(record.created_at) > expiry_ms {
+            } else if record.status == ChannelOpeningStatus::WaitingForPeer
+                && record.is_acceptor
+                && now_ms.saturating_sub(record.created_at) > expiry_ms
+            {
                 bail!(
                     "OpeningRecordOracle: {scope} expired inbound opening record {} lingered in WaitingForPeer (age={}ms > {}ms)",
                     record.channel_id,
@@ -4886,7 +4918,15 @@ impl UniversalPaymentAndRelayOracle {
                             .settlement_data
                             .tlcs
                             .iter()
-                            .filter(|t| t.payment_hash == out_hash)
+                            .filter(|t| {
+                                let local_id = if record.for_remote {
+                                    t.tlc_id
+                                } else {
+                                    t.tlc_id.flip()
+                                };
+                                t.payment_hash == out_hash
+                                    && local_id == fnn::fiber_types::TLCId::Received(in_tlc)
+                            })
                             .map(|t| t.payment_amount)
                             .sum();
                         ensure!(
@@ -5296,10 +5336,13 @@ impl ResourceLifecycleOracle {
         coverage: &CoverageTracker,
     ) -> Result<()> {
         let check_closed_channels = |scope: &str, store: &Store| -> Result<()> {
-            for state in store.get_all_channel_states() {
-                if !state.is_closed() {
+            for (_, ch_id, ch_state) in store.get_channel_states(None) {
+                if !ch_state.is_closed() {
                     continue;
                 }
+                let Some(state) = store.get_channel_actor_state(&ch_id) else {
+                    continue;
+                };
                 if state.reestablishing {
                     coverage.record_never_violation("never:resource_lifecycle_violation");
                     bail!(
@@ -5401,7 +5444,7 @@ mod tests {
             oracle.register_secrets(&[("test_secret".to_owned(), secret_hex.clone())]);
             tracing::info!(secret = %secret_hex, "structured field before message");
             let coverage = CoverageTracker::default();
-            oracle.check(false, &coverage)
+            oracle.check(0, &coverage)
         });
         assert!(
             result

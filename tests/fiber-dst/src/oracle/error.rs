@@ -52,9 +52,31 @@ const FORBIDDEN_ERROR_PATTERNS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Collected `ERROR` event captured during a single deterministic simulation run.
+/// Patterns of `WARN`-level logs emitted by production Fiber actors that indicate silent
+/// invariant/settlement corruption rather than transient transport/disk chaos.
+const FORBIDDEN_WARN_PATTERNS: &[(&str, &str)] = &[
+    (
+        "Settlement direction mismatch for channel",
+        "on-chain settlement direction disagreed with local channel state",
+    ),
+    (
+        "Skipping invalid settlement snapshot",
+        "invalid settlement snapshot persisted or fed to watchtower",
+    ),
+    (
+        "Ignoring mismatched on-chain settlement identity for channel",
+        "mismatched on-chain settlement identity detected during reconciliation",
+    ),
+    (
+        "local fulfill preimage does not match on-chain preimage",
+        "local fulfill preimage diverged from confirmed on-chain preimage",
+    ),
+];
+
+/// Collected `ERROR` (or forbidden `WARN`) event captured during a single deterministic simulation run.
 #[derive(Clone, Debug)]
 pub(crate) struct CapturedError {
+    pub(crate) level: Level,
     pub(crate) target: String,
     pub(crate) message: String,
 }
@@ -224,16 +246,18 @@ impl ErrorOracle {
             .register(secrets);
     }
 
-    /// Check captured `ERROR` events against forbidden protocol-violation patterns and verify zero
-    /// secret leaks across all tracing logs, logical traces, wallet session files, and unpaid
-    /// hold-invoice preimages.
-    /// Any `Actor unexpectedly panicked` fails unless a fatal injected SQLite disk fault actually
-    /// fired during the run AND the panic message reflects an injected SQLite I/O or disk-full error.
+    /// Check captured `ERROR` and forbidden `WARN` events against protocol-violation patterns and
+    /// verify zero secret leaks across all tracing logs, logical traces, wallet session files, and
+    /// unpaid hold-invoice preimages.
+    /// Any `Actor unexpectedly panicked` fails unless a matching fatal injected SQLite disk fault
+    /// class actually fired during the run (`disk_fault_mask` from `Disk::hit_fault_mask()`).
     pub(crate) fn check(
         &self,
-        disk_fault_actually_hit: bool,
+        disk_fault_mask: u8,
         coverage: &CoverageTracker,
     ) -> Result<()> {
+        use crate::sqlite_vfs::DiskFault;
+
         let leaks = self.secret_leaks.lock().expect("secret leak lock");
         if let Some(first) = leaks.first() {
             coverage.record_never_violation("never:secret_hygiene_violation");
@@ -251,9 +275,29 @@ impl ErrorOracle {
                 hex::encode(second),
             );
         }
+        let io_mask = DiskFault::WriteIo.bit()
+            | DiskFault::TornWrite.bit()
+            | DiskFault::SyncIo.bit()
+            | DiskFault::ReadIo.bit();
+        let full_mask = DiskFault::DiskFull.bit();
+        let locked_mask = DiskFault::Locked.bit();
+        let any_fatal_disk_fault = (disk_fault_mask & (io_mask | full_mask | locked_mask)) != 0;
         let errors = self.errors.lock().expect("error oracle lock");
         for entry in errors.iter() {
-            let is_injected_sqlite_poison_cascade = disk_fault_actually_hit
+            if entry.level == Level::WARN {
+                for &(pattern, reason) in FORBIDDEN_WARN_PATTERNS {
+                    if entry.message.contains(pattern) {
+                        coverage.record_never_violation("never:forbidden_error_log");
+                        bail!(
+                            "ErrorOracle caught forbidden warning ({reason}): [{}] {}",
+                            entry.target,
+                            entry.message
+                        );
+                    }
+                }
+                continue;
+            }
+            let is_injected_sqlite_poison_cascade = any_fatal_disk_fault
                 && entry.message.contains("lock poisoned")
                 && ((entry.target.starts_with("fnn::actors")
                     && entry.message.contains("Actor unexpectedly panicked"))
@@ -276,18 +320,21 @@ impl ErrorOracle {
             if entry.message.contains("Actor unexpectedly panicked")
                 || entry.message.contains("Watchtower periodic check panicked")
             {
-                let is_injected_disk_error = entry.message.contains("disk I/O error")
-                    || entry.message.contains("database or disk is full")
-                    || entry.message.contains("database is locked")
-                    || entry.message.contains("database table is locked")
-                    || entry.message.contains("SQLITE_IOERR")
-                    || entry.message.contains("SQLITE_FULL")
-                    || entry.message.contains("SQLITE_LOCKED")
-                    || is_injected_sqlite_poison_cascade;
-                if !(disk_fault_actually_hit && is_injected_disk_error) {
+                let matches_io = (disk_fault_mask & io_mask) != 0
+                    && (entry.message.contains("disk I/O error")
+                        || entry.message.contains("SQLITE_IOERR"));
+                let matches_full = (disk_fault_mask & full_mask) != 0
+                    && (entry.message.contains("database or disk is full")
+                        || entry.message.contains("SQLITE_FULL"));
+                let matches_locked = (disk_fault_mask & locked_mask) != 0
+                    && (entry.message.contains("database is locked")
+                        || entry.message.contains("database table is locked")
+                        || entry.message.contains("SQLITE_LOCKED"));
+                if !(matches_io || matches_full || matches_locked || is_injected_sqlite_poison_cascade)
+                {
                     coverage.record_never_violation("never:unexpected_actor_panic");
                     bail!(
-                        "ErrorOracle caught unexpected actor panic (disk_fault_hit={disk_fault_actually_hit}): [{}] {}",
+                        "ErrorOracle caught unexpected actor panic (disk_fault_mask=0x{disk_fault_mask:02x}): [{}] {}",
                         entry.target,
                         entry.message
                     );
@@ -507,11 +554,17 @@ impl ErrorOracleLayer {
                 .push(format!("secret {label} appeared in [{level}] {target}"));
         }
         drop(secrets);
-        if level == Level::ERROR {
+        if level == Level::ERROR
+            || (level == Level::WARN
+                && FORBIDDEN_WARN_PATTERNS
+                    .iter()
+                    .any(|&(pat, _)| rendered.contains(pat)))
+        {
             self.errors
                 .lock()
                 .expect("error oracle lock")
                 .push(CapturedError {
+                    level,
                     target: target.to_owned(),
                     message: rendered.to_owned(),
                 });

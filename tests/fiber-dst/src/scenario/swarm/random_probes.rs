@@ -4802,75 +4802,131 @@ impl Driver {
                 }
             }
         }
-        let chosen = if let Some(&pick) = candidates.choose(rng) {
-            pick
-        } else {
-            let [a, b, _, d] = core;
-            let e1 = self.open_between(
-                a,
-                b,
-                FUNDING_AMOUNT,
-                super::RELAY_FEE_PPM,
-                true,
-                OpeningFault::None,
-            )?;
-            let e2 = self.open_between(
-                b,
-                d,
-                FUNDING_AMOUNT,
-                super::RELAY_FEE_PPM,
-                true,
-                OpeningFault::None,
-            )?;
-            self.runtime.sync_gossip()?;
-            (a, b, d, e1.channel, e2.channel)
-        };
-        let (payer, relay, payee, ch1, ch2) = chosen;
-
-        let Some(st1) = self.runtime.channel(payer, &ch1) else {
-            return Ok(());
-        };
-        let Some(st2) = self.runtime.channel(relay, &ch2) else {
-            return Ok(());
-        };
-        let (Some(op1), Some(op2)) = (
-            st1.get_funding_transaction_outpoint(),
-            st2.get_funding_transaction_outpoint(),
-        ) else {
-            return Ok(());
-        };
+        self.runtime.sync_gossip()?;
+        candidates.shuffle(rng);
+        let mut selected = None;
+        for cand in candidates {
+            let (payer, relay, payee, ch1, ch2) = cand;
+            let (Some(st1), Some(st2)) = (
+                self.runtime.channel(payer, &ch1),
+                self.runtime.channel(relay, &ch2),
+            ) else {
+                continue;
+            };
+            let (Some(op1), Some(op2)) = (
+                st1.get_funding_transaction_outpoint(),
+                st2.get_funding_transaction_outpoint(),
+            ) else {
+                continue;
+            };
+            let relay_pk = self.runtime.peers[relay];
+            let payee_pk = self.runtime.peers[payee];
+            let build_reply = self.runtime.request(payer, |reply| {
+                FiberActorCommand::BuildPaymentRouter(
+                    fnn::fiber::network::BuildRouterCommand {
+                        amount: Some(AMOUNT),
+                        udt_type_script: None,
+                        hops_info: vec![
+                            fnn::fiber::network::HopRequire {
+                                pubkey: relay_pk,
+                                channel_outpoint: Some(op1.clone()),
+                            },
+                            fnn::fiber::network::HopRequire {
+                                pubkey: payee_pk,
+                                channel_outpoint: Some(op2.clone()),
+                            },
+                        ],
+                        final_tlc_expiry_delta: None,
+                    },
+                    reply,
+                )
+            })?;
+            if let Ok(res) = self.reply("midhop probe BuildPaymentRouter", build_reply) {
+                if res.router_hops.len() == 2 {
+                    selected = Some((
+                        payer,
+                        relay,
+                        payee,
+                        ch1,
+                        ch2,
+                        op1,
+                        op2,
+                        st2.local_tlc_info.tlc_fee_proportional_millionths,
+                        res.router_hops,
+                    ));
+                    break;
+                }
+            }
+        }
+        let (payer, relay, payee, _ch1, ch2, _op1, op2, orig_fee_rate, stale_hops) =
+            if let Some(found) = selected {
+                found
+            } else {
+                let [a, b, _, d] = core;
+                let e1 = self.open_between(
+                    a,
+                    b,
+                    FUNDING_AMOUNT,
+                    super::RELAY_FEE_PPM,
+                    true,
+                    OpeningFault::None,
+                )?;
+                let e2 = self.open_between(
+                    b,
+                    d,
+                    FUNDING_AMOUNT,
+                    super::RELAY_FEE_PPM,
+                    true,
+                    OpeningFault::None,
+                )?;
+                self.runtime.sync_gossip()?;
+                let op1 = self
+                    .runtime
+                    .channel(a, &e1.channel)
+                    .and_then(|st| st.get_funding_transaction_outpoint())
+                    .context("midhop fallback missing op1")?;
+                let op2 = self
+                    .runtime
+                    .channel(b, &e2.channel)
+                    .and_then(|st| st.get_funding_transaction_outpoint())
+                    .context("midhop fallback missing op2")?;
+                let orig_fee_rate = self
+                    .runtime
+                    .channel(b, &e2.channel)
+                    .map_or(super::RELAY_FEE_PPM, |st| {
+                        st.local_tlc_info.tlc_fee_proportional_millionths
+                    });
+                let build_reply = self.runtime.request(a, |reply| {
+                    FiberActorCommand::BuildPaymentRouter(
+                        fnn::fiber::network::BuildRouterCommand {
+                            amount: Some(AMOUNT),
+                            udt_type_script: None,
+                            hops_info: vec![
+                                fnn::fiber::network::HopRequire {
+                                    pubkey: self.runtime.peers[b],
+                                    channel_outpoint: Some(op1.clone()),
+                                },
+                                fnn::fiber::network::HopRequire {
+                                    pubkey: self.runtime.peers[d],
+                                    channel_outpoint: Some(op2.clone()),
+                                },
+                            ],
+                            final_tlc_expiry_delta: None,
+                        },
+                        reply,
+                    )
+                })?;
+                let res = self.reply("midhop fallback BuildPaymentRouter", build_reply)?;
+                ensure!(
+                    res.router_hops.len() == 2,
+                    "midhop fallback expected 2 router hops, got {}",
+                    res.router_hops.len()
+                );
+                (a, b, d, e1.channel, e2.channel, op1, op2, orig_fee_rate, res.router_hops)
+            };
         let relay_pk = self.runtime.peers[relay];
         let payee_pk = self.runtime.peers[payee];
         let is_node1 = relay_pk < payee_pk;
-        let orig_fee_rate = st2.local_tlc_info.tlc_fee_proportional_millionths;
-
-        // Build the exact stale 2-hop router directly from `payer`'s live `NetworkGraph` BEFORE
-        // raising `relay`'s fee rate, so `SendPaymentWithRouter` is guaranteed to pass `payer`'s
-        // local route validation while `relay` rejects with `FeeInsufficient`.
-        let build_reply = self.runtime.request(payer, |reply| {
-            FiberActorCommand::BuildPaymentRouter(
-                fnn::fiber::network::BuildRouterCommand {
-                    amount: Some(AMOUNT),
-                    udt_type_script: None,
-                    hops_info: vec![
-                        fnn::fiber::network::HopRequire {
-                            pubkey: relay_pk,
-                            channel_outpoint: Some(op1.clone()),
-                        },
-                        fnn::fiber::network::HopRequire {
-                            pubkey: payee_pk,
-                            channel_outpoint: Some(op2.clone()),
-                        },
-                    ],
-                    final_tlc_expiry_delta: None,
-                },
-                reply,
-            )
-        })?;
-        let stale_hops = match self.reply("midhop probe BuildPaymentRouter", build_reply) {
-            Ok(res) if res.router_hops.len() == 2 => res.router_hops,
-            _ => return Ok(()),
-        };
         let built_fee = stale_hops[0]
             .amount_received
             .saturating_sub(stale_hops[1].amount_received);
@@ -5021,23 +5077,45 @@ impl Driver {
         use fnn::invoice::PreimageStore as _;
 
         let mut rng = domain_rng(seed, b"bug20pre");
-        let candidate = edges.iter().find_map(|e| {
-            let (a, b) = if rng.random() {
-                (e.sender, e.receiver)
-            } else {
-                (e.receiver, e.sender)
-            };
-            (self.runtime.node_available(a)
-                && self.runtime.node_available(b)
-                && self.runtime.channel_online(a, b, &e.channel)
-                && self
-                    .runtime
-                    .channel(a, &e.channel)
-                    .is_some_and(|st| st.local_tlc_info.enabled && st.get_local_balance() >= 50_000))
-            .then_some((a, b))
-        });
-        let Some((attacker, victim)) = candidate else {
-            return Ok(());
+        let mut candidates: Vec<(usize, usize, ckb_types::packed::OutPoint)> = edges
+            .iter()
+            .filter_map(|e| {
+                let (a, b) = if rng.random() {
+                    (e.sender, e.receiver)
+                } else {
+                    (e.receiver, e.sender)
+                };
+                if !self.runtime.node_available(a)
+                    || !self.runtime.node_available(b)
+                    || !self.runtime.channel_online(a, b, &e.channel)
+                {
+                    return None;
+                }
+                let st = self.runtime.channel(a, &e.channel)?;
+                let op = st.get_funding_transaction_outpoint()?;
+                (st.local_tlc_info.enabled && st.get_local_balance() >= 50_000)
+                    .then_some((a, b, op))
+            })
+            .collect();
+        candidates.shuffle(&mut rng);
+        let (attacker, victim, funding_outpoint) = if let Some(pick) = candidates.into_iter().next()
+        {
+            pick
+        } else {
+            let e = self.open_between(
+                0,
+                1,
+                FUNDING_AMOUNT,
+                super::RELAY_FEE_PPM,
+                true,
+                OpeningFault::None,
+            )?;
+            let op = self
+                .runtime
+                .channel(0, &e.channel)
+                .and_then(|st| st.get_funding_transaction_outpoint())
+                .context("bug20 fallback missing funding outpoint")?;
+            (0, 1, op)
         };
         let secret_preimage = Hash256::from(rng.random::<[u8; 32]>());
         let secret_hash: Hash256 = HashAlgorithm::CkbHash.hash(secret_preimage).into();
@@ -5059,30 +5137,51 @@ impl Driver {
             )
         })?;
         let submit_res = self.reply("bug20 probe SendPayment", reply);
-        if submit_res.is_ok() {
-            self.until("bug20 invoice-less non-keysend payment resolves", |s| {
-                let st = s.runtime.payment_status(attacker, secret_hash);
-                Ok(st.filter(|st| matches!(st, PaymentStatus::Success | PaymentStatus::Failed)))
+        if submit_res.is_err() {
+            // Fall back to explicit `SendPaymentWithRouter` over the direct live channel so
+            // post-wave `PaymentHistory` penalties or mutated min-tlc cannot silently skip Bug #20.
+            let router_reply = self.runtime.request(attacker, |reply| {
+                FiberActorCommand::SendPaymentWithRouter(
+                    fnn::fiber::payment::SendPaymentWithRouterCommand {
+                        payment_hash: Some(secret_hash),
+                        router: vec![fnn::fiber_types::RouterHop {
+                            target: self.runtime.peers[victim],
+                            channel_outpoint: funding_outpoint,
+                            amount_received: 10_000,
+                            incoming_tlc_expiry:
+                                fnn::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA,
+                        }],
+                        invoice: None,
+                        custom_records: None,
+                        keysend: Some(false),
+                        udt_type_script: None,
+                        dry_run: false,
+                    },
+                    reply,
+                )
             })?;
-            let status = self.runtime.payment_status(attacker, secret_hash);
-            let leaked_preimage = self
-                .runtime
-                .store(attacker)?
-                .get_payment_session(secret_hash)
-                .and_then(|s| s.payment_preimage());
-            victim_store.remove_preimage(&secret_hash);
-            ensure!(
-                status == Some(PaymentStatus::Failed) && leaked_preimage.is_none(),
-                "Bug #20 VIOLATION: attacker {} extracted secret preimage from invoice-less node {} (status={status:?}, leaked={})",
-                NAMES[attacker],
-                NAMES[victim],
-                leaked_preimage.is_some()
-            );
-            self.coverage
-                .hit("swarm_bug20_invoiceless_preimage_oracle_blocked");
-        } else {
-            victim_store.remove_preimage(&secret_hash);
+            self.reply("bug20 fallback SendPaymentWithRouter", router_reply)?;
         }
+        self.until("bug20 invoice-less non-keysend payment resolves", |s| {
+            let st = s.runtime.payment_status(attacker, secret_hash);
+            Ok(st.filter(|st| matches!(st, PaymentStatus::Success | PaymentStatus::Failed)))
+        })?;
+        let status = self.runtime.payment_status(attacker, secret_hash);
+        let leaked_preimage = self
+            .runtime
+            .store(attacker)?
+            .get_payment_session(secret_hash)
+            .and_then(|s| s.payment_preimage());
+        victim_store.remove_preimage(&secret_hash);
+        ensure!(
+            status == Some(PaymentStatus::Failed) && leaked_preimage.is_none(),
+            "Bug #20 VIOLATION: attacker {} extracted secret preimage from invoice-less node {} (status={status:?}, leaked={})",
+            NAMES[attacker],
+            NAMES[victim],
+            leaked_preimage.is_some()
+        );
+        self.coverage
+            .hit("swarm_bug20_invoiceless_preimage_oracle_blocked");
         Ok(())
     }
 
@@ -5413,6 +5512,294 @@ impl Driver {
             Ok(done.then_some(()))
         })?;
         self.coverage.hit("swarm_bug29_nonhold_mpp_restart_timeout");
+        Ok(())
+    }
+
+    /// Compact live Swarm regression probes for Bugs #40 (`build_router` linear expiry sum +
+    /// `enabled`/`tlc_minimum_value` enforcement), #44 (`is_risk_of_penalty()` during
+    /// `AwaitingChannelReady`), and #50 (self-payment `max_fee_amount` enforcement).
+    pub(super) fn run_random_bugs40_44_50_probes(
+        &mut self,
+        core: [usize; 4],
+    ) -> Result<()> {
+        use crate::host::{FrameKindFilter, FrameMatcher};
+        use fnn::fiber::channel::{ChannelCommand, ChannelCommandWithId};
+        use fnn::fiber::network::OpenChannelCommand;
+
+        let [a, b, c, d] = core;
+        // --- Bug #40: 3-hop BuildPaymentRouter linear expiry + tlc_minimum_value + disabled ---
+        let e_ab = self.open_between(
+            a,
+            b,
+            FUNDING_AMOUNT,
+            super::RELAY_FEE_PPM,
+            true,
+            OpeningFault::None,
+        )?;
+        let e_bd = self.open_between(
+            b,
+            d,
+            FUNDING_AMOUNT,
+            super::RELAY_FEE_PPM,
+            true,
+            OpeningFault::None,
+        )?;
+        let e_dc = self.open_between(
+            d,
+            c,
+            FUNDING_AMOUNT,
+            super::RELAY_FEE_PPM,
+            true,
+            OpeningFault::None,
+        )?;
+        self.runtime.sync_gossip()?;
+        let op_ab = self
+            .runtime
+            .channel(a, &e_ab.channel)
+            .and_then(|st| st.get_funding_transaction_outpoint())
+            .context("bug40 missing op_ab")?;
+        let op_bd = self
+            .runtime
+            .channel(b, &e_bd.channel)
+            .and_then(|st| st.get_funding_transaction_outpoint())
+            .context("bug40 missing op_bd")?;
+        let op_dc = self
+            .runtime
+            .channel(d, &e_dc.channel)
+            .and_then(|st| st.get_funding_transaction_outpoint())
+            .context("bug40 missing op_dc")?;
+        let delta_bd = self
+            .runtime
+            .channel(b, &e_bd.channel)
+            .context("bug40 missing b-d state")?
+            .local_tlc_info
+            .tlc_expiry_delta;
+        let delta_dc = self
+            .runtime
+            .channel(d, &e_dc.channel)
+            .context("bug40 missing d-c state")?
+            .local_tlc_info
+            .tlc_expiry_delta;
+        let final_delta = fnn::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA;
+        let hops_info = vec![
+            fnn::fiber::network::HopRequire {
+                pubkey: self.runtime.peers[b],
+                channel_outpoint: Some(op_ab),
+            },
+            fnn::fiber::network::HopRequire {
+                pubkey: self.runtime.peers[d],
+                channel_outpoint: Some(op_bd),
+            },
+            fnn::fiber::network::HopRequire {
+                pubkey: self.runtime.peers[c],
+                channel_outpoint: Some(op_dc),
+            },
+        ];
+        let build_ok_rx = self.runtime.request(a, |reply| {
+            FiberActorCommand::BuildPaymentRouter(
+                fnn::fiber::network::BuildRouterCommand {
+                    amount: Some(50_000),
+                    udt_type_script: None,
+                    hops_info: hops_info.clone(),
+                    final_tlc_expiry_delta: Some(final_delta),
+                },
+                reply,
+            )
+        })?;
+        let built = self.reply("bug40 BuildPaymentRouter 3-hop", build_ok_rx)?;
+        let expected_first_expiry = final_delta + delta_dc + delta_bd;
+        ensure!(
+            built.router_hops.len() == 3
+                && built.router_hops[0].incoming_tlc_expiry == expected_first_expiry,
+            "Bug #40 VIOLATION: 3-hop BuildPaymentRouter expiry {} != linear sum {expected_first_expiry}",
+            built.router_hops.first().map_or(0, |h| h.incoming_tlc_expiry)
+        );
+        // Set tlc_minimum_value > 50_000 on b->d; BuildPaymentRouter(50_000) must reject.
+        self.advance_clock_by(2_000);
+        let upd_min = self.runtime.request(b, |reply| {
+            FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                channel_id: e_bd.channel,
+                command: ChannelCommand::Update(
+                    fnn::fiber::channel::UpdateCommand {
+                        enabled: Some(true),
+                        tlc_expiry_delta: None,
+                        tlc_minimum_value: Some(100_000),
+                        tlc_fee_proportional_millionths: None,
+                    },
+                    reply,
+                ),
+            })
+        })?;
+        self.reply("bug40 update min_value", upd_min)?;
+        self.runtime.sync_gossip()?;
+        let build_min_rx = self.runtime.request(a, |reply| {
+            FiberActorCommand::BuildPaymentRouter(
+                fnn::fiber::network::BuildRouterCommand {
+                    amount: Some(50_000),
+                    udt_type_script: None,
+                    hops_info: hops_info.clone(),
+                    final_tlc_expiry_delta: Some(final_delta),
+                },
+                reply,
+            )
+        })?;
+        let min_res = self.reply("bug40 BuildPaymentRouter below min", build_min_rx);
+        ensure!(
+            min_res.is_err(),
+            "Bug #40 VIOLATION: BuildPaymentRouter accepted amount < tlc_minimum_value"
+        );
+        // Disable b->d; BuildPaymentRouter must reject.
+        self.advance_clock_by(2_000);
+        let upd_dis = self.runtime.request(b, |reply| {
+            FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                channel_id: e_bd.channel,
+                command: ChannelCommand::Update(
+                    fnn::fiber::channel::UpdateCommand {
+                        enabled: Some(false),
+                        tlc_expiry_delta: None,
+                        tlc_minimum_value: Some(0),
+                        tlc_fee_proportional_millionths: None,
+                    },
+                    reply,
+                ),
+            })
+        })?;
+        self.reply("bug40 disable b->d", upd_dis)?;
+        self.runtime.sync_gossip()?;
+        let build_dis_rx = self.runtime.request(a, |reply| {
+            FiberActorCommand::BuildPaymentRouter(
+                fnn::fiber::network::BuildRouterCommand {
+                    amount: Some(50_000),
+                    udt_type_script: None,
+                    hops_info,
+                    final_tlc_expiry_delta: Some(final_delta),
+                },
+                reply,
+            )
+        })?;
+        let dis_res = self.reply("bug40 BuildPaymentRouter disabled", build_dis_rx);
+        // Always restore b->d policy before checking result so no disabled channel lingers.
+        self.advance_clock_by(2_000);
+        let upd_restore = self.runtime.request(b, |reply| {
+            FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                channel_id: e_bd.channel,
+                command: ChannelCommand::Update(
+                    fnn::fiber::channel::UpdateCommand {
+                        enabled: Some(true),
+                        tlc_expiry_delta: None,
+                        tlc_minimum_value: Some(0),
+                        tlc_fee_proportional_millionths: None,
+                    },
+                    reply,
+                ),
+            })
+        })?;
+        self.reply("bug40 restore b->d", upd_restore)?;
+        self.runtime.sync_gossip()?;
+        ensure!(
+            dis_res.is_err(),
+            "Bug #40 VIOLATION: BuildPaymentRouter accepted disabled channel b->d"
+        );
+        self.coverage.hit("swarm_bug40_build_router_expiry_and_policy");
+
+        // --- Bug #50: Self-payment must reject routes exceeding max_fee_amount ---
+        // Core diamond has cycle a -> b -> d -> c -> a with 1000 ppm fees (500_000 -> fee >= 500).
+        let _e_ca = self.open_between(
+            c,
+            a,
+            FUNDING_AMOUNT,
+            super::RELAY_FEE_PPM,
+            true,
+            OpeningFault::None,
+        )?;
+        self.runtime.sync_gossip()?;
+        let self_pay_rx = self.runtime.request(a, |reply| {
+            FiberActorCommand::SendPayment(
+                SendPaymentCommand {
+                    target_pubkey: Some(self.runtime.peers[a]),
+                    amount: Some(500_000),
+                    keysend: Some(true),
+                    allow_self_payment: true,
+                    max_fee_amount: Some(1),
+                    ..Default::default()
+                },
+                reply,
+            )
+        })?;
+        if let Ok(submitted) = self.reply("bug50 self-payment max_fee", self_pay_rx) {
+            let status = self.until("bug50 self-payment resolves", |s| {
+                let st = s.runtime.payment_status(a, submitted.payment_hash);
+                Ok(st.filter(|st| st.is_final()))
+            })?;
+            ensure!(
+                status == PaymentStatus::Failed,
+                "Bug #50 VIOLATION: self-payment bypassed max_fee_amount=1 with status {status:?}"
+            );
+        }
+        self.coverage.hit("swarm_bug50_self_payment_max_fee_enforced");
+
+        // --- Bug #44: AwaitingChannelReady with signed commitment must report is_risk_of_penalty() ---
+        let block_ready = (Fault::BlackholePeer {
+            from: b,
+            to: a,
+            matcher: FrameMatcher::kind(FrameKindFilter::ChannelReadyV2),
+        })
+        .inject(&mut self.runtime)?;
+        let open_rx = self.runtime.request(a, |reply| {
+            FiberActorCommand::OpenChannel(
+                OpenChannelCommand {
+                    pubkey: self.runtime.peers[b],
+                    funding_amount: FUNDING_AMOUNT,
+                    public: true,
+                    one_way: false,
+                    shutdown_script: None,
+                    funding_udt_type_script: None,
+                    commitment_fee_rate: None,
+                    commitment_delay_epoch: None,
+                    funding_fee_rate: None,
+                    tlc_expiry_delta: None,
+                    tlc_min_value: None,
+                    tlc_fee_proportional_millionths: Some(super::RELAY_FEE_PPM),
+                    max_tlc_value_in_flight: None,
+                    max_tlc_number_in_flight: None,
+                },
+                reply,
+            )
+        })?;
+        let open_res = self.reply("bug44 open channel", open_rx)?;
+        let temp_id = open_res.channel_id;
+        self.until("bug44 pending offer on acceptor", |s| {
+            Ok(s.runtime
+                .nodes
+                .borrow()
+                .get(b)
+                .is_some_and(|slot| slot.pending_channels.contains(&temp_id))
+                .then_some(()))
+        })?;
+        let accept_rx = self.accept_open(b, temp_id, FUNDING_AMOUNT)?;
+        let accepted = self.reply("bug44 accept channel", accept_rx)?;
+        let real_ch_id = accepted.new_channel_id;
+        let risk = self.until("bug44 AwaitingChannelReady with signed commitment", |s| {
+            let Some(st) = s.runtime.channel(a, &real_ch_id) else {
+                return Ok(None);
+            };
+            if matches!(st.state, fnn::fiber::ChannelState::AwaitingChannelReady(_))
+                && st.latest_commitment_transaction().is_some()
+            {
+                return Ok(Some(st.is_risk_of_penalty()));
+            }
+            Ok(None)
+        })?;
+        block_ready.heal(&mut self.runtime);
+        let _ = Fault::Disconnect(a, b).inject(&mut self.runtime)?;
+        self.until("bug44 channel finishes opening cleanly", |s| {
+            Ok(s.runtime.channel_online(a, b, &real_ch_id).then_some(()))
+        })?;
+        ensure!(
+            risk,
+            "Bug #44 VIOLATION: AwaitingChannelReady channel with signed commitment returned is_risk_of_penalty() == false"
+        );
+        self.coverage.hit("swarm_bug44_early_opening_is_risk_of_penalty");
         Ok(())
     }
 }

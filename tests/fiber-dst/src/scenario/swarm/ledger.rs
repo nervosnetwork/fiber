@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use fnn::fiber::channel::{ChannelActorState, ChannelActorStateStore};
+use fnn::fiber::graph::NetworkGraphStateStore;
+use fnn::fiber::payment::PaymentSessionExt;
 use fnn::fiber::{
     AppliedFlags, Attempt, ChannelConnectivityState, ChannelState, Hash256, PaymentStatus, Pubkey,
 };
@@ -10,6 +12,7 @@ use fnn::invoice::{CkbInvoiceStatus, InvoiceStore};
 use fnn::simulation::{self, TlcSettlement};
 
 use crate::host::NAMES;
+use crate::oracle::CachedChannelStore;
 
 use super::{Admission, Driver, Edge, HoldAction, HoldPlan, Kind, Payment};
 
@@ -1369,18 +1372,26 @@ impl<'a> Ledger<'a> {
                 );
             }
         }
-        ensure!(
-            close_out_cap <= funding_cap,
-            "Ledger::audit_coop_close: channel {} coop close inflated CKB ({close_out_cap} > {funding_cap})",
-            edge.channel
-        );
+        if close_out_cap > funding_cap {
+            driver
+                .coverage
+                .record_never_violation("never:balance_conservation_violation");
+            bail!(
+                "Ledger::audit_coop_close: channel {} coop close inflated CKB ({close_out_cap} > {funding_cap})",
+                edge.channel
+            );
+        }
         let close_fee = funding_cap - close_out_cap;
         const MAX_COOP_CLOSE_FEE: u128 = 2_000_000;
-        ensure!(
-            close_fee <= MAX_COOP_CLOSE_FEE,
-            "Ledger::audit_coop_close: channel {} coop close fee {close_fee} exceeds cap {MAX_COOP_CLOSE_FEE}",
-            edge.channel
-        );
+        if close_fee > MAX_COOP_CLOSE_FEE {
+            driver
+                .coverage
+                .record_never_violation("never:balance_conservation_violation");
+            bail!(
+                "Ledger::audit_coop_close: channel {} coop close fee {close_fee} exceeds cap {MAX_COOP_CLOSE_FEE}",
+                edge.channel
+            );
+        }
         let distinct_scripts = close_scripts[0] != close_scripts[1];
         if is_udt {
             let expected_ckb = [
@@ -1569,10 +1580,33 @@ impl<'a> Ledger<'a> {
         payments: &[Payment],
         must_succeed: bool,
     ) -> Result<usize> {
+        let node_count = driver.runtime.peers.len();
+        let mut stores: Vec<Option<fnn::store::Store>> = Vec::with_capacity(node_count);
+        let mut all_channels: Vec<Vec<ChannelActorState>> = Vec::with_capacity(node_count);
+        for node in 0..node_count {
+            if driver.runtime.node_available(node) {
+                let store = driver.runtime.store(node)?;
+                let chs = store.get_all_channel_states();
+                stores.push(Some(store));
+                all_channels.push(chs);
+            } else {
+                stores.push(None);
+                all_channels.push(Vec::new());
+            }
+        }
+        let cached_stores: Vec<Option<CachedChannelStore<'_, fnn::store::Store>>> = stores
+            .iter()
+            .zip(all_channels.iter())
+            .map(|(st, chs)| {
+                st.as_ref()
+                    .map(|s| CachedChannelStore::from_preloaded(s, chs))
+            })
+            .collect();
+
         let mut succeeded = 0;
         for payment in payments {
             let success = self
-                .check_payment(driver, payment, must_succeed)
+                .check_payment(driver, payment, must_succeed, &stores, &cached_stores)
                 .with_context(|| {
                     format!(
                         "payment {} {:?} {}->{} amount={}",
@@ -1612,38 +1646,39 @@ impl<'a> Ledger<'a> {
                 edge.channel
             );
         }
-        for (node, &name) in NAMES.iter().enumerate().take(driver.runtime.peers.len()) {
-            if driver.runtime.node_available(node) {
-                let store = driver.runtime.store(node)?;
-                simulation::verify_payment_hash_index(&store)
+        for (node, &name) in NAMES.iter().enumerate().take(node_count) {
+            if let Some(store) = stores[node].as_ref() {
+                simulation::verify_payment_hash_index(store)
                     .map_err(|error| anyhow::anyhow!("{name} payment-hash index: {error}"))?;
-                let all_channels = store.get_all_channel_states();
                 crate::oracle::audit_invoice_settlement_integrity(
-                    &store,
+                    store,
                     Some(driver.runtime.peers[node]),
-                    &all_channels,
+                    &all_channels[node],
                     name,
                 )?;
             }
         }
         for (&hash, intent) in &self.payments {
-            if !driver.runtime.node_available(intent.recipient) {
+            let Some(store) = stores[intent.recipient].as_ref() else {
                 continue;
-            }
-            let inv_status = driver
-                .runtime
-                .store(intent.recipient)?
-                .get_invoice_status(&hash);
+            };
+            let inv_status = store.get_invoice_status(&hash);
             if inv_status == Some(CkbInvoiceStatus::Paid) {
-                ensure!(
-                    intent.delivered == intent.amount,
-                    "payment atomicity violation for Paid invoice {hash}: delivered {} != required {}",
-                    intent.delivered,
-                    intent.amount
-                );
-            } else {
-                ensure!(
-                    intent.delivered == 0,
+                if intent.delivered != intent.amount {
+                    driver
+                        .coverage
+                        .record_never_violation("never:balance_conservation_violation");
+                    bail!(
+                        "payment atomicity violation for Paid invoice {hash}: delivered {} != required {}",
+                        intent.delivered,
+                        intent.amount
+                    );
+                }
+            } else if intent.delivered != 0 {
+                driver
+                    .coverage
+                    .record_never_violation("never:balance_conservation_violation");
+                bail!(
                     "payment atomicity violation for non-Paid invoice {hash} ({inv_status:?}): partial payout delivered {} (expected 0)",
                     intent.delivered
                 );
@@ -1657,12 +1692,18 @@ impl<'a> Ledger<'a> {
         driver: &Driver,
         payment: &Payment,
         must_succeed: bool,
+        stores: &[Option<fnn::store::Store>],
+        cached_stores: &[Option<CachedChannelStore<'_, fnn::store::Store>>],
     ) -> Result<bool> {
-        let session = driver.swarm_session(payment);
-        let status = session
+        let session = stores[payment.order.from]
             .as_ref()
-            .map(|session| driver.swarm_status(payment, session))
-            .transpose()?;
+            .and_then(|s| s.get_payment_session(payment.hash))
+            .or_else(|| driver.swarm_session(payment));
+        let status = match (session.as_ref(), cached_stores[payment.order.from].as_ref()) {
+            (Some(session), Some(cached)) => Some(session.effective_status(cached)),
+            (Some(session), None) => Some(driver.swarm_status(payment, session)?),
+            (None, _) => None,
+        };
         ensure!(
             status.is_none_or(|status| status.is_final()),
             "payment is still pending"

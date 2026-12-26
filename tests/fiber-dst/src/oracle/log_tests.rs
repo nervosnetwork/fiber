@@ -7,7 +7,7 @@ fn check_secret_event(secret: &str, emit: impl FnOnce()) {
         oracle.register_secrets(&[("test".to_owned(), secret.to_owned())]);
         emit();
         let error = oracle
-            .check(false, &CoverageTracker::default())
+            .check(0, &CoverageTracker::default())
             .expect_err("the secret oracle must detect the event's secret");
         assert!(error
             .to_string()

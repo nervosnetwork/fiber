@@ -63,6 +63,19 @@ impl DiskFault {
     pub fn is_fatal(self) -> bool {
         !matches!(self, Self::Busy)
     }
+
+    /// Unique bitmask representing this disk fault class across a run.
+    pub const fn bit(self) -> u8 {
+        match self {
+            Self::WriteIo => 1 << 0,
+            Self::TornWrite => 1 << 1,
+            Self::DiskFull => 1 << 2,
+            Self::SyncIo => 1 << 3,
+            Self::ReadIo => 1 << 4,
+            Self::Busy => 1 << 5,
+            Self::Locked => 1 << 6,
+        }
+    }
 }
 
 /// Select a batch by the key prefixes it puts and deletes. Supplied conditions must all match.
@@ -148,6 +161,9 @@ struct DiskState {
     sticky_fault: Option<DiskFault>,
     hit: Option<DiskFault>,
     fatal_hit: Option<DiskFault>,
+    /// Cumulative bitmask of every `DiskFault` class actually delivered during this run
+    /// (never cleared by `clear()`, used by `ErrorOracle` for class-scoped panic matching).
+    hit_fault_mask: u8,
     total_fault_hits: u64,
     fatal_fault_hits: u64,
     write_ops: u64,
@@ -581,6 +597,11 @@ impl SimulatedDisk {
         lock(&self.0.state).fatal_hit
     }
 
+    /// Cumulative bitmask of every `DiskFault` class actually delivered on this disk during the run.
+    pub fn hit_fault_mask(&self) -> u8 {
+        lock(&self.0.state).hit_fault_mask
+    }
+
     /// Cumulative number of faults actually delivered to SQLite across the entire run.
     #[allow(dead_code)]
     pub fn total_fault_hits(&self) -> u64 {
@@ -588,6 +609,7 @@ impl SimulatedDisk {
     }
 
     /// Cumulative number of fatal (non-`Busy`) faults delivered to SQLite across the entire run.
+    #[allow(dead_code)]
     pub fn fatal_fault_hits(&self) -> u64 {
         lock(&self.0.state).fatal_fault_hits
     }
@@ -1356,6 +1378,7 @@ fn fault(disk: &Mutex<DiskState>, state: &mut DiskState, op: VfsOp) -> Option<(D
             VfsOp::Read | VfsOp::Lock => return None,
         };
         state.hit = Some(latched);
+        state.hit_fault_mask |= latched.bit();
         state.total_fault_hits = state.total_fault_hits.saturating_add(1);
         if latched.is_fatal() {
             state.fatal_hit = Some(latched);
@@ -1380,6 +1403,7 @@ fn fault(disk: &Mutex<DiskState>, state: &mut DiskState, op: VfsOp) -> Option<(D
                 state.nth_fault = None;
                 state.sticky_fault = Some(nth.fault);
                 state.hit = Some(nth.fault);
+                state.hit_fault_mask |= nth.fault.bit();
                 state.total_fault_hits = state.total_fault_hits.saturating_add(1);
                 if nth.fault.is_fatal() {
                     state.fatal_hit = Some(nth.fault);
@@ -1413,6 +1437,7 @@ fn fault(disk: &Mutex<DiskState>, state: &mut DiskState, op: VfsOp) -> Option<(D
     state.skip_batches = 0;
     state.skip_syncs = 0;
     state.hit = Some(plan);
+    state.hit_fault_mask |= plan.bit();
     state.total_fault_hits = state.total_fault_hits.saturating_add(1);
     if plan.is_fatal() {
         state.fatal_hit = Some(plan);
@@ -1509,11 +1534,15 @@ unsafe extern "C" fn write(
                 image.write(offset as usize, written);
             }
         }
-        if is_torn && is_wal_path && bytes > 0 && offset >= 32 {
+        if is_torn && is_wal_path && bytes > 0 && offset >= 0 {
             let written = std::slice::from_raw_parts(data.cast::<u8>(), bytes as usize);
-            let header = std::fs::read(&tail.path)
-                .ok()
-                .and_then(|b| b.get(..32).and_then(|s| <[u8; 32]>::try_from(s).ok()));
+            let header = if offset >= 32 {
+                std::fs::read(&tail.path)
+                    .ok()
+                    .and_then(|b| b.get(..32).and_then(|s| <[u8; 32]>::try_from(s).ok()))
+            } else {
+                None
+            };
             state.torn_wal_write =
                 Some((tail.path.clone(), offset as usize, written.to_vec(), header));
         }
@@ -2144,12 +2173,16 @@ unsafe extern "C" fn mem_write(
     let end = start + write_len;
     let src = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), write_len) };
     let is_wal = handle.is_wal;
-    if is_torn && is_wal && write_len > 0 && start >= 32 {
-        let header = state
-            .mem_files
-            .get(&handle.path)
-            .and_then(|f| f.data.get(..32))
-            .and_then(|s| <[u8; 32]>::try_from(s).ok());
+    if is_torn && is_wal && write_len > 0 {
+        let header = if start >= 32 {
+            state
+                .mem_files
+                .get(&handle.path)
+                .and_then(|f| f.data.get(..32))
+                .and_then(|s| <[u8; 32]>::try_from(s).ok())
+        } else {
+            None
+        };
         state.torn_wal_write = Some((handle.path.clone(), start, src.to_vec(), header));
     }
     let mem_file = state

@@ -355,7 +355,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
     let coverage = crate::oracle::CoverageTracker::default();
     coverage.register_default_never_gates();
     let state_digest_cell = std::cell::RefCell::new(String::new());
-    let disk_fault_hit_cell = std::cell::Cell::new(false);
+    let disk_fault_hit_cell = std::cell::Cell::new(0u8);
     let result: Result<()> = crate::oracle::with_error_oracle(|error_oracle| {
         let run_result = simulation::run(seed ^ 0x0066_6962_6572, virtual_time, || {
             fiber_lsp_sdk::with_simulation_rng(simulation::fill_random, || {
@@ -895,7 +895,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         .disks
                         .iter()
                         .chain(driver.runtime.watchtower_disks.iter())
-                        .any(|disk| disk.fatal_fault_hits() > 0),
+                        .fold(0u8, |mask, disk| mask | disk.hit_fault_mask()),
                 );
                 *state_digest_cell.borrow_mut() =
                     crate::oracle::compute_state_digest(&driver.runtime);

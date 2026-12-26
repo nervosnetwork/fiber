@@ -1299,6 +1299,7 @@ impl Driver {
             )?;
             self.run_random_adversarial_gossip_chaos(seed)?;
             self.run_random_bug28_and_bug29_mpp_probes(seed, topology.core)?;
+            self.run_random_bugs40_44_50_probes(topology.core)?;
             self.run_random_network_types_chaos(seed, topology, &edges)?;
             self.run_seeded_cch_chaos_probe(seed)?;
             self.run_seeded_gossip_stale_spent_chaos_probe(seed)?;

@@ -43,7 +43,10 @@ use ledger::Ledger;
 
 const RELAY_FEE_PPM: u128 = 1_000;
 pub(super) const MUTATED_RELAY_FEE_PPM: u128 = RELAY_FEE_PPM + 500;
-const MUTATED_TLC_EXPIRY_DELTA_MS: u64 = 18 * 3600 * 1000;
+// Distinct from `DEFAULT_TLC_EXPIRY_DELTA` (4h) while remaining inside
+// `[MIN_TLC_EXPIRY_DELTA (2h40m), DEFAULT_TLC_EXPIRY_DELTA (4h)]` so `NetworkGraph::find_path`
+// still routes multihop payments over channels mutated mid-wave.
+const MUTATED_TLC_EXPIRY_DELTA_MS: u64 = 3 * 3600 * 1000;
 const MUTATED_TLC_MIN_VALUE: u128 = 1_000;
 const MPP_AMOUNT: u128 = FUNDING_AMOUNT * 6 / 5;
 const MAX_ONCHAIN_DRAIN_MS: u128 = 2_000_000;
@@ -840,19 +843,7 @@ impl InWaveChaosScheduler {
                                             let sign = if self.rng.random() { 1 } else { -1 };
                                             driver.set_node_clock_skew(closer, sign * mag);
                                             driver.set_node_clock_skew(peer, -sign * mag);
-                                            let chaos_busy_on_peer = driver
-                                                .chaos
-                                                .as_ref()
-                                                .is_some_and(|c| {
-                                                    c.has_active_node_or_watchtower_fault(
-                                                        &driver.runtime,
-                                                        peer,
-                                                    )
-                                                });
-                                            let (secondary_fault, reserved) = if chaos_busy_on_peer
-                                            {
-                                                (None, None)
-                                            } else {
+                                            let (secondary_fault, reserved) = {
                                                 match self.rng.random_range(0..3) {
                                                     0 if driver.runtime.watchtowers.is_some() => {
                                                         let res = driver.chaos.as_mut().and_then(
@@ -1274,8 +1265,8 @@ impl InWaveChaosScheduler {
                             let safe_redundant = link_online >= 2
                                 || (tick >= next_tick + 20
                                     && link_online >= 1
-                                    && node_degree.get(&s).copied().unwrap_or(0) >= 3
-                                    && node_degree.get(&r).copied().unwrap_or(0) >= 3);
+                                    && node_degree.get(&s).copied().unwrap_or(0) >= 2
+                                    && node_degree.get(&r).copied().unwrap_or(0) >= 2);
                             if (tick < self.hot_ramp_ticks && self.hot_link == Some(key))
                                 || !safe_redundant
                                 || self.disabled_channels.contains(&(s, ch))
@@ -1287,15 +1278,17 @@ impl InWaveChaosScheduler {
                             {
                                 return None;
                             }
-                            let has_tlc = driver
-                                .runtime
-                                .channel(s, &ch)
-                                .is_some_and(|st| st.any_tlc_pending());
+                            let has_tlc = [s, r].iter().any(|&n| {
+                                driver
+                                    .runtime
+                                    .channel(n, &ch)
+                                    .is_some_and(|st| st.any_tlc_pending())
+                            });
                             Some((s, r, ch, ftx, has_tlc))
                         })
                         .collect();
                     let picked = candidates.iter().copied().find(|c| c.4).or_else(|| {
-                        (tick >= next_tick + 16)
+                        (in_flight == 0 && tick >= next_tick + 80)
                             .then(|| candidates.first().copied())
                             .flatten()
                     });
@@ -3367,10 +3360,13 @@ impl Driver {
             let Ok(store) = self.runtime.store(node) else {
                 continue;
             };
-            for state in store.get_all_channel_states() {
-                if state.is_closed() {
+            for (_, ch_id, ch_state) in store.get_channel_states(None) {
+                if ch_state.is_closed() {
                     continue;
                 }
+                let Some(state) = self.runtime.channel(node, &ch_id) else {
+                    continue;
+                };
                 for tlc in state.tlc_state.all_tlcs() {
                     if !tlc
                         .applied_flags
@@ -3461,14 +3457,17 @@ impl Driver {
             if hashes.is_empty() {
                 continue;
             }
-            for state in store.get_all_channel_states() {
+            for (_, ch_id, ch_state) in store.get_channel_states(None) {
                 if !matches!(
-                    state.state,
+                    ch_state,
                     fnn::fiber::ChannelState::ChannelReady
                         | fnn::fiber::ChannelState::ShuttingDown(_)
                 ) {
                     continue;
                 }
+                let Some(state) = self.runtime.channel(receiver, &ch_id) else {
+                    continue;
+                };
                 // `2/3 * commitment_delay_epoch > MIN_TLC_EXPIRY_DELTA` (see `fiber/config.rs`),
                 // so `tlc.expiry - MIN_TLC_EXPIRY_DELTA / 2` lands strictly inside the receiver's
                 // off-chain `ExpiryTooSoon` maintenance window without crossing `tlc.expiry`

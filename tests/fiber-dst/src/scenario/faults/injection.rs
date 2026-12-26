@@ -838,9 +838,11 @@ impl Injection {
     pub(in crate::scenario) fn heal(self, harness: &mut Harness) {
         match self {
             Self::Crash(node) => {
-                // Preserve active overlapping `DiskFault::Busy` receipts when Crash heals first.
+                // Preserve active or already-delivered overlapping `DiskFault::Busy` receipts
+                // when Crash heals before the Sqlite(Busy) window expires.
                 if harness.disks[node].fatal_hit().is_none()
                     && !matches!(harness.disks[node].armed(), Some(DiskFault::Busy))
+                    && !matches!(harness.disks[node].hit(), Some(DiskFault::Busy))
                 {
                     harness.disks[node].clear();
                 }

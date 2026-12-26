@@ -705,6 +705,7 @@ impl Chaos {
         })
     }
 
+    #[allow(dead_code)]
     pub(in crate::scenario) fn has_active_node_or_watchtower_fault(
         &self,
         harness: &Harness,
@@ -1490,24 +1491,39 @@ impl Chaos {
                             watchtower_sqlite_armed = true;
                             armed_any = true;
                         } else {
-                            let fault = match self.rng.random_range(0..3) {
-                                0 => ChainFault::Timeout(Duration::from_millis(
-                                    self.rng.random_range(15..=35),
-                                )),
-                                1 => ChainFault::IndexerLag(self.rng.random_range(1..=5)),
+                            let (request, fault) = match self.rng.random_range(0..4) {
+                                0 => (
+                                    None,
+                                    ChainFault::Timeout(Duration::from_millis(
+                                        self.rng.random_range(15..=35),
+                                    )),
+                                ),
+                                1 => (
+                                    None,
+                                    ChainFault::IndexerLag(self.rng.random_range(1..=5)),
+                                ),
+                                2 => (
+                                    Some((
+                                        crate::chain_fault::ChainEndpoint::Watchtower,
+                                        "get_transactions_next_page",
+                                    )),
+                                    ChainFault::Timeout(Duration::from_millis(
+                                        self.rng.random_range(15..=35),
+                                    )),
+                                ),
                                 _ => {
                                     watchtower_chain_offline = true;
-                                    ChainFault::Offline
+                                    (None, ChainFault::Offline)
                                 }
                             };
                             harness.note(format_args!(
-                                "chaos post-expiry watchtower-chain {} {fault:?} dur={dur_ms}ms",
+                                "chaos post-expiry watchtower-chain {} {fault:?} req={request:?} dur={dur_ms}ms",
                                 NAMES[idx]
                             ));
                             coverage.arm("chaos:watchtower-chain");
                             let injection = Fault::WatchtowerChain {
                                 node: idx,
-                                request: None,
+                                request,
                                 fault,
                             }
                             .inject(harness)?;
@@ -1630,11 +1646,40 @@ impl Chaos {
                 candidates.sort_unstable();
                 candidates.dedup();
                 if let Some(node) = candidates.into_iter().choose(&mut self.rng) {
-                    if self.rng.random_bool(0.6)
+                    let roll = self.rng.random_range(0..10);
+                    if roll < 5
                         && self.online_node_count(harness) > 2
                         && self.node_can_fault_for(harness, node, FaultCategory::Crash)
                     {
                         self.crash(harness, coverage, node, now)?;
+                        armed_any = true;
+                    } else if roll < 7
+                        && self.online_node_count(harness) > 2
+                        && self.node_can_fault_for(harness, node, FaultCategory::Storage)
+                        && harness.disks[node].fatal_hit().is_none()
+                    {
+                        let fault = if self.rng.random_bool(0.5) {
+                            DiskFault::Busy
+                        } else {
+                            DiskFault::WriteIo
+                        };
+                        harness.note(format_args!(
+                            "chaos post-expiry hold-expire sqlite {} {fault:?} dur={dur_ms}ms",
+                            NAMES[node]
+                        ));
+                        coverage.arm("chaos:sqlite");
+                        let injection = Fault::Sqlite {
+                            node,
+                            fault,
+                            batch: None,
+                        }
+                        .inject(harness)?;
+                        self.active.push(Active {
+                            target: Target::Node(node),
+                            ends: now + dur,
+                            fault: injection,
+                            label: "sqlite",
+                        });
                         armed_any = true;
                     } else {
                         let peers: Vec<usize> = (0..harness.peers.len())
