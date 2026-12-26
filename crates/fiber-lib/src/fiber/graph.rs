@@ -1134,6 +1134,47 @@ where
         self.source
     }
 
+    #[cfg(feature = "simulation")]
+    pub fn simulation_apply_channel_update(&mut self, channel_update: ChannelUpdate) {
+        self.process_channel_update(channel_update);
+    }
+
+    #[cfg(feature = "simulation")]
+    pub fn simulation_record_payment_result(
+        &mut self,
+        channel: OutPoint,
+        direction: crate::fiber::history::Direction,
+        amount: u128,
+        success: bool,
+        time: u64,
+    ) {
+        self.history
+            .apply_pair_result(channel, direction, amount, success, time);
+    }
+
+    #[cfg(feature = "simulation")]
+    pub fn simulation_eval_probability(
+        &self,
+        from: Pubkey,
+        target: Pubkey,
+        channel: &OutPoint,
+        amount: u128,
+        capacity: u128,
+    ) -> f64 {
+        self.history
+            .eval_probability(from, target, channel, amount, capacity)
+    }
+
+    #[cfg(feature = "simulation")]
+    pub fn simulation_cannot_send(&self, fail_amount: u128, time: u64, capacity: u128) -> u128 {
+        self.history.cannot_send(fail_amount, time, capacity)
+    }
+
+    #[cfg(feature = "simulation")]
+    pub fn simulation_set_source(&mut self, source: Pubkey) {
+        self.source = source;
+    }
+
     /// The hosted tenant's configured LSP, not inferred from currently active channels.
     pub(crate) fn hosted_lsp(&self) -> Option<Pubkey> {
         self.hosted_lsp

@@ -523,12 +523,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: dst-pr-${{ runner.os }}
-          workspaces: tests/fiber-dst -> target
+          workspaces: |
+            tests/fiber-dst -> target
+            tests/fiber-fuzz -> target
       - name: Clippy & unit tests (fiber-dst)
         working-directory: tests/fiber-dst
         run: |
           cargo clippy --all-targets -- -D warnings
           cargo test --lib -- --test-threads=1
+      - name: Clippy, unit tests & smoke gate (fiber-fuzz)
+        working-directory: tests/fiber-fuzz
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test --lib
+          cargo run --release -- smoke "${{ github.sha }}"
       - name: Build release fiber-dst
         working-directory: tests/fiber-dst
         run: cargo build --release --bin fiber-dst
