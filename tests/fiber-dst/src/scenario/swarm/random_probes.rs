@@ -4614,7 +4614,6 @@ impl Driver {
     ) -> Result<()> {
         use fnn::fiber::gossip::GossipMessageStore;
 
-        const RAISED_FEE_RATE: u64 = 50_000;
         const AMOUNT: u128 = 1_000_000;
         let min_bal = 20_000_000u128;
 
@@ -4637,14 +4636,12 @@ impl Driver {
                     for (u2, v2) in [(e2.sender, e2.receiver), (e2.receiver, e2.sender)] {
                         if v1 == u2
                             && u1 != v2
-                            && self
-                                .runtime
-                                .channel(u1, &e1.channel)
-                                .is_some_and(|st| st.get_local_balance() >= min_bal)
-                            && self
-                                .runtime
-                                .channel(v1, &e2.channel)
-                                .is_some_and(|st| st.get_local_balance() >= min_bal)
+                            && self.runtime.channel(u1, &e1.channel).is_some_and(|st| {
+                                st.get_local_balance() >= min_bal && st.local_tlc_info.enabled
+                            })
+                            && self.runtime.channel(v1, &e2.channel).is_some_and(|st| {
+                                st.get_local_balance() >= min_bal && st.local_tlc_info.enabled
+                            })
                         {
                             candidates.push((u1, v1, v2, e1.channel, e2.channel));
                         }
@@ -4693,6 +4690,14 @@ impl Driver {
         let payee_pk = self.runtime.peers[payee];
         let is_node1 = relay_pk < payee_pk;
         let orig_fee_rate = st2.local_tlc_info.tlc_fee_proportional_millionths;
+        let payer_cached_fee_rate = self
+            .runtime
+            .store(payer)?
+            .get_latest_channel_update(&op2, is_node1)
+            .map_or(orig_fee_rate, |cu| cu.tlc_fee_proportional_millionths)
+            .max(orig_fee_rate)
+            .max(1_000);
+        let raised_fee_rate = payer_cached_fee_rate.max(10_000).saturating_mul(5);
 
         // Block all outbound gossip from `relay` so `payer` CANNOT learn the updated fee via gossip.
         let linked_peers: Vec<usize> = self
@@ -4726,7 +4731,7 @@ impl Driver {
                                 enabled: Some(true),
                                 tlc_expiry_delta: None,
                                 tlc_minimum_value: None,
-                                tlc_fee_proportional_millionths: Some(RAISED_FEE_RATE as u128),
+                                tlc_fee_proportional_millionths: Some(raised_fee_rate),
                             },
                             reply,
                         ),
@@ -4749,12 +4754,13 @@ impl Driver {
                 .get_latest_channel_update(&op2, is_node1)
                 .map(|cu| cu.tlc_fee_proportional_millionths);
             ensure!(
-                stale_seen != Some(RAISED_FEE_RATE as u128),
+                stale_seen != Some(raised_fee_rate),
                 "midhop probe: payer unexpectedly already had raised fee rate before payment (gossip block failed)"
             );
 
-            // Build an explicit 2-hop router using the stale fee so `relay` is guaranteed to reject
-            // with `FeeInsufficient` embedding its freshly signed `ChannelUpdate`.
+            // Build an explicit 2-hop router using `payer_cached_fee_rate` so `payer`'s own
+            // graph validation accepts it while `relay` is guaranteed to reject with
+            // `FeeInsufficient` embedding its freshly signed `ChannelUpdate`.
             let preimage = Hash256::from(rng.random::<[u8; 32]>());
             let payment_hash: Hash256 =
                 fnn::fiber_types::HashAlgorithm::CkbHash.hash(preimage).into();
@@ -4765,7 +4771,9 @@ impl Driver {
                     .tlc_expiry_delta
                     .max(fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA),
             );
-            let stale_fee = (AMOUNT * orig_fee_rate).div_ceil(1_000_000).max(1);
+            let stale_fee = (AMOUNT * payer_cached_fee_rate)
+                .div_ceil(1_000_000)
+                .saturating_add(10);
             let stale_hops = vec![
                 fnn::fiber_types::RouterHop {
                     target: relay_pk,
@@ -4809,7 +4817,7 @@ impl Driver {
                         .store(payer)?
                         .get_latest_channel_update(&op2, is_node1)
                         .map(|cu| cu.tlc_fee_proportional_millionths);
-                    Ok((fee == Some(RAISED_FEE_RATE as u128)).then_some(()))
+                    Ok((fee == Some(raised_fee_rate)).then_some(()))
                 },
             )?;
             self.coverage
