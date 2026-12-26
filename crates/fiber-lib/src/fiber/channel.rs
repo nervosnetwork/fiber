@@ -9558,6 +9558,9 @@ impl ChannelActorState {
                 self.check_tx_complete_preconditions()?;
 
                 let settlement_data = self.build_settlement_data(false)?;
+                if self.session.bootstrap_settlement.is_none() {
+                    self.session.bootstrap_settlement = Some(settlement_data.clone());
+                }
 
                 network
                     .send_message(FiberActorMessage::new_notification(
