@@ -5358,6 +5358,40 @@ where
                         FiberActorCommand::PaymentTlcUpdated(session.session_key()),
                     ))
                     .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+                // If an attempt's first-hop channel is already closed or missing and does not
+                // own the attempt, that channel will never come back online to trigger
+                // `retry_pending_payments_for_channel`. Retry it directly so orphan `Created`
+                // / `Retrying` attempts cannot remain stuck forever.
+                if !session.status.is_final() {
+                    for attempt in session.attempts() {
+                        if matches!(
+                            attempt.status,
+                            fiber_types::AttemptStatus::Created
+                                | fiber_types::AttemptStatus::Retrying
+                        ) {
+                            let first_hop_unavailable = attempt
+                                .first_hop_channel_outpoint()
+                                .map(|outpoint| {
+                                    self.store
+                                        .get_channel_state_by_outpoint(outpoint)
+                                        .is_none_or(|ch| {
+                                            ch.is_closed() && !ch.owns_payment_attempt(attempt)
+                                        })
+                                })
+                                .unwrap_or(true);
+                            if first_hop_unavailable {
+                                myself
+                                    .send_message(FiberActorMessage::new_event(
+                                        FiberActorEvent::RetrySendPayment(
+                                            session.session_key(),
+                                            Some(attempt.id),
+                                        ),
+                                    ))
+                                    .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+                            }
+                        }
+                    }
+                }
             } else {
                 // A crash may leave only the index after all work and the final
                 // result were committed. Retire that stale recovery entry.
