@@ -1376,13 +1376,12 @@ impl Driver {
             Contract::Secp256k1Lock,
             &HashAlgorithm::CkbHash.hash(ch_data.local_settlement_pubkey().serialize())[0..20],
         );
-        let htlc_payout_lock = get_script_by_contract(Contract::Secp256k1Lock, &htlc_pkh[0..20]);
         let balance_output = CellOutput::new_builder()
-            .lock(payout_lock)
+            .lock(payout_lock.clone())
             .capacity(Capacity::shannons(balance_payout_u64).pack())
             .build();
         let htlc_output = CellOutput::new_builder()
-            .lock(htlc_payout_lock)
+            .lock(payout_lock)
             .capacity(Capacity::shannons(htlc_amount_u64).pack())
             .build();
 
@@ -1513,7 +1512,7 @@ impl Driver {
             .first()
             .and_then(|tlc| tlc.local_key.clone())
             .context("payee HTLC 0 local_key missing")?;
-        let htlc_pkh = HashAlgorithm::CkbHash.hash(htlc_key.pubkey().serialize());
+        let _htlc_pkh = HashAlgorithm::CkbHash.hash(htlc_key.pubkey().serialize());
 
         let fee: u64 = 100_000;
         let htlc_amount = u128::from_le_bytes(parent_witness_body[2..18].try_into().unwrap());
@@ -1531,13 +1530,12 @@ impl Driver {
             Contract::Secp256k1Lock,
             &HashAlgorithm::CkbHash.hash(ch_data.local_settlement_pubkey().serialize())[0..20],
         );
-        let htlc_payout_lock = get_script_by_contract(Contract::Secp256k1Lock, &htlc_pkh[0..20]);
         let balance_output = CellOutput::new_builder()
-            .lock(payout_lock)
+            .lock(payout_lock.clone())
             .capacity(Capacity::shannons(balance_payout_u64).pack())
             .build();
         let htlc_output = CellOutput::new_builder()
-            .lock(htlc_payout_lock)
+            .lock(payout_lock)
             .capacity(Capacity::shannons(htlc_amount_u64).pack())
             .build();
         let data0: Bytes = if extra_output_data {
