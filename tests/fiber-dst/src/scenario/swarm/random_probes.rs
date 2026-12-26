@@ -267,7 +267,7 @@ impl Driver {
                 if self
                     .runtime
                     .channel(u, &e.channel)
-                    .is_some_and(|st| st.get_local_balance() >= min_bal)
+                    .is_some_and(|st| st.get_local_balance() >= min_bal && st.local_tlc_info.enabled)
                 {
                     direct_candidates.push((u, v, e.channel));
                 }
@@ -326,6 +326,7 @@ impl Driver {
                 })?;
                 self.coverage.hit("chaos_manual_hold_restart_settle");
             }
+            self.runtime.sync_gossip()?;
         }
 
         // Part 2: Same-hash open local invoice on relay + restart (#1)
@@ -343,14 +344,12 @@ impl Driver {
                                 (e.sender == u1 && e.receiver == v2)
                                     || (e.sender == v2 && e.receiver == u1)
                             })
-                            && self
-                                .runtime
-                                .channel(u1, &e1.channel)
-                                .is_some_and(|st| st.get_local_balance() >= min_bal)
-                            && self
-                                .runtime
-                                .channel(v1, &e2.channel)
-                                .is_some_and(|st| st.get_local_balance() >= min_bal)
+                            && self.runtime.channel(u1, &e1.channel).is_some_and(|st| {
+                                st.get_local_balance() >= min_bal && st.local_tlc_info.enabled
+                            })
+                            && self.runtime.channel(v1, &e2.channel).is_some_and(|st| {
+                                st.get_local_balance() >= min_bal && st.local_tlc_info.enabled
+                            })
                         {
                             two_hop_candidates.push((u1, v1, v2));
                         }
