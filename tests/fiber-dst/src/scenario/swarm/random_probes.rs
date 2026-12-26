@@ -5167,11 +5167,11 @@ impl Driver {
         for _ in 0..4 {
             self.step()?;
         }
+        stall_second.heal(&mut self.runtime);
         payee_crash.heal(&mut self.runtime);
         self.until("Bug #28 payee online after partial-MPP restart", |s| {
             Ok((s.runtime.node_available(v) && s.runtime.link(v, u)).then_some(()))
         })?;
-        stall_second.heal(&mut self.runtime);
         self.until("Bug #28 MPP payment completes with all shards paid", |s| {
             let payer_status = s.runtime.payment_status(u, hash28);
             if payer_status == Some(PaymentStatus::Failed) {
@@ -5255,20 +5255,28 @@ impl Driver {
             Ok((is_open && !holds.is_empty()).then_some(()))
         })?;
         // Crash `u` while holding incomplete non-hold shard 1, stay offline past
-        // `DEFAULT_HOLD_TLC_TIMEOUT` (60s), then restart `u`. On restart `retry_hold_tlc_sets`
-        // runs with `now >= hold_expire_at` and must immediately time out and remove shard 1
-        // instead of skipping timeout because `get_preimage().is_some()` (Bug #29).
+        // its persisted `hold_expire_at` (`DEFAULT_HOLD_TLC_TIMEOUT`, 120s in non-test builds),
+        // then restart `u`. On restart `retry_hold_tlc_sets` runs with `now >= hold_expire_at`
+        // and must immediately time out and remove shard 1 instead of skipping timeout because
+        // `get_preimage().is_some()` (Bug #29).
+        let max_hold_expire_at = self
+            .runtime
+            .store(u)?
+            .get_payment_hold_tlcs(hash29)
+            .into_iter()
+            .map(|h| h.hold_expire_at)
+            .max()
+            .unwrap_or_else(|| self.clock_ms() + 125_000);
         let payee_crash2 = Fault::Crash(u).inject(&mut self.runtime)?;
         for _ in 0..4 {
             self.step()?;
         }
-        let expire_at = self.clock_ms() + 65_000;
-        self.advance_clock_past(expire_at);
+        self.advance_clock_past(max_hold_expire_at.saturating_add(1_000));
         payee_crash2.heal(&mut self.runtime);
         self.until("Bug #29 payee online after restart", |s| {
             Ok((s.runtime.node_available(u) && s.runtime.link(u, v)).then_some(()))
         })?;
-        self.until(
+        if let Err(err) = self.until(
             "Bug #29 incomplete non-hold MPP shard timed out after restart",
             |s| {
                 let Ok(store) = s.runtime.store(u) else {
@@ -5279,16 +5287,57 @@ impl Driver {
                     .into_iter()
                     .filter(|ch| ch.remote_pubkey == s.runtime.peers[v])
                     .all(|ch| {
-                        !ch.tlc_state
-                            .received_tlcs
-                            .tlcs
-                            .iter()
-                            .any(|t| t.payment_hash == hash29)
+                        !ch.tlc_state.received_tlcs.tlcs.iter().any(|t| {
+                            t.payment_hash == hash29
+                                && !matches!(
+                                    (&t.status, &t.removed_reason),
+                                    (
+                                        fnn::fiber_types::TlcStatus::Inbound(
+                                            fnn::fiber_types::InboundTlcStatus::RemoveAckConfirmed
+                                        ),
+                                        Some(fnn::fiber_types::RemoveTlcReason::RemoveTlcFail(_))
+                                    )
+                                )
+                        })
                     });
                 Ok((store.get_payment_hold_tlcs(hash29).is_empty() && all_clear).then_some(()))
             },
-        )?;
+        ) {
+            let store = self.runtime.store(u)?;
+            let holds = store.get_payment_hold_tlcs(hash29);
+            let inv_status = store.get_invoice_status(&hash29);
+            let rem: Vec<_> = store
+                .get_all_channel_states()
+                .into_iter()
+                .filter(|ch| ch.remote_pubkey == self.runtime.peers[v])
+                .flat_map(|ch| {
+                    let cid = ch.id;
+                    let cstate = ch.state;
+                    ch.tlc_state
+                        .received_tlcs
+                        .tlcs
+                        .clone()
+                        .into_iter()
+                        .filter(move |t| t.payment_hash == hash29)
+                        .map(move |t| (cid, cstate, t.tlc_id, t.status, t.removed_reason))
+                })
+                .collect();
+            anyhow::bail!(
+                "{err} (inv_status={inv_status:?}, holds={holds:?}, remaining_received_tlcs={rem:?})"
+            );
+        }
+        // Now cancel the invoice, heal the blackhole on `ch29_b`, and reconnect `(v, u)` so the
+        // blackholed `ch29_b` shard replays, is rejected cleanly, and `v`'s payment reaches final.
+        let mut cancel29 = self
+            .runtime
+            .request(u, |reply| FiberActorCommand::CancelInvoice(hash29, reply))?;
+        self.until("Bug #29 cancel invoice", |_| {
+            crate::scenario::receive(&mut cancel29)?
+                .transpose()
+                .map_err(|e| anyhow::anyhow!("Bug #29 cancel invoice: {e:?}"))
+        })?;
         block_shard2.heal(&mut self.runtime);
+        let _ = Fault::Disconnect(v, u).inject(&mut self.runtime)?;
         self.until("Bug #29 payment drained cleanly", |s| {
             let done = s
                 .runtime
