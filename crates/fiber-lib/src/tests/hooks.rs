@@ -12,7 +12,7 @@ use fiber_types::CchOrder;
 use fiber_types::Hash256;
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::cch::CchError;
+use crate::cch::{CchError, LndTrackerMessage};
 use crate::fiber::channel::ChannelActorMessage;
 use crate::fiber::network::{FiberMessageWithTarget, TestFiberMessageHold};
 use crate::fiber::payment::PaymentActorMessage;
@@ -58,4 +58,5 @@ pub enum TestChannelCommand {
 pub enum TestMessage {
     InsertOrder(CchOrder, RpcReplyPort<Result<(), CchError>>),
     GetStartupRecoveryStatus(RpcReplyPort<bool>),
+    GetLndTracker(RpcReplyPort<ActorRef<LndTrackerMessage>>),
 }

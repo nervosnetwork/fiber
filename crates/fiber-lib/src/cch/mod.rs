@@ -11,6 +11,8 @@ mod error;
 pub use error::{CchError, CchResult, CchStoreError};
 
 mod trackers;
+#[cfg(test)]
+pub(crate) use trackers::LndTrackerMessage;
 
 mod config;
 pub use config::CchConfig;

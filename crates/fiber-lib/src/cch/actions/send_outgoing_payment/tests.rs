@@ -11,11 +11,13 @@ fn test_lnd_permanent_payment_error_returns_failed_event() {
     match event {
         CchTrackingEvent::PaymentChanged {
             payment_hash: event_payment_hash,
+            source,
             payment_preimage,
             status,
             failure_reason,
         } => {
             assert_eq!(event_payment_hash, payment_hash);
+            assert_eq!(source, PaymentSource::Lightning);
             assert_eq!(payment_preimage, None);
             assert_eq!(status, PaymentStatus::Failed);
             assert!(failure_reason
@@ -39,11 +41,13 @@ fn test_lnd_already_exists_payment_error_returns_inflight_event() {
     match event {
         CchTrackingEvent::PaymentChanged {
             payment_hash: event_payment_hash,
+            source,
             payment_preimage,
             status,
             failure_reason,
         } => {
             assert_eq!(event_payment_hash, payment_hash);
+            assert_eq!(source, PaymentSource::Lightning);
             assert_eq!(payment_preimage, None);
             assert_eq!(status, PaymentStatus::Inflight);
             assert_eq!(failure_reason, None);
@@ -64,4 +68,32 @@ fn test_lnd_transient_payment_error_remains_retryable() {
 
     let error = result.expect_err("transient errors should be returned for actor retry");
     assert!(error.to_string().contains("lnd is unavailable"));
+}
+
+#[test]
+fn test_cch01_lightning_cltv_limit_rejects_sub_block_expiry() {
+    assert_eq!(
+        SendOutgoingPaymentDispatcher::lightning_cltv_limit_blocks(0),
+        None
+    );
+    assert_eq!(
+        SendOutgoingPaymentDispatcher::lightning_cltv_limit_blocks(1),
+        None
+    );
+    assert_eq!(
+        SendOutgoingPaymentDispatcher::lightning_cltv_limit_blocks(599),
+        None
+    );
+    assert_eq!(
+        SendOutgoingPaymentDispatcher::lightning_cltv_limit_blocks(600),
+        Some(1)
+    );
+    assert_eq!(
+        SendOutgoingPaymentDispatcher::lightning_cltv_limit_blocks(1_200),
+        Some(2)
+    );
+    assert_eq!(
+        SendOutgoingPaymentDispatcher::lightning_cltv_limit_blocks(u64::MAX),
+        Some(i32::MAX)
+    );
 }
