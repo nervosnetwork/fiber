@@ -4319,3 +4319,165 @@ async fn external_funding_status_result_handler_timeout_tlc_and_single_output_se
         tlc_funded.as_slice()
     );
 }
+
+#[cfg(feature = "json")]
+#[tokio::test]
+async fn hosted_session_inferred_outbound_refund_rejects_remote_credit_and_persists_only_on_confirm(
+) {
+    let f = Fixture::new(false).await;
+    f.sign(false, 0, f.opening()).await;
+    f.sign(true, 0, f.opening()).await;
+
+    let outbound_terms = f.terms(false);
+    let payment_hash = outbound_terms.payment_hash;
+    f.signer.authorize_payment(outbound_terms).await.unwrap();
+
+    // Commit the outbound TLC on the remote lane without calling authorize_cancellation.
+    let outgoing = SettlementData {
+        local_amount: f.parameters.local_amount - f.tlc_amount(),
+        remote_amount: f.parameters.remote_amount,
+        tlcs: vec![f.tlc(false, true)],
+    };
+    f.sign(true, 1, outgoing).await;
+
+    // Build both candidate requests before moving `f.root` into `HostedSession`.
+    let remote_credit = SettlementData {
+        local_amount: f.parameters.local_amount - f.tlc_amount(),
+        remote_amount: f.parameters.remote_amount + f.tlc_amount(),
+        tlcs: vec![],
+    };
+    let (bad_content, bad_context) = f.request(true, 2, remote_credit).await;
+    let (refund_content, refund_context) = f.request(true, 2, f.opening()).await;
+    let (refund_content_2, refund_context_2) = f.request(true, 2, f.opening()).await;
+
+    let channel_id = fiber_types::Hash256::from([1; 32]);
+    let mut directory = HostedSessionState::default();
+    directory
+        .bindings
+        .insert(channel_id, f.signer.channel_key_id());
+    let mut session = HostedSession::new(f.root)
+        .with_state(directory)
+        .with_policy(SigningPolicy::Manual);
+
+    // Removing the pending outbound TLC while crediting remote_amount must be rejected.
+    let err = session
+        .handle_channel_status(channel_id, rpc_status(bad_content, bad_context), 1_000)
+        .await
+        .expect_err("crediting remote_amount without authorization must be rejected");
+    assert!(
+        matches!(err, SessionError::Signer(SignerError::InvalidContent(_))),
+        "expected invalid commitment rejection for remote credit, got {err:?}"
+    );
+
+    // Preparing a full local refund via HostedSession and abandoning it must leave Pending on reload.
+    let abandoned = session
+        .handle_channel_status(
+            channel_id,
+            rpc_status(refund_content, refund_context),
+            1_000,
+        )
+        .await
+        .expect("HostedSession must prepare inferred outbound refund");
+    assert!(matches!(abandoned, ProcessOutcome::NeedConfirmation(_)));
+    drop(abandoned);
+
+    let (_, state_after_abandon) = f.signer.load_signing_state().await.unwrap();
+    let payment_after_abandon = state_after_abandon
+        .commitment
+        .expect("commitment state persisted")
+        .payments
+        .into_iter()
+        .find(|p| p.terms.payment_hash == payment_hash)
+        .expect("outbound payment present");
+    assert_eq!(
+        payment_after_abandon.resolution,
+        crate::commitment::Resolution::Pending,
+        "abandoning prepared inferred refund must not persist cancellation early"
+    );
+
+    // Re-preparing and confirming through HostedSession must sign and persist Resolution::Cancel.
+    let outcome = session
+        .handle_channel_status(
+            channel_id,
+            rpc_status(refund_content_2, refund_context_2),
+            1_000,
+        )
+        .await
+        .expect("HostedSession must prepare inferred outbound refund");
+    let ProcessOutcome::NeedConfirmation(pending) = outcome else {
+        panic!("expected NeedConfirmation under Manual policy");
+    };
+    let submit = session
+        .confirm(pending, 1_000)
+        .await
+        .expect("HostedSession must sign inferred outbound refund");
+    assert!(matches!(submit, SubmitParams::Channel(_)));
+
+    let (_, state_after_confirm) = f.signer.load_signing_state().await.unwrap();
+    let payment_after_confirm = state_after_confirm
+        .commitment
+        .expect("commitment state persisted")
+        .payments
+        .into_iter()
+        .find(|p| p.terms.payment_hash == payment_hash)
+        .expect("outbound payment present");
+    assert_eq!(
+        payment_after_confirm.resolution,
+        crate::commitment::Resolution::Cancel,
+        "signing inferred outbound refund must persist cancellation"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_inbound_invoice_allows_first_tlc_refund_only_and_rejects_different_tlc_after_retirement(
+) {
+    let f = Fixture::new(false).await;
+    f.sign(false, 0, f.opening()).await;
+    f.sign(true, 0, f.opening()).await;
+
+    let inbound_terms = f.terms(true);
+    let payment_hash = inbound_terms.payment_hash;
+    f.signer
+        .authorize_invoice(inbound_terms, [9; 32].into())
+        .await
+        .unwrap();
+    // Cancel the invoice before any inbound TLC is committed on either lane.
+    f.signer.authorize_cancellation(payment_hash).await.unwrap();
+
+    // A first inbound TLC arriving after cancellation must still be committable so the channel
+    // can emit RemoveTlc(InvoiceCancelled) back to remote.
+    f.sign(true, 1, f.incoming(true)).await;
+
+    // That inbound TLC must remain refundable only: fulfilling it to local_amount must fail.
+    let fulfill_data = SettlementData {
+        local_amount: f.parameters.local_amount + f.tlc_amount(),
+        remote_amount: f.parameters.remote_amount - f.tlc_amount(),
+        tlcs: vec![],
+    };
+    let (fulfill_content, fulfill_context) = f.request(true, 2, fulfill_data).await;
+    assert!(f
+        .signer
+        .prepare_commitment(fulfill_content, fulfill_context, 1_000)
+        .await
+        .is_err());
+
+    // Refunding it back to remote_amount succeeds and retires TLC id 4 on the remote lane.
+    f.sign(true, 2, f.opening()).await;
+
+    // On the opposite lane (which has never seen TLC id 4), a different inbound TLC (id 5)
+    // reusing the same payment_hash must be rejected.
+    let mut different_tlc = f.tlc(true, false);
+    different_tlc.tlc_id = TLCId::Offered(5);
+    let different_incoming = SettlementData {
+        local_amount: f.parameters.local_amount,
+        remote_amount: f.parameters.remote_amount - f.tlc_amount(),
+        tlcs: vec![different_tlc],
+    };
+    let (replay_content, replay_context) = f.request(false, 1, different_incoming).await;
+    f.assert_rejected(
+        replay_content,
+        replay_context,
+        "retired TLC or invoice replay",
+    )
+    .await;
+}
