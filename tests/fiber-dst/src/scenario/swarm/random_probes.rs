@@ -4583,6 +4583,8 @@ impl Driver {
                         st.get_all_channel_states().into_iter().any(|ch| {
                             ch.state == fnn::fiber::ChannelState::ChannelReady
                                 && ch.is_public()
+                                && ch.local_tlc_info.enabled
+                                && ch.local_tlc_info.tlc_minimum_value <= 40_000
                                 && ch.get_remote_pubkey() == self.runtime.peers[v]
                                 && ch.get_local_balance() >= 200_000
                         })

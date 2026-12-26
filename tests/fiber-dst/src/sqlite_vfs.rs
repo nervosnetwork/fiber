@@ -754,7 +754,18 @@ impl SimulatedDisk {
             } = &mut *state;
             restore_synced_mem_files(mem_files, retired_shm_regions, &wal_path);
             if let Some((path, offset, bytes, header)) = torn_wal_write.take() {
-                if offset >= 32 {
+                if offset < 32 {
+                    let wal = mem_files.entry(path.clone()).or_insert_with(|| MemFile {
+                        is_wal: true,
+                        synced: None,
+                        ..MemFile::default()
+                    });
+                    let end = offset.saturating_add(bytes.len());
+                    if wal.data.len() < end {
+                        wal.data.resize(end, 0);
+                    }
+                    wal.data[offset..end].copy_from_slice(&bytes);
+                } else {
                     if !mem_files.contains_key(&path) {
                         if let Some(hdr) = header {
                             let mut data = Vec::with_capacity(offset.saturating_add(bytes.len()));
@@ -798,8 +809,20 @@ impl SimulatedDisk {
         };
         restore_synced_images(&self.0.path, &mut state.images, &wal_path)?;
         if let Some((path, offset, bytes, header)) = state.torn_wal_write.take() {
-            if offset >= 32 {
-                use std::io::{Seek, SeekFrom, Write};
+            use std::io::{Seek, SeekFrom, Write};
+            if offset < 32 {
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(&path)
+                {
+                    if f.seek(SeekFrom::Start(offset as u64)).is_ok() {
+                        let _ = f.write_all(&bytes);
+                        let _ = f.sync_all();
+                    }
+                }
+            } else {
                 if !path.exists() {
                     if let Some(hdr) = header {
                         if let Ok(mut f) = std::fs::OpenOptions::new()

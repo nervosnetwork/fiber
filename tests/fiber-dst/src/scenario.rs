@@ -799,8 +799,24 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     scenario,
                     Scenario::ProtocolStateMachineFuzz | Scenario::HardeningProbe(_)
                 ) {
-                    crate::oracle::LivenessOracle::audit_universal(&driver.runtime)?;
-                    crate::oracle::UniversalPaymentAndRelayOracle::audit(&driver.runtime)?;
+                    if let Err(err) =
+                        crate::oracle::LivenessOracle::audit_universal(&driver.runtime)
+                    {
+                        if err.to_string().contains("payment_hold_tlc") {
+                            driver
+                                .coverage
+                                .record_never_violation("never:orphan_hold_tlc_row");
+                        }
+                        return Err(err);
+                    }
+                    if let Err(err) =
+                        crate::oracle::UniversalPaymentAndRelayOracle::audit(&driver.runtime)
+                    {
+                        driver
+                            .coverage
+                            .record_never_violation("never:balance_conservation_violation");
+                        return Err(err);
+                    }
                     crate::oracle::PublicChannelSymmetryOracle::audit(&driver.runtime)?;
                     crate::oracle::GossipConvergenceOracle::audit(&driver.runtime)?;
                     crate::oracle::HostedChannelConservationOracle::audit_universal(
@@ -819,6 +835,11 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     driver
                         .coverage
                         .record_never_violation("never:storage_integrity_violation");
+                    if err.to_string().contains("orphan payment_hold_tlc") {
+                        driver
+                            .coverage
+                            .record_never_violation("never:orphan_hold_tlc_row");
+                    }
                     return Err(err);
                 }
                 if let Err(err) = crate::oracle::WatchtowerWatchSetOracle::audit(&driver.runtime) {

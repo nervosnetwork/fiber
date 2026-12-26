@@ -1490,8 +1490,19 @@ impl Chaos {
                             });
                             watchtower_sqlite_armed = true;
                             armed_any = true;
+                        } else if harness.chain.rbf_storm_remaining() == 0
+                            && self.rng.random_bool(0.25)
+                        {
+                            harness.chain.arm_rbf_storm(1);
+                            harness.note(format_args!(
+                                "chaos post-expiry watchtower-rbf-storm {} (-1111)",
+                                NAMES[idx]
+                            ));
+                            coverage.arm("chaos:watchtower-rbf-storm");
+                            coverage.record_fired("chaos:watchtower-rbf-storm", 1);
+                            armed_any = true;
                         } else {
-                            let (request, fault) = match self.rng.random_range(0..4) {
+                            let (request, fault) = match self.rng.random_range(0..5) {
                                 0 => (
                                     None,
                                     ChainFault::Timeout(Duration::from_millis(
@@ -1506,6 +1517,15 @@ impl Chaos {
                                     Some((
                                         crate::chain_fault::ChainEndpoint::Watchtower,
                                         "get_transactions_next_page",
+                                    )),
+                                    ChainFault::Timeout(Duration::from_millis(
+                                        self.rng.random_range(15..=35),
+                                    )),
+                                ),
+                                3 => (
+                                    Some((
+                                        crate::chain_fault::ChainEndpoint::Watchtower,
+                                        "send_transaction",
                                     )),
                                     ChainFault::Timeout(Duration::from_millis(
                                         self.rng.random_range(15..=35),
@@ -1562,8 +1582,10 @@ impl Chaos {
                             .and_then(|st| st.get_funding_transaction_outpoint())
                             .and_then(|op| harness.chain.funding_spend(op.tx_hash().into()))
                             .is_some_and(|commit| harness.chain.commitment_spend(commit).is_some());
+                        let wt_server = Self::resolve_watchtower_node(harness, node);
                         if !watchtower_chain_offline
                             && !watchtower_sqlite_armed
+                            && !self.has_active_node_fault_in(wt_server, &[FaultCategory::Watchtower])
                             && !channel_already_settled
                             && !already_has_wt_cut
                             && harness.node_available(node)
@@ -1846,13 +1868,10 @@ impl Chaos {
                         && self.protected_node != Some(node)
                         && !self.protected_open.is_some_and(|(a, b)| node == a || node == b)
                         && harness.disks[node].fatal_hit().is_none()
-                        && !self.active.iter().any(|a| {
-                            a.target == Target::Node(node)
-                                && matches!(
-                                    active_label_category(a.label),
-                                    Some(FaultCategory::Crash | FaultCategory::Storage)
-                                )
-                        })
+                        && !self.has_active_node_fault_in(
+                            node,
+                            &[FaultCategory::Crash, FaultCategory::Storage],
+                        )
                         && self
                             .storage_chaos_rng
                             .as_mut()
@@ -2117,11 +2136,18 @@ impl Chaos {
                             let _ = harness.watchtower_disks[server_idx].begin_power_loss();
                             harness.crash_watchtower(server_idx);
                             let _ = harness.watchtower_disks[server_idx].complete_power_loss();
-                            harness.watchtower_disks[server_idx].clear();
+                            if harness.watchtower_disks[server_idx].armed().is_none()
+                                && harness.watchtower_disks[server_idx].hit().is_none()
+                            {
+                                harness.watchtower_disks[server_idx].clear();
+                            }
                             coverage.hit("chaos:watchtower-power-loss-wal-crash");
                         } else {
                             harness.crash_watchtower(server_idx);
-                            if server_idx < harness.watchtower_disks.len() {
+                            if server_idx < harness.watchtower_disks.len()
+                                && harness.watchtower_disks[server_idx].armed().is_none()
+                                && harness.watchtower_disks[server_idx].hit().is_none()
+                            {
                                 harness.watchtower_disks[server_idx].clear();
                             }
                         }
@@ -2889,7 +2915,24 @@ impl Chaos {
                 });
         }
         if category == FaultCategory::ProtocolPause {
-            return !self.cuts.iter().any(|cut| cut.node == node);
+            return !self.cuts.iter().any(|cut| cut.node == node)
+                && !self
+                    .external_reservations
+                    .iter()
+                    .any(|&(n, _)| n == node)
+                && !self.active.iter().any(|active| {
+                    active.target == Target::Node(node)
+                        && (active.label == "crash"
+                            || (active_label_category(active.label)
+                                == Some(FaultCategory::Storage)
+                                && !matches!(
+                                    active.fault,
+                                    Injection::Sqlite {
+                                        fault: DiskFault::Busy,
+                                        ..
+                                    } if harness.disks[node].fatal_hit().is_none()
+                                )))
+                });
         }
         let check_node = if category == FaultCategory::Watchtower {
             Self::resolve_watchtower_node(harness, node)

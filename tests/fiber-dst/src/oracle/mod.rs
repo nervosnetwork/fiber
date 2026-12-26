@@ -98,6 +98,7 @@ pub const SWARM_COVERAGE_PROBES: &[&str] = &[
     "swarm_bug40_build_router_expiry_and_policy",
     "swarm_bug44_early_opening_is_risk_of_penalty",
     "swarm_bug50_self_payment_max_fee_enforced",
+    "cch_send_btc_duplicate_rpc_preserves_invoice_event",
 ];
 
 /// Machine-readable report emitted by `--report-json` for mechanical telemetry and determinism gates.
@@ -729,6 +730,18 @@ fn check_invoice_liveness(
     payment_hash: Hash256,
     status: CkbInvoiceStatus,
 ) -> Result<()> {
+    if matches!(
+        status,
+        CkbInvoiceStatus::Paid | CkbInvoiceStatus::Cancelled | CkbInvoiceStatus::Expired
+    ) {
+        let holds = store.get_payment_hold_tlcs(payment_hash);
+        ensure!(
+            holds.is_empty(),
+            "LivenessOracle: {scope_label} terminal invoice {payment_hash} ({status:?}) retains {} payment_hold_tlc record(s)",
+            holds.len()
+        );
+        return Ok(());
+    }
     if status != CkbInvoiceStatus::Received {
         return Ok(());
     }
@@ -1095,50 +1108,56 @@ impl OnChainConservationOracle {
         let mut internal_outpoints: BTreeSet<(Hash256, u32)> =
             BTreeSet::from([(funding_tx_hash, funding_index)]);
 
-        if let Some(first_output) = close_tx.output(0) {
-            let first_lock = first_output.lock();
-            if is_commitment_lock(&first_lock) {
-                ensure!(
-                    harness.chain.commitment_settled(close_tx_hash),
-                    "OnChainConservationOracle: {scope} channel {channel_id} still has stranded unspent CommitmentLock cell(s) descending from commitment {close_tx_hash}"
-                );
-                let args = first_lock.args().raw_data();
-                if let Some(prefix) = args.get(..36) {
-                    let mut queue = std::collections::VecDeque::new();
-                    for (idx, output) in close_tx.outputs().into_iter().enumerate() {
-                        let out_lock = output.lock();
-                        if is_commitment_lock(&out_lock)
-                            && out_lock.args().raw_data().starts_with(prefix)
-                        {
-                            queue.push_back((close_tx_hash, idx as u32));
-                        }
-                    }
-                    while let Some((cursor_tx, cursor_idx)) = queue.pop_front() {
-                        let cursor_outpoint = OutPoint::new(cursor_tx.into(), cursor_idx);
-                        let Some(next_hash) = harness.chain.confirmed_spend(&cursor_outpoint)
-                        else {
-                            continue;
-                        };
-                        internal_outpoints.insert((cursor_tx, cursor_idx));
-                        if !visited.insert(next_hash) {
-                            continue;
-                        }
-                        let Some(next_tx) = harness.chain.confirmed_transaction(next_hash) else {
-                            bail!(
-                                "OnChainConservationOracle: {scope} channel {channel_id} missing confirmed settlement tx {next_hash}"
-                            );
-                        };
-                        for (idx, output) in next_tx.outputs().into_iter().enumerate() {
-                            let next_lock = output.lock();
-                            if is_commitment_lock(&next_lock)
-                                && next_lock.args().raw_data().starts_with(prefix)
-                            {
-                                queue.push_back((next_hash, idx as u32));
-                            }
-                        }
-                        lineage.push((next_hash, next_tx));
+        let commitment_outputs: Vec<(u32, Script)> = close_tx
+            .outputs()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, output)| {
+                let lock = output.lock();
+                is_commitment_lock(&lock).then_some((idx as u32, lock))
+            })
+            .collect();
+        if let Some((_, first_lock)) = commitment_outputs.first() {
+            ensure!(
+                harness.chain.commitment_settled(close_tx_hash),
+                "OnChainConservationOracle: {scope} channel {channel_id} still has stranded unspent CommitmentLock cell(s) descending from commitment {close_tx_hash}"
+            );
+            let args = first_lock.args().raw_data();
+            ensure!(
+                args.len() >= 36,
+                "OnChainConservationOracle: {scope} channel {channel_id} commitment output has truncated CommitmentLock args ({} < 36)",
+                args.len()
+            );
+            let prefix = &args[..36];
+            let mut queue = std::collections::VecDeque::new();
+            for &(idx, ref out_lock) in &commitment_outputs {
+                if out_lock.args().raw_data().starts_with(prefix) {
+                    queue.push_back((close_tx_hash, idx));
+                }
+            }
+            while let Some((cursor_tx, cursor_idx)) = queue.pop_front() {
+                let cursor_outpoint = OutPoint::new(cursor_tx.into(), cursor_idx);
+                let Some(next_hash) = harness.chain.confirmed_spend(&cursor_outpoint) else {
+                    continue;
+                };
+                internal_outpoints.insert((cursor_tx, cursor_idx));
+                if !visited.insert(next_hash) {
+                    continue;
+                }
+                let Some(next_tx) = harness.chain.confirmed_transaction(next_hash) else {
+                    bail!(
+                        "OnChainConservationOracle: {scope} channel {channel_id} missing confirmed settlement tx {next_hash}"
+                    );
+                };
+                for (idx, output) in next_tx.outputs().into_iter().enumerate() {
+                    let next_lock = output.lock();
+                    if is_commitment_lock(&next_lock)
+                        && next_lock.args().raw_data().starts_with(prefix)
+                    {
+                        queue.push_back((next_hash, idx as u32));
                     }
                 }
+                lineage.push((next_hash, next_tx));
             }
         }
 
@@ -1338,6 +1357,18 @@ impl OnChainConservationOracle {
                     );
                     let expected_local_ckb = u128::from(state.local_reserved_ckb_amount);
                     let expected_remote_ckb = u128::from(state.remote_reserved_ckb_amount);
+                    ensure!(
+                        expected_local_ckb.saturating_add(expected_remote_ckb) == funding_ckb
+                            && state
+                                .get_local_balance()
+                                .saturating_add(state.get_remote_balance())
+                                == funding_udt,
+                        "OnChainConservationOracle: {scope} cooperative close {channel_id} UDT state sum drift (ckb_reserves={} != {funding_ckb}, udt={} != {funding_udt})",
+                        expected_local_ckb.saturating_add(expected_remote_ckb),
+                        state
+                            .get_local_balance()
+                            .saturating_add(state.get_remote_balance())
+                    );
                     let local_ckb = ckb_by_lock.get(&local_lock_hash).copied().unwrap_or(0);
                     let remote_ckb = ckb_by_lock.get(&remote_lock_hash).copied().unwrap_or(0);
                     ensure!(
@@ -1354,6 +1385,11 @@ impl OnChainConservationOracle {
                     let expected_remote = state
                         .get_remote_balance()
                         .saturating_add(u128::from(state.remote_reserved_ckb_amount));
+                    ensure!(
+                        expected_local.saturating_add(expected_remote) == funding_ckb,
+                        "OnChainConservationOracle: {scope} cooperative close {channel_id} CKB state sum drift ({} != {funding_ckb})",
+                        expected_local.saturating_add(expected_remote)
+                    );
                     let local_ckb = ckb_by_lock.get(&local_lock_hash).copied().unwrap_or(0);
                     let remote_ckb = ckb_by_lock.get(&remote_lock_hash).copied().unwrap_or(0);
                     ensure!(
@@ -2760,30 +2796,41 @@ pub(crate) fn audit_no_orphan_hold_tlcs(
         .map(|state| (state.get_id(), state))
         .collect();
     for (payment_hash, hold_tlcs) in store.get_node_hold_tlcs() {
+        let invoice_exists = store.get_invoice_status(&payment_hash).is_some();
         for hold in hold_tlcs {
+            ensure!(
+                invoice_exists,
+                "StorageIntegrityOracle: {label} orphan payment_hold_tlc for nonexistent invoice {payment_hash} on channel {} tlc_id={}",
+                hold.channel_id,
+                hold.tlc_id
+            );
             let Some(channel) = channels.get(&hold.channel_id) else {
                 bail!(
                     "StorageIntegrityOracle: {label} orphan payment_hold_tlc for payment {payment_hash} referencing missing channel {}",
                     hold.channel_id
                 );
             };
+            let finalized_closed = channel.is_closed() && !channel.is_waiting_onchain_settlement();
             let tlc = channel
                 .tlc_state
                 .get(&fnn::fiber_types::TLCId::Received(hold.tlc_id));
-            let stale = match tlc {
-                None => true,
-                Some(info) => {
-                    info.removed_reason.is_some()
-                        && info
-                            .applied_flags
-                            .contains(fnn::fiber_types::AppliedFlags::REMOVE)
-                }
-            };
+            let stale = finalized_closed
+                || match tlc {
+                    None => true,
+                    Some(info) => {
+                        info.removed_reason.is_some()
+                            && (info
+                                .applied_flags
+                                .contains(fnn::fiber_types::AppliedFlags::REMOVE)
+                                || channel.is_closed())
+                    }
+                };
             ensure!(
                 !stale,
-                "StorageIntegrityOracle: {label} orphan payment_hold_tlc for payment {payment_hash} on channel {} tlc_id={} (tlc_present={}, removed_reason={:?})",
+                "StorageIntegrityOracle: {label} orphan payment_hold_tlc for payment {payment_hash} on channel {} tlc_id={} (closed={}, tlc_present={}, removed_reason={:?})",
                 hold.channel_id,
                 hold.tlc_id,
+                channel.is_closed(),
                 tlc.is_some(),
                 tlc.and_then(|t| t.removed_reason.as_ref()),
             );
@@ -2833,7 +2880,7 @@ fn audit_opening_records_for_scope(
     expiry_ms: u64,
 ) -> Result<()> {
     use fnn::fiber::channel::{ChannelActorStateStore, ChannelOpenRecordStore};
-    use fnn::fiber_types::{ChannelOpeningStatus, ChannelState, CloseFlags};
+    use fnn::fiber_types::{ChannelOpeningStatus, ChannelState};
 
     for record in store.get_channel_open_records() {
         let actor_state = store.get_channel_actor_state(&record.channel_id);
@@ -2843,30 +2890,43 @@ fn audit_opening_records_for_scope(
                 | ChannelOpeningStatus::FundingTxBuilding
                 | ChannelOpeningStatus::FundingTxBroadcasted
         );
-        if is_non_terminal_opening {
-            if let Some(state) = actor_state.as_ref() {
-                if let ChannelState::Closed(flags) = state.state {
-                    if flags.contains(CloseFlags::ABANDONED)
-                        || flags.contains(CloseFlags::FUNDING_ABORTED)
-                    {
-                        bail!(
-                            "OpeningRecordOracle: {scope} channel {} is Closed({flags:?}) yet opening record is stuck in {:?}",
-                            record.channel_id,
-                            record.status
-                        );
-                    }
-                }
-            } else if record.status == ChannelOpeningStatus::WaitingForPeer
-                && record.is_acceptor
-                && now_ms.saturating_sub(record.created_at) > expiry_ms
+        if let Some(state) = actor_state.as_ref() {
+            if state.state == ChannelState::ChannelReady
+                && record.status != ChannelOpeningStatus::ChannelReady
             {
                 bail!(
-                    "OpeningRecordOracle: {scope} expired inbound opening record {} lingered in WaitingForPeer (age={}ms > {}ms)",
+                    "OpeningRecordOracle: {scope} channel {} is ChannelReady yet opening record is {:?}",
                     record.channel_id,
-                    now_ms.saturating_sub(record.created_at),
-                    expiry_ms
+                    record.status
                 );
             }
+            if state.is_closed() && is_non_terminal_opening {
+                bail!(
+                    "OpeningRecordOracle: {scope} channel {} is {:?} yet opening record is stuck in {:?}",
+                    record.channel_id,
+                    state.state,
+                    record.status
+                );
+            }
+        } else if matches!(
+            record.status,
+            ChannelOpeningStatus::FundingTxBuilding | ChannelOpeningStatus::FundingTxBroadcasted
+        ) {
+            bail!(
+                "OpeningRecordOracle: {scope} orphan intermediate opening record {} ({:?}) with no channel actor state",
+                record.channel_id,
+                record.status
+            );
+        } else if record.status == ChannelOpeningStatus::WaitingForPeer
+            && now_ms.saturating_sub(record.created_at) > expiry_ms
+        {
+            bail!(
+                "OpeningRecordOracle: {scope} expired opening record {} (is_acceptor={}) lingered in WaitingForPeer (age={}ms > {}ms)",
+                record.channel_id,
+                record.is_acceptor,
+                now_ms.saturating_sub(record.created_at),
+                expiry_ms
+            );
         }
         if enforce_removals
             && record.status == ChannelOpeningStatus::Failed
@@ -4641,10 +4701,13 @@ impl UniversalPaymentAndRelayOracle {
         let mut succeeded_hashes: BTreeSet<Hash256> = BTreeSet::new();
         let mut cached_by_pk: BTreeMap<fnn::fiber::Pubkey, Vec<ChannelActorState>> =
             BTreeMap::new();
+        let mut sessions_by_pk: BTreeMap<fnn::fiber::Pubkey, Vec<fnn::fiber_types::PaymentSession>> =
+            BTreeMap::new();
         for (&pk, (_, store)) in &node_stores {
             let channels = store.get_all_channel_states();
             let cached = CachedChannelStore::from_preloaded(store, &channels);
-            for session in store.get_all_payment_sessions() {
+            let sessions = store.get_all_payment_sessions();
+            for session in &sessions {
                 if !session.is_dry_run()
                     && session.effective_status(&cached) == PaymentStatus::Success
                 {
@@ -4652,15 +4715,24 @@ impl UniversalPaymentAndRelayOracle {
                 }
             }
             for hash in store.get_cch_order_keys_iter() {
-                succeeded_hashes.insert(hash);
+                if let Ok(order) = store.get_cch_order(&hash) {
+                    if matches!(
+                        order.status,
+                        fnn::fiber_types::CchOrderStatus::Success
+                            | fnn::fiber_types::CchOrderStatus::OutgoingSuccess
+                    ) {
+                        succeeded_hashes.insert(hash);
+                    }
+                }
             }
             cached_by_pk.insert(pk, channels);
+            sessions_by_pk.insert(pk, sessions);
         }
         // 1. Cross-node Payment <-> Invoice bijection & preimage consistency.
         for (&payer_pk, (payer_name, payer_store)) in &node_stores {
             let cached_payer =
                 CachedChannelStore::from_preloaded(payer_store, &cached_by_pk[&payer_pk]);
-            for session in payer_store.get_all_payment_sessions() {
+            for session in &sessions_by_pk[&payer_pk] {
                 if session.is_dry_run()
                     || session.session_key().upstream_tlc_key.is_some()
                     || session.request.keysend
@@ -4867,20 +4939,58 @@ impl UniversalPaymentAndRelayOracle {
             // 2b. Trampoline relay zero-loss + value/preimage conservation: every successful
             //     trampoline relay PaymentSession must have every upstream `previous_tlc`
             //     fulfilled (pruned, live, or on-chain) with matching hash/preimage and
-            //     total upstream `in_amount >= downstream_paid_amount`.
+            //     total upstream `in_amount >= downstream_paid_amount`; every Failed trampoline
+            //     relay session must have ZERO fulfilled upstream `previous_tlcs` (no theft).
             let cached_relay =
                 CachedChannelStore::from_preloaded(relay_store, &cached_by_pk[&relay_pk]);
-            for session in relay_store.get_all_payment_sessions() {
+            for session in &sessions_by_pk[&relay_pk] {
                 if session.is_dry_run() {
                     continue;
                 }
                 let Some(trampoline) = &session.request.trampoline_context else {
                     continue;
                 };
-                if session.effective_status(&cached_relay) != PaymentStatus::Success {
+                let eff = session.effective_status(&cached_relay);
+                let out_hash = session.payment_hash();
+                if eff == PaymentStatus::Failed {
+                    let mut seen_prev: BTreeSet<(Hash256, u64)> = BTreeSet::new();
+                    for prev in &trampoline.previous_tlcs {
+                        let in_ch = prev.prev_channel_id;
+                        let in_tlc = prev.prev_tlc_id;
+                        if !seen_prev.insert((in_ch, in_tlc)) {
+                            continue;
+                        }
+                        ensure!(
+                            simulation::received_tlc_fulfill(in_ch, relay_pk, in_tlc).is_none(),
+                            "UniversalPaymentAndRelayOracle: Failed trampoline relay {relay_name} session {out_hash} fulfilled upstream ({in_ch}, {in_tlc}) off-chain — trampoline theft"
+                        );
+                        ensure!(
+                            ChannelActorStateStore::get_onchain_tlc_settlement(
+                                relay_store,
+                                &in_ch,
+                                fnn::fiber_types::TLCId::Received(in_tlc),
+                                &out_hash,
+                            )
+                            .is_none_or(|r| r.preimage.is_none()),
+                            "UniversalPaymentAndRelayOracle: Failed trampoline relay {relay_name} session {out_hash} fulfilled upstream ({in_ch}, {in_tlc}) on-chain — trampoline theft"
+                        );
+                        if let Some(tlc) = channels.get(&in_ch).and_then(|ch| {
+                            ch.get_received_tlc(fnn::fiber_types::TLCId::Received(in_tlc))
+                        }) {
+                            ensure!(
+                                !matches!(
+                                    tlc.removed_reason,
+                                    Some(fnn::fiber_types::RemoveTlcReason::RemoveTlcFulfill(_))
+                                ),
+                                "UniversalPaymentAndRelayOracle: Failed trampoline relay {relay_name} session {out_hash} marked live upstream ({in_ch}, {in_tlc}) RemoveTlcFulfill — trampoline theft"
+                            );
+                        }
+                    }
                     continue;
                 }
-                let out_hash = session.payment_hash();
+                if eff != PaymentStatus::Success {
+                    continue;
+                }
                 let out_preimage = session.payment_preimage();
                 let downstream_paid: u128 = session
                     .attempts()
@@ -4940,6 +5050,10 @@ impl UniversalPaymentAndRelayOracle {
                         );
                     }
                 }
+                ensure!(
+                    !seen_prev.is_empty(),
+                    "UniversalPaymentAndRelayOracle: trampoline relay {relay_name} session {out_hash} succeeded with empty previous_tlcs"
+                );
                 ensure!(
                     upstream_total >= downstream_paid,
                     "UniversalPaymentAndRelayOracle: trampoline relay {relay_name} session {out_hash} upstream total {upstream_total} < downstream paid {downstream_paid} — uncompensated trampoline relay loss"

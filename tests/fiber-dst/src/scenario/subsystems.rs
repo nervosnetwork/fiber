@@ -4236,6 +4236,25 @@ impl Driver {
         })?;
         ensure!(active_order.status == CchOrderStatus::Pending);
 
+        // Bug #56 live probe: race a conflicting `SendBTC` RPC for `active_hash` against a live
+        // Fiber `InvoiceChanged(Received)` event in the same tick; the conflicting RPC must be
+        // rejected without dropping the live `Received` transition / LND dispatch.
+        let conflicting_pay_req = build_simulated_bolt11_invoice(
+            Currency::Fibd,
+            active_hash,
+            10_000_000,
+            24,
+            72 * 3600 + 60,
+            now_secs,
+        );
+        let (dup_tx, mut dup_rx) = tokio::sync::oneshot::channel();
+        cch_actor.send_message(CchMessage::SendBTC(
+            SendBTC {
+                btc_pay_req: conflicting_pay_req,
+                currency: Currency::Fibd,
+            },
+            dup_tx.into(),
+        ))?;
         cch_actor.send_message(CchMessage::TrackingEvent(
             CchTrackingEvent::InvoiceChanged {
                 payment_hash: active_hash,
@@ -4244,10 +4263,24 @@ impl Driver {
                 failure_reason: None,
             },
         ))?;
-        self.until("chaos CCH-02: LND send_payment_v2 dispatched", |_| {
+        let dup_res = self.until("chaos Bug #56: conflicting SendBTC replies", |_| {
+            tick_rt(&rt, Duration::from_millis(10));
+            match dup_rx.try_recv() {
+                Ok(res) => Ok(Some(res)),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Ok(None),
+                Err(e) => Err(anyhow::anyhow!("Bug #56 dup SendBTC closed: {e}")),
+            }
+        })?;
+        ensure!(
+            dup_res.is_err(),
+            "Bug #56 probe: conflicting SendBTC unexpectedly succeeded"
+        );
+        self.until("chaos CCH-02 / Bug #56: LND send_payment_v2 dispatched", |_| {
             tick_rt(&rt, Duration::from_millis(10));
             Ok((!sim_lnd.sent_payments().is_empty()).then_some(()))
         })?;
+        self.coverage
+            .hit("cch_send_btc_duplicate_rpc_preserves_invoice_event");
 
         let bogus_session = fnn::fiber_types::PaymentSession {
             request: fnn::fiber_types::SendPaymentData {

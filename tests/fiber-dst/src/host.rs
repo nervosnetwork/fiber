@@ -1520,6 +1520,7 @@ impl Host {
                     let remote_index = peer.index;
                     let local_name = NAMES[self.index];
                     let remote_name = NAMES[peer.index];
+                    let is_init = matches!(message, FiberMessage::Init(_));
                     let received_ann_channel = match &message {
                         FiberMessage::ChannelNormalOperation(
                             FiberChannelMessage::AnnouncementSignatures(ann),
@@ -1534,6 +1535,11 @@ impl Host {
                                 "{local_name} delivering deferred peer frame from {remote_name} {kind} {digest:016x}"
                             ),
                         );
+                        if is_init {
+                            nodes.borrow_mut()[local_index]
+                                .connected
+                                .insert(remote_index);
+                        }
                         if let Some(channel_id) = received_ann_channel {
                             nodes.borrow_mut()[local_index]
                                 .received_announcement_signatures
