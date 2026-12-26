@@ -674,7 +674,7 @@ impl Driver {
                 },
             )?;
             self.drain_external_watchtowers()?;
-            self.runtime.set_tower_partition(payee, true)?;
+            self.runtime.set_tower_partition(payee, false, true)?;
         }
         self.reveal_preimage(payee, payment, preimage)?;
 
@@ -693,7 +693,7 @@ impl Driver {
                 "{} external watchtower RPC create_preimage failed during partition",
                 NAMES[payee]
             ));
-            self.runtime.set_tower_partition(payee, false)?;
+            self.runtime.set_tower_partition(payee, false, false)?;
             // Exercise every external watchtower RPC fault & auth rejection probe + SQLite disk fault.
             // 1. DropRequest
             let hits_before = client_tower.rpc.hits();

@@ -38,6 +38,27 @@ use super::{Fault, Injection, MailboxTarget, ProtocolPoint};
 enum Target {
     Node(usize),
     Link(usize, usize),
+    DirectedLink(usize, usize),
+}
+
+impl Target {
+    fn conflicts_directed(self, from: usize, to: usize) -> bool {
+        let unordered = (from.min(to), from.max(to));
+        match self {
+            Self::Link(a, b) => (a, b) == unordered,
+            Self::DirectedLink(a, b) => (a, b) == (from, to),
+            Self::Node(_) => false,
+        }
+    }
+
+    fn touches_unordered_link(self, a: usize, b: usize) -> bool {
+        let unordered = (a.min(b), a.max(b));
+        match self {
+            Self::Link(x, y) => (x, y) == unordered,
+            Self::DirectedLink(x, y) => (x.min(y), x.max(y)) == unordered,
+            Self::Node(_) => false,
+        }
+    }
 }
 
 struct Active {
@@ -92,6 +113,7 @@ fn active_label_category(label: &str) -> Option<FaultCategory> {
         return None;
     }
     if label.starts_with("tower-rpc")
+        || label == "tower-partition"
         || label == "watchtower-sqlite"
         || label == "watchtower-chain"
     {
@@ -397,11 +419,12 @@ impl Chaos {
         stop: Duration,
         planned_orders: usize,
     ) {
-        const BATCH_FAULTS: [DiskFault; 4] = [
+        const BATCH_FAULTS: [DiskFault; 5] = [
             DiskFault::WriteIo,
             DiskFault::TornWrite,
             DiskFault::DiskFull,
             DiskFault::SyncIo,
+            DiskFault::Locked,
         ];
         let mut paym_rng = domain_rng(seed, b"paym-cut");
         let mut points = if self.profile == FaultProfile::RelayCrashStorm {
@@ -2397,34 +2420,34 @@ impl Chaos {
             return Ok(false);
         }
 
-        let links = harness
+        let directed_links = harness
             .links
             .keys()
             .copied()
-            .filter(|&(a, b)| {
-                a < b
-                    && harness.link(a, b)
+            .filter(|&(from, to)| {
+                let (a, b) = (from.min(to), from.max(to));
+                harness.link(a, b)
                     && self.protected_open != Some((a, b))
                     && !self
                         .active
                         .iter()
-                        .any(|window| window.target == Target::Link(a, b))
+                        .any(|window| window.target.conflicts_directed(from, to))
             })
             .collect::<Vec<_>>();
-        let active_links: Vec<_> = links
+        let active_links: Vec<_> = directed_links
             .iter()
             .copied()
-            .filter(|&(a, b)| link_has_active_traffic(harness, a, b))
+            .filter(|&(from, to)| link_has_active_traffic(harness, from.min(to), from.max(to)))
             .collect();
         let chosen = if action == 3 && !active_links.is_empty() {
             active_links.into_iter().choose(&mut self.rng)
         } else {
-            links.into_iter().choose(&mut self.rng)
+            directed_links.into_iter().choose(&mut self.rng)
         };
-        let Some((a, b)) = chosen else {
+        let Some((from, to)) = chosen else {
             return Ok(false);
         };
-        let (from, to) = if self.rng.random() { (a, b) } else { (b, a) };
+        let (a, b) = (from.min(to), from.max(to));
         let delay = self.long_delay_rng.as_mut().and_then(|rng| {
             rng.random_ratio(1, 4).then(|| {
                 let after = rng.random_range(0..3);
@@ -2547,12 +2570,13 @@ impl Chaos {
                     self.rng.random_range(120..=240),
                 ),
                 7 => {
-                    let gfault = match self.rng.random_range(0..3) {
+                    let gfault = match self.rng.random_range(0..5) {
                         0 => crate::host::GossipLinkFault::DropFrame,
                         1 => crate::host::GossipLinkFault::DelayFrame(Duration::from_millis(
                             self.rng.random_range(20..=80),
                         )),
-                        _ => crate::host::GossipLinkFault::PartialFrameEof,
+                        2 => crate::host::GossipLinkFault::PartialFrameEof,
+                        _ => crate::host::GossipLinkFault::Blackhole,
                     };
                     (
                         Fault::GossipLink {
@@ -2599,12 +2623,13 @@ impl Chaos {
                     )
                 }
                 _ => {
-                    let gfault = match self.rng.random_range(0..3) {
+                    let gfault = match self.rng.random_range(0..5) {
                         0 => crate::host::GossipLinkFault::DropFrame,
                         1 => crate::host::GossipLinkFault::DelayFrame(Duration::from_millis(
                             self.rng.random_range(20..=80),
                         )),
-                        _ => crate::host::GossipLinkFault::PartialFrameEof,
+                        2 => crate::host::GossipLinkFault::PartialFrameEof,
+                        _ => crate::host::GossipLinkFault::Blackhole,
                     };
                     (
                         Fault::GossipLink {
@@ -2624,8 +2649,16 @@ impl Chaos {
             NAMES[from], NAMES[to]
         ));
         coverage.arm(format!("chaos:{label}"));
+        let target = if matches!(
+            fault,
+            Fault::Disconnect(..) | Fault::Partition { one_way: false, .. }
+        ) {
+            Target::Link(a, b)
+        } else {
+            Target::DirectedLink(from, to)
+        };
         self.active.push(Active {
-            target: Target::Link(a, b),
+            target,
             ends: now + Duration::from_millis(length),
             fault: fault.inject(harness)?,
             label,
@@ -2793,9 +2826,7 @@ impl Chaos {
                 let server_idx = tower.server_index();
                 (!has_chain_on(idx)
                     && !has_chain_on(server_idx)
-                    && !self.external_reservations.iter().any(|&(n, cat)| {
-                        n == server_idx && cat == FaultCategory::Watchtower
-                    })
+                    && !self.has_external_watchtower_reservation(harness, idx)
                     && *tower.enabled.borrow()
                     && tower.actor.borrow().is_some())
                 .then_some(idx)
@@ -2916,12 +2947,13 @@ impl Chaos {
                 .choose(rng)
                 .expect("non-empty servers");
             let length = rng.random_range(120..=260);
-            let wt_fault = match rng.random_range(0..6) {
+            let wt_fault = match rng.random_range(0..7) {
                 0 => DiskFault::Busy,
                 1 => DiskFault::Locked,
                 2 => DiskFault::WriteIo,
                 3 => DiskFault::TornWrite,
                 4 => DiskFault::DiskFull,
+                5 => DiskFault::ReadIo,
                 _ => DiskFault::SyncIo,
             };
             let wt_batch = if matches!(wt_fault, DiskFault::Busy | DiskFault::Locked)
@@ -2962,6 +2994,25 @@ impl Chaos {
         let Some(node) = rpc_candidates.into_iter().choose(rng) else {
             return Ok(false);
         };
+        // ~20% of external watchtower draws inject a sustained TCP partition (bidirectional or
+        // one-way) between the node and its external watchtower server.
+        if rng.random_ratio(1, 5) {
+            let one_way = rng.random_bool(0.5);
+            let length = rng.random_range(150..=400);
+            harness.note(format_args!(
+                "chaos tower-partition {} one_way={one_way} duration={length}ms",
+                NAMES[node]
+            ));
+            coverage.arm("chaos:tower-partition");
+            let injection = Fault::TowerPartition { node, one_way }.inject(harness)?;
+            self.active.push(Active {
+                target: Target::Node(node),
+                ends: now + Duration::from_millis(length),
+                fault: injection,
+                label: "tower-partition",
+            });
+            return Ok(true);
+        }
         let tower_fault = if self.profile == FaultProfile::WatchtowerHostile {
             match rng.random_range(0..12) {
                 0..=1 => TowerRpcFault::DropRequest {
@@ -3234,21 +3285,26 @@ impl Chaos {
             incident.len()
         ));
         coverage.arm("chaos:eclipse-partition");
+        let inbound_eclipse = one_way && rng.random_bool(0.5);
         for (idx, (a, b)) in incident.into_iter().enumerate() {
             let peer = if a == hub { b } else { a };
-            let injection = Fault::Partition {
-                from: hub,
-                to: peer,
-                one_way,
-            }
-            .inject(harness)?;
+            let (from, to) = if inbound_eclipse {
+                (peer, hub)
+            } else {
+                (hub, peer)
+            };
+            let injection = Fault::Partition { from, to, one_way }.inject(harness)?;
             let label = if idx == 0 {
                 "eclipse-partition"
             } else {
                 "eclipse-partition-link"
             };
             self.active.push(Active {
-                target: Target::Link(a, b),
+                target: if one_way {
+                    Target::DirectedLink(from, to)
+                } else {
+                    Target::Link(a, b)
+                },
                 ends,
                 fault: injection,
                 label,
@@ -3984,9 +4040,7 @@ fn build_protocol_fuzz_burst(
 }
 
 fn blocks_open(target: Target, a: usize, b: usize) -> bool {
-    target == Target::Link(a.min(b), a.max(b))
-        || target == Target::Node(a)
-        || target == Target::Node(b)
+    target.touches_unordered_link(a, b) || target == Target::Node(a) || target == Target::Node(b)
 }
 
 #[cfg(test)]

@@ -90,6 +90,7 @@ impl FaultWindow {
             Fault::Sqlite { .. } => "sqlite",
             Fault::WatchtowerSqlite { .. } => "watchtower-sqlite",
             Fault::TowerRpc { .. } => "tower-rpc",
+            Fault::TowerPartition { .. } => "tower-partition",
             Fault::Chain { .. } => "chain",
             Fault::WatchtowerChain { .. } => "watchtower-chain",
             Fault::Tcp { .. } => "tcp",

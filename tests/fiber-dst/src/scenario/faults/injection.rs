@@ -49,6 +49,10 @@ pub(in crate::scenario) enum Fault {
         node: usize,
         fault: TowerRpcFault,
     },
+    TowerPartition {
+        node: usize,
+        one_way: bool,
+    },
     Tcp {
         from: usize,
         to: usize,
@@ -192,6 +196,10 @@ pub(in crate::scenario) enum Injection {
     TowerRpc {
         node: usize,
         previously_hit: u64,
+    },
+    TowerPartition {
+        node: usize,
+        one_way: bool,
     },
     Tcp {
         control: LinkControl,
@@ -346,6 +354,10 @@ impl Fault {
                     node,
                     previously_hit,
                 }
+            }
+            Self::TowerPartition { node, one_way } => {
+                harness.set_tower_partition(node, one_way, true)?;
+                Injection::TowerPartition { node, one_way }
             }
             Self::Tcp {
                 from,
@@ -624,10 +636,13 @@ impl Fault {
             Self::GossipLink { from, to, fault } => {
                 let control = harness.links[&(from, to)].clone();
                 let previously_hit = control.gossip_fault_hits();
+                let is_blackhole = matches!(fault, crate::host::GossipLinkFault::Blackhole);
                 control.set_gossip_fault(Some(fault));
-                control.reset_gossip();
-                if let Some(rev) = harness.links.get(&(to, from)) {
-                    rev.reset_gossip();
+                if !is_blackhole {
+                    control.reset_gossip();
+                    if let Some(rev) = harness.links.get(&(to, from)) {
+                        rev.reset_gossip();
+                    }
                 }
                 Injection::GossipLink {
                     control,
@@ -715,6 +730,7 @@ impl Injection {
                 .as_ref()
                 .and_then(|towers| towers.get(*node))
                 .is_some_and(|tower| tower.rpc.hits() > *previously_hit),
+            Self::TowerPartition { .. } => true,
             Self::Tcp { control, fault } => control.hit(*fault),
             Self::DelayPeerFrame {
                 control,
@@ -870,6 +886,9 @@ impl Injection {
                     tower.rpc.set_fault(None);
                 }
             }
+            Self::TowerPartition { node, one_way } => {
+                let _ = harness.set_tower_partition(node, one_way, false);
+            }
             Self::Tcp { control, .. } => control.disarm(),
             Self::DelayPeerFrame { control, .. } => control.set_frame_delay(None),
             Self::DropPeerFrame {
@@ -912,7 +931,10 @@ impl Injection {
                     receiver.set_allow_malformed_disconnect(false);
                 }
             }
-            Self::GossipLink { control, .. } => control.set_gossip_fault(None),
+            Self::GossipLink { control, .. } => {
+                control.set_gossip_fault(None);
+                control.reset_gossip();
+            }
             Self::TcpChunking { control, .. } => control.set_chunk_size(None),
             Self::IdleTimeout { control, .. } => control.set_idle_timeout(None),
         }

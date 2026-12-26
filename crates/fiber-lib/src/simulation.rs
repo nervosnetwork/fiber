@@ -42,6 +42,8 @@ struct Environment {
         BTreeMap<(Pubkey, Hash256), BTreeMap<(Hash256, u64), PrunedReceivedFulfill>>,
     pruned_payer_offered_fulfills:
         BTreeMap<(Pubkey, Hash256), BTreeMap<(Hash256, u64), PrunedPayerOfferedFulfill>>,
+    pruned_relay_offered_fulfills:
+        BTreeMap<Pubkey, BTreeMap<(Hash256, u64), PrunedRelayOfferedFulfill>>,
     musig2_nonces: BTreeMap<[u8; 66], [u8; 32]>,
     musig2_nonce_reuses: Vec<([u8; 66], [u8; 32], [u8; 32])>,
     nonce_rotations: BTreeMap<(Hash256, Pubkey, u64, u8), u64>,
@@ -77,6 +79,7 @@ pub fn run<T>(seed: u64, clock: fn() -> Option<u64>, run: impl FnOnce() -> T) ->
             received_settlements: std::collections::BTreeSet::new(),
             pruned_final_received_fulfills: BTreeMap::new(),
             pruned_payer_offered_fulfills: BTreeMap::new(),
+            pruned_relay_offered_fulfills: BTreeMap::new(),
             musig2_nonces: BTreeMap::new(),
             musig2_nonce_reuses: Vec::new(),
             nonce_rotations: BTreeMap::new(),
@@ -394,6 +397,38 @@ pub fn pruned_payer_offered_fulfills(
     })
 }
 
+/// Preserved metadata for a relay-forwarded offered TLC that was durably fulfilled and
+/// subsequently pruned from live `ChannelActorState::tlc_state`.
+#[derive(Clone, Debug)]
+pub struct PrunedRelayOfferedFulfill {
+    /// Outgoing channel on which the forwarded TLC was offered.
+    pub out_channel: Hash256,
+    /// Outgoing offered TLC ID.
+    pub out_tlc_id: u64,
+    /// Outgoing offered TLC amount.
+    pub out_amount: u128,
+    /// Upstream channel on which the corresponding received TLC arrived.
+    pub in_channel: Hash256,
+    /// Upstream received TLC ID.
+    pub in_tlc_id: u64,
+    /// Payment hash shared between upstream and downstream legs.
+    pub payment_hash: Hash256,
+    /// Fulfilled payment preimage.
+    pub payment_preimage: Hash256,
+}
+
+/// Returns all pruned relay-forwarded fulfilled offered TLCs recorded for `node`
+/// during the current simulation run.
+pub fn pruned_relay_offered_fulfills(node: Pubkey) -> Vec<PrunedRelayOfferedFulfill> {
+    ENVIRONMENT.with_borrow(|environment| {
+        environment
+            .as_ref()
+            .and_then(|env| env.pruned_relay_offered_fulfills.get(&node))
+            .map(|entries| entries.values().cloned().collect())
+            .unwrap_or_default()
+    })
+}
+
 /// Record a production `musig2::sign_partial` invocation under simulation and flag any
 /// reuse of the same public nonce with a conflicting signing context.
 pub fn record_musig2_partial_sign(pubnonce: [u8; 66], context: &[u8]) {
@@ -430,6 +465,7 @@ pub(crate) struct DiffedTlcSettlements {
     pub(crate) settlements: Vec<TlcSettlement>,
     pub(crate) pruned_final_received: Vec<(Pubkey, Hash256, PrunedReceivedFulfill)>,
     pub(crate) pruned_payer_offered: Vec<(Pubkey, Hash256, PrunedPayerOfferedFulfill)>,
+    pub(crate) pruned_relay_offered: Vec<(Pubkey, PrunedRelayOfferedFulfill)>,
 }
 
 pub(crate) fn diff_tlc_settlements(
@@ -441,6 +477,7 @@ pub(crate) fn diff_tlc_settlements(
             settlements: Vec::new(),
             pruned_final_received: Vec::new(),
             pruned_payer_offered: Vec::new(),
+            pruned_relay_offered: Vec::new(),
         };
     };
     let node = next.get_local_pubkey();
@@ -448,6 +485,7 @@ pub(crate) fn diff_tlc_settlements(
     let mut settlements = Vec::new();
     let mut pruned_final_received = Vec::new();
     let mut pruned_payer_offered = Vec::new();
+    let mut pruned_relay_offered = Vec::new();
     for tlc in previous.tlc_state.all_tlcs().filter(|tlc| {
         matches!(
             tlc.removed_reason,
@@ -488,6 +526,21 @@ pub(crate) fn diff_tlc_settlements(
                         },
                     ));
                 }
+            } else if tlc.is_offered() {
+                if let Some((in_channel, in_tlc_id)) = tlc.forwarding_tlc {
+                    pruned_relay_offered.push((
+                        node,
+                        PrunedRelayOfferedFulfill {
+                            out_channel: channel,
+                            out_tlc_id: tlc.id(),
+                            out_amount: tlc.amount,
+                            in_channel,
+                            in_tlc_id,
+                            payment_hash: tlc.payment_hash,
+                            payment_preimage: fulfill.payment_preimage,
+                        },
+                    ));
+                }
             }
         }
         settlements.push(TlcSettlement {
@@ -505,6 +558,7 @@ pub(crate) fn diff_tlc_settlements(
         settlements,
         pruned_final_received,
         pruned_payer_offered,
+        pruned_relay_offered,
     }
 }
 
@@ -512,6 +566,7 @@ pub(crate) fn publish_tlc_settlements(mut diff: DiffedTlcSettlements) {
     if !diff.settlements.is_empty()
         || !diff.pruned_final_received.is_empty()
         || !diff.pruned_payer_offered.is_empty()
+        || !diff.pruned_relay_offered.is_empty()
     {
         ENVIRONMENT.with_borrow_mut(|environment| {
             if let Some(env) = environment.as_mut() {
@@ -531,6 +586,13 @@ pub(crate) fn publish_tlc_settlements(mut diff: DiffedTlcSettlements) {
                     let key = (entry.channel, entry.tlc_id);
                     env.pruned_payer_offered_fulfills
                         .entry((node, payment))
+                        .or_default()
+                        .insert(key, entry);
+                }
+                for (node, entry) in diff.pruned_relay_offered {
+                    let key = (entry.out_channel, entry.out_tlc_id);
+                    env.pruned_relay_offered_fulfills
+                        .entry(node)
                         .or_default()
                         .insert(key, entry);
                 }

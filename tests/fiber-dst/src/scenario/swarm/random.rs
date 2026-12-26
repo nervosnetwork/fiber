@@ -1278,6 +1278,7 @@ impl Driver {
                 &mut ch_hold_rng,
             )?;
             self.run_random_adversarial_gossip_chaos(seed)?;
+            self.run_random_bug20_preimage_oracle_probe(seed, &edges)?;
             self.run_random_network_types_chaos(seed, topology, &edges)?;
             self.run_seeded_cch_chaos_probe(seed)?;
             self.run_seeded_gossip_stale_spent_chaos_probe(seed)?;

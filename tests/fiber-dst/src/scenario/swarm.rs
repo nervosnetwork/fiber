@@ -246,6 +246,7 @@ enum InWaveCoopCloseState {
     AwaitShutdownReply {
         channel: Hash256,
         funding_tx: Hash256,
+        has_tlc: bool,
         rx: oneshot::Receiver<Result<(), String>>,
         deadline_tick: usize,
         retries: u8,
@@ -253,7 +254,12 @@ enum InWaveCoopCloseState {
     AwaitConfirmed {
         channel: Hash256,
         funding_tx: Hash256,
+        has_tlc: bool,
         deadline_tick: usize,
+    },
+    ObserveConfirmed {
+        funding_tx: Hash256,
+        has_tlc: bool,
     },
     Done,
 }
@@ -524,6 +530,9 @@ impl InWaveChaosScheduler {
                     payments.iter().enumerate().find_map(|(idx, p)| {
                         let hold = p.order.hold?;
                         if !matches!(hold.action, HoldAction::Settle | HoldAction::Cancel) {
+                            return None;
+                        }
+                        if !matches!(p.admission, Admission::Accepted | Admission::ReplyLost) {
                             return None;
                         }
                         let pre = p.preimage?;
@@ -1326,6 +1335,7 @@ impl InWaveChaosScheduler {
                             InWaveCoopCloseState::AwaitShutdownReply {
                                 channel: ch,
                                 funding_tx: ftx,
+                                has_tlc,
                                 rx,
                                 deadline_tick: tick + 40,
                                 retries,
@@ -1344,6 +1354,7 @@ impl InWaveChaosScheduler {
             InWaveCoopCloseState::AwaitShutdownReply {
                 channel,
                 funding_tx,
+                has_tlc,
                 mut rx,
                 deadline_tick,
                 retries,
@@ -1351,6 +1362,7 @@ impl InWaveChaosScheduler {
                 Ok(Ok(())) => InWaveCoopCloseState::AwaitConfirmed {
                     channel,
                     funding_tx,
+                    has_tlc,
                     deadline_tick: tick + 260,
                 },
                 Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed) => {
@@ -1377,6 +1389,7 @@ impl InWaveChaosScheduler {
                     InWaveCoopCloseState::AwaitShutdownReply {
                         channel,
                         funding_tx,
+                        has_tlc,
                         rx,
                         deadline_tick,
                         retries,
@@ -1386,18 +1399,41 @@ impl InWaveChaosScheduler {
             InWaveCoopCloseState::AwaitConfirmed {
                 channel,
                 funding_tx,
+                has_tlc,
                 deadline_tick,
             } => {
                 if driver.runtime.chain.funding_spend(funding_tx).is_some() {
-                    driver.coverage.hit("in_wave_coop_close_active_tlc");
+                    if has_tlc {
+                        driver.coverage.hit("in_wave_coop_close_active_tlc");
+                    }
                     InWaveCoopCloseState::Done
                 } else if tick > deadline_tick {
-                    InWaveCoopCloseState::Done
+                    InWaveCoopCloseState::ObserveConfirmed {
+                        funding_tx,
+                        has_tlc,
+                    }
                 } else {
                     InWaveCoopCloseState::AwaitConfirmed {
                         channel,
                         funding_tx,
+                        has_tlc,
                         deadline_tick,
+                    }
+                }
+            }
+            InWaveCoopCloseState::ObserveConfirmed {
+                funding_tx,
+                has_tlc,
+            } => {
+                if driver.runtime.chain.funding_spend(funding_tx).is_some() {
+                    if has_tlc {
+                        driver.coverage.hit("in_wave_coop_close_active_tlc");
+                    }
+                    InWaveCoopCloseState::Done
+                } else {
+                    InWaveCoopCloseState::ObserveConfirmed {
+                        funding_tx,
+                        has_tlc,
                     }
                 }
             }
@@ -2068,11 +2104,22 @@ impl InWaveChaosScheduler {
             }
             InWaveForceCloseState::Idle { .. } | InWaveForceCloseState::Done => {}
         }
-        if let InWaveCoopCloseState::AwaitShutdownReply { funding_tx, .. }
-        | InWaveCoopCloseState::AwaitConfirmed { funding_tx, .. } =
-            std::mem::replace(&mut self.coop_close_state, InWaveCoopCloseState::Done)
+        if let InWaveCoopCloseState::AwaitShutdownReply {
+            funding_tx,
+            has_tlc,
+            ..
+        }
+        | InWaveCoopCloseState::AwaitConfirmed {
+            funding_tx,
+            has_tlc,
+            ..
+        }
+        | InWaveCoopCloseState::ObserveConfirmed {
+            funding_tx,
+            has_tlc,
+        } = std::mem::replace(&mut self.coop_close_state, InWaveCoopCloseState::Done)
         {
-            if driver.runtime.chain.funding_spend(funding_tx).is_some() {
+            if has_tlc && driver.runtime.chain.funding_spend(funding_tx).is_some() {
                 driver.coverage.hit("in_wave_coop_close_active_tlc");
             }
         }

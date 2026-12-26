@@ -587,24 +587,47 @@ impl SimulatedChain {
         let Some(prefix) = args.get(..36) else {
             return settlements;
         };
-        let mut outpoint = OutPoint::new(commitment.into(), 0);
-        while let Some((hash, tx)) = state.txs.iter().find_map(|(hash, record)| {
-            let tx = record.transaction.as_ref()?;
-            (matches!(record.tx_status, TxStatus::Committed(..))
-                && tx.input_pts_iter().any(|input| input == outpoint))
-            .then_some((*hash, tx))
-        }) {
-            settlements.insert(hash);
-            let successor = tx.outputs().into_iter().position(|output| {
-                let next = output.lock();
-                next.code_hash() == lock.code_hash()
-                    && next.hash_type() == lock.hash_type()
-                    && next.args().raw_data().starts_with(prefix)
-            });
-            let Some(index) = successor else {
-                break;
-            };
-            outpoint = OutPoint::new(hash.into(), index as u32);
+        let mut queue = std::collections::VecDeque::new();
+        if let Some(commit_tx) = state
+            .txs
+            .get(&commitment)
+            .filter(|r| matches!(r.tx_status, TxStatus::Committed(..)))
+            .and_then(|r| r.transaction.as_ref())
+        {
+            for (idx, output) in commit_tx.outputs().into_iter().enumerate() {
+                let out_lock = output.lock();
+                if out_lock.code_hash() == lock.code_hash()
+                    && out_lock.hash_type() == lock.hash_type()
+                    && out_lock.args().raw_data().starts_with(prefix)
+                {
+                    queue.push_back(OutPoint::new(commitment.into(), idx as u32));
+                }
+            }
+        }
+        while let Some(outpoint) = queue.pop_front() {
+            for (&hash, record) in &state.txs {
+                if !matches!(record.tx_status, TxStatus::Committed(..)) {
+                    continue;
+                }
+                let Some(tx) = record.transaction.as_ref() else {
+                    continue;
+                };
+                if !tx.input_pts_iter().any(|input| input == outpoint) {
+                    continue;
+                }
+                if !settlements.insert(hash) {
+                    continue;
+                }
+                for (idx, output) in tx.outputs().into_iter().enumerate() {
+                    let next = output.lock();
+                    if next.code_hash() == lock.code_hash()
+                        && next.hash_type() == lock.hash_type()
+                        && next.args().raw_data().starts_with(prefix)
+                    {
+                        queue.push_back(OutPoint::new(hash.into(), idx as u32));
+                    }
+                }
+            }
         }
         settlements
     }

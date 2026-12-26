@@ -4921,4 +4921,81 @@ impl Driver {
         self.runtime.sync_gossip()?;
         update_res
     }
+
+    /// Bug #20 regression probe: verify that an invoice-less non-keysend final-hop `AddTlc`
+    /// targeting a node holding a preimage in its global store (e.g. relay/CCH/keysend) is
+    /// rejected and NEVER leaks the preimage.
+    pub(super) fn run_random_bug20_preimage_oracle_probe(
+        &mut self,
+        seed: u64,
+        edges: &[Edge],
+    ) -> Result<()> {
+        use fnn::fiber::graph::NetworkGraphStateStore as _;
+        use fnn::invoice::PreimageStore as _;
+
+        let mut rng = domain_rng(seed, b"bug20pre");
+        let candidate = edges.iter().find_map(|e| {
+            let (a, b) = if rng.random() {
+                (e.sender, e.receiver)
+            } else {
+                (e.receiver, e.sender)
+            };
+            (self.runtime.node_available(a)
+                && self.runtime.node_available(b)
+                && self.runtime.channel_online(a, b, &e.channel)
+                && self
+                    .runtime
+                    .channel(a, &e.channel)
+                    .is_some_and(|st| st.local_tlc_info.enabled && st.get_local_balance() >= 50_000))
+            .then_some((a, b))
+        });
+        let Some((attacker, victim)) = candidate else {
+            return Ok(());
+        };
+        let secret_preimage = Hash256::from(rng.random::<[u8; 32]>());
+        let secret_hash: Hash256 = HashAlgorithm::CkbHash.hash(secret_preimage).into();
+        let victim_store = self.runtime.store(victim)?;
+        // Seed preimage on victim WITHOUT creating an invoice (models a relay/CCH/keysend node).
+        victim_store.insert_preimage(secret_hash, secret_preimage);
+
+        let reply = self.runtime.request(attacker, |reply| {
+            FiberActorCommand::SendPayment(
+                SendPaymentCommand {
+                    target_pubkey: Some(self.runtime.peers[victim]),
+                    amount: Some(10_000),
+                    payment_hash: Some(secret_hash),
+                    keysend: Some(false),
+                    allow_self_payment: false,
+                    ..Default::default()
+                },
+                reply,
+            )
+        })?;
+        let submit_res = self.reply("bug20 probe SendPayment", reply);
+        if submit_res.is_ok() {
+            self.until("bug20 invoice-less non-keysend payment resolves", |s| {
+                let st = s.runtime.payment_status(attacker, secret_hash);
+                Ok(st.filter(|st| matches!(st, PaymentStatus::Success | PaymentStatus::Failed)))
+            })?;
+            let status = self.runtime.payment_status(attacker, secret_hash);
+            let leaked_preimage = self
+                .runtime
+                .store(attacker)?
+                .get_payment_session(secret_hash)
+                .and_then(|s| s.payment_preimage());
+            victim_store.remove_preimage(&secret_hash);
+            ensure!(
+                status == Some(PaymentStatus::Failed) && leaked_preimage.is_none(),
+                "Bug #20 VIOLATION: attacker {} extracted secret preimage from invoice-less node {} (status={status:?}, leaked={})",
+                NAMES[attacker],
+                NAMES[victim],
+                leaked_preimage.is_some()
+            );
+            self.coverage
+                .hit("swarm_bug20_invoiceless_preimage_oracle_blocked");
+        } else {
+            victim_store.remove_preimage(&secret_hash);
+        }
+        Ok(())
+    }
 }

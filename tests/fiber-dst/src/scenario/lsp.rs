@@ -3878,6 +3878,7 @@ impl Driver {
                 busy_evict.is_err(),
                 "EvictTenant unexpectedly evicted busy tenant SDK-1 with held concurrent payments"
             );
+            self.coverage.hit("lsp_pending_delivery_evict_guarded");
         }
 
         let mut settled_or_cancelled = Vec::with_capacity(inflight.len());
@@ -5151,7 +5152,7 @@ impl Driver {
         // On half the seeds, also inject a definitive `-1111` RBF rejection on the
         // externally-funded settlement tx to exercise `handle_external_settlement_send_error_on_chain`,
         // `evict_failed_signed_settlement_tx`, `WatchtowerSigningStatus::Backoff`, and SDK re-signing.
-        let armed_rbf = seed % 2 == 1;
+        let armed_rbf = !seed.is_multiple_of(4);
         if armed_rbf {
             self.runtime.chain.arm_rbf_storm(1);
             self.coverage.arm("lsp_watchtower_definitive_rbf_recovered");
@@ -5246,9 +5247,6 @@ impl Driver {
             return Ok(());
         }
         let mut rng = domain_rng(seed, b"extsgfc1");
-        if !rng.random_ratio(2, 3) {
-            return Ok(());
-        }
 
         // Use SDK-0 so SDK-1/SDK-2 (which execute `WalletCommand::SettleInvoice` later in
         // `run_random_lsp_tenant_isolation_and_notify_probe`) never iterate over a closed channel.
@@ -5561,7 +5559,7 @@ impl Driver {
         let Some(towers) = &self.runtime.watchtowers else {
             return Ok(());
         };
-        if towers[lsp_node].mode != crate::tower::TowerMode::BuiltIn || !rng.random_ratio(2, 3) {
+        if towers[lsp_node].mode != crate::tower::TowerMode::BuiltIn {
             return Ok(());
         }
 

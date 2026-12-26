@@ -816,7 +816,12 @@ impl Harness {
         self.world.bounce(name);
     }
 
-    pub(crate) fn set_tower_partition(&self, node: usize, partition: bool) -> Result<()> {
+    pub(crate) fn set_tower_partition(
+        &self,
+        node: usize,
+        one_way: bool,
+        partition: bool,
+    ) -> Result<()> {
         let tower = &self.watchtowers.as_ref().context("watchtower controls")?[node];
         ensure!(
             tower.mode == TowerMode::External,
@@ -825,15 +830,29 @@ impl Harness {
         let owner = NAMES[node];
         let name = tower.name();
         if partition {
-            self.world.partition(owner, name);
-            self.note(format_args!(
-                "partition {owner}<->{name} external watchtower RPC"
-            ));
+            if one_way {
+                self.world.partition_oneway(owner, name);
+                self.note(format_args!(
+                    "partition {owner}->{name} external watchtower RPC (one-way)"
+                ));
+            } else {
+                self.world.partition(owner, name);
+                self.note(format_args!(
+                    "partition {owner}<->{name} external watchtower RPC"
+                ));
+            }
         } else {
-            self.world.repair(owner, name);
-            self.note(format_args!(
-                "repair {owner}<->{name} external watchtower RPC"
-            ));
+            if one_way {
+                self.world.repair_oneway(owner, name);
+                self.note(format_args!(
+                    "repair {owner}->{name} external watchtower RPC (one-way)"
+                ));
+            } else {
+                self.world.repair(owner, name);
+                self.note(format_args!(
+                    "repair {owner}<->{name} external watchtower RPC"
+                ));
+            }
         }
         Ok(())
     }

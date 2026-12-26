@@ -84,6 +84,8 @@ pub const SWARM_COVERAGE_PROBES: &[&str] = &[
     "in_wave_bidirectional_hot_edge_saturation",
     "cch_lnd_forged_preimage_rejected",
     "in_wave_gossip_maintenance_tick",
+    "swarm_variant_trampoline_2hop",
+    "swarm_bug20_invoiceless_preimage_oracle_blocked",
 ];
 
 /// Machine-readable report emitted by `--report-json` for mechanical telemetry and determinism gates.
@@ -999,8 +1001,21 @@ impl OnChainConservationOracle {
             return Ok(());
         }
 
+        let channel_id = state.get_id();
+        let aborted_or_abandoned = matches!(
+            state.state,
+            ChannelState::Closed(flags)
+                if flags.contains(CloseFlags::FUNDING_ABORTED)
+                    || flags.contains(CloseFlags::ABANDONED)
+        );
         let Some(funding_tx) = harness.chain.confirmed_transaction(funding_tx_hash) else {
-            return Ok(());
+            if aborted_or_abandoned {
+                return Ok(());
+            }
+            bail!(
+                "OnChainConservationOracle: {scope} settled Closed channel {channel_id} ({:?}) is missing confirmed funding tx {funding_tx_hash}",
+                state.state
+            );
         };
         let Some(funding_output) = funding_tx.output(funding_index as usize) else {
             bail!(
@@ -1014,13 +1029,6 @@ impl OnChainConservationOracle {
             .map(|d| d.raw_data().to_vec())
             .unwrap_or_default();
 
-        let channel_id = state.get_id();
-        let aborted_or_abandoned = matches!(
-            state.state,
-            ChannelState::Closed(flags)
-                if flags.contains(CloseFlags::FUNDING_ABORTED)
-                    || flags.contains(CloseFlags::ABANDONED)
-        );
         let Some(close_tx_hash) = harness.chain.confirmed_spend(&funding_outpoint) else {
             if aborted_or_abandoned {
                 return Ok(());
@@ -1066,36 +1074,39 @@ impl OnChainConservationOracle {
                 );
                 let args = first_lock.args().raw_data();
                 if let Some(prefix) = args.get(..36) {
-                    let mut cursor_tx = close_tx_hash;
-                    let mut cursor_idx: u32 = 0;
-                    loop {
+                    let mut queue = std::collections::VecDeque::new();
+                    for (idx, output) in close_tx.outputs().into_iter().enumerate() {
+                        let out_lock = output.lock();
+                        if is_commitment_lock(&out_lock)
+                            && out_lock.args().raw_data().starts_with(prefix)
+                        {
+                            queue.push_back((close_tx_hash, idx as u32));
+                        }
+                    }
+                    while let Some((cursor_tx, cursor_idx)) = queue.pop_front() {
                         let cursor_outpoint = OutPoint::new(cursor_tx.into(), cursor_idx);
                         let Some(next_hash) = harness.chain.confirmed_spend(&cursor_outpoint)
                         else {
-                            break;
+                            continue;
                         };
                         internal_outpoints.insert((cursor_tx, cursor_idx));
                         if !visited.insert(next_hash) {
-                            break;
+                            continue;
                         }
                         let Some(next_tx) = harness.chain.confirmed_transaction(next_hash) else {
                             bail!(
                                 "OnChainConservationOracle: {scope} channel {channel_id} missing confirmed settlement tx {next_hash}"
                             );
                         };
-                        let successor = next_tx.outputs().into_iter().position(|output| {
+                        for (idx, output) in next_tx.outputs().into_iter().enumerate() {
                             let next_lock = output.lock();
-                            is_commitment_lock(&next_lock)
+                            if is_commitment_lock(&next_lock)
                                 && next_lock.args().raw_data().starts_with(prefix)
-                        });
-                        lineage.push((next_hash, next_tx));
-                        match successor {
-                            Some(idx) => {
-                                cursor_tx = next_hash;
-                                cursor_idx = idx as u32;
+                            {
+                                queue.push_back((next_hash, idx as u32));
                             }
-                            None => break,
                         }
+                        lineage.push((next_hash, next_tx));
                     }
                 }
             }
@@ -2142,6 +2153,27 @@ pub(crate) fn audit_cch_orders(
                         );
                     }
                 }
+                (CchInvoice::Lightning(_), CchOrderStatus::OutgoingInFlight) => {
+                    if let Some(session) = fstore.get_payment_session(hash) {
+                        ensure!(
+                            session.effective_status(fstore) != PaymentStatus::Success,
+                            "ConsistencyOracle: {label} OutgoingInFlight ReceiveBTC CchOrder {hash} already has SUCCEEDED Fiber payment session"
+                        );
+                    }
+                }
+                (CchInvoice::Fiber(_), CchOrderStatus::OutgoingInFlight) => {
+                    if let Some(inv_status) = fstore.get_invoice_status(&hash) {
+                        ensure!(
+                            !matches!(
+                                inv_status,
+                                CkbInvoiceStatus::Paid
+                                    | CkbInvoiceStatus::Cancelled
+                                    | CkbInvoiceStatus::Expired
+                            ),
+                            "ConsistencyOracle: {label} OutgoingInFlight SendBTC CchOrder {hash} has terminal incoming Fiber invoice status {inv_status:?}"
+                        );
+                    }
+                }
                 (CchInvoice::Fiber(_), CchOrderStatus::OutgoingSuccess) => {
                     let inv_status = fstore.get_invoice_status(&hash);
                     ensure!(
@@ -2174,7 +2206,6 @@ pub(crate) fn audit_cch_orders(
                         );
                     }
                 }
-                _ => {}
             }
         }
     }
@@ -3429,9 +3460,9 @@ impl HostedChannelConservationOracle {
                     }
                     let tenant_store = lsp_store
                         .namespaced(NodeNamespace::hosted_tenant(delivery.tenant_id.as_str()));
-                    if let Some(inv_status) = tenant_store.get_invoice_status(&delivery.payment_hash)
-                    {
-                        if inv_status != CkbInvoiceStatus::Paid {
+                    if tenant_store.get_invoice(&delivery.payment_hash).is_some() {
+                        let inv_status = tenant_store.get_invoice_status(&delivery.payment_hash);
+                        if inv_status != Some(CkbInvoiceStatus::Paid) {
                             coverage.record_never_violation("never:balance_conservation_violation");
                             bail!(
                                 "HostedChannelConservationOracle: finalized Succeeded LSP delivery {} (tenant={}) has non-Paid tenant invoice status ({inv_status:?})",
@@ -3834,6 +3865,32 @@ fn audit_watchtower_channel_parity(
         watch_data.funding_udt_type_script == state.funding_udt_type_script,
         "WatchtowerWatchSetOracle: {scope} channel {channel_id} funding_udt_type_script mismatch"
     );
+    ensure!(
+        watch_data.local_settlement_pubkey() == state.get_local_channel_public_keys().tlc_base_key,
+        "WatchtowerWatchSetOracle: {scope} channel {channel_id} local_settlement_pubkey mismatch"
+    );
+    ensure!(
+        watch_data.remote_settlement_key == state.get_remote_channel_public_keys().tlc_base_key,
+        "WatchtowerWatchSetOracle: {scope} channel {channel_id} remote_settlement_key mismatch"
+    );
+    ensure!(
+        watch_data.channel_features == state.channel_features,
+        "WatchtowerWatchSetOracle: {scope} channel {channel_id} channel_features mismatch"
+    );
+    if !state.tlc_state.waiting_ack {
+        if let Some(commit_tx) = state.latest_commitment_transaction() {
+            ensure!(
+                fnn::fiber_types::settlement_matches_commitment_tx(
+                    &commit_tx,
+                    &watch_data.local_settlement_data,
+                    watch_data.local_settlement_pubkey(),
+                    watch_data.remote_settlement_key,
+                    Some(false),
+                ),
+                "WatchtowerWatchSetOracle: {scope} channel {channel_id} local_settlement_data does not match latest_commitment_transaction"
+            );
+        }
+    }
     let cn = state.get_current_commitment_numbers();
     // Fiber V2 `CommitmentNumbers::local` tracks the next commitment number we build for remote
     // (`INITIAL_COMMITMENT_NUMBER + 2 == 2` on a newly opened channel with zero revocations).
@@ -4163,6 +4220,141 @@ impl HostedTenantIdleOracle {
             active == 0,
             "HostedTenantIdleOracle: tenant {tenant_id} remained pinned in active LSP runtimes (active_tenants={active}) after all channels finalized"
         );
+        Ok(())
+    }
+}
+
+/// Universal cross-node payment/invoice bijection and relay zero-loss oracle.
+///
+/// Mounted unconditionally at the end of every scenario so even non-Swarm scenarios cannot
+/// silently let a `Success` non-keysend payment disagree with the payee's invoice status/preimage
+/// or let a relay fulfill a downstream `Offered` TLC without settling its upstream `Received` TLC.
+pub(crate) struct UniversalPaymentAndRelayOracle;
+
+impl UniversalPaymentAndRelayOracle {
+    pub(crate) fn audit(harness: &Harness) -> Result<()> {
+        let mut node_stores: BTreeMap<fnn::fiber::Pubkey, (usize, Store)> = BTreeMap::new();
+        for node in 0..harness.peers.len() {
+            if !harness.node_available(node) {
+                continue;
+            }
+            if let Ok(store) = harness.store(node) {
+                node_stores.insert(harness.peers[node], (node, store));
+            }
+        }
+        // 1. Cross-node Payment <-> Invoice bijection & preimage consistency.
+        for (&payer_pk, (payer_idx, payer_store)) in &node_stores {
+            for session in payer_store.get_all_payment_sessions() {
+                if session.is_dry_run()
+                    || session.session_key().upstream_tlc_key.is_some()
+                    || session.request.keysend
+                    || session.request.trampoline_context.is_some()
+                {
+                    continue;
+                }
+                if session.effective_status(payer_store) != PaymentStatus::Success {
+                    continue;
+                }
+                let hash = session.payment_hash();
+                let Some((payee_idx, payee_store)) = node_stores.get(&session.request.target_pubkey)
+                else {
+                    continue;
+                };
+                if payee_store.get_invoice(&hash).is_none() {
+                    continue;
+                }
+                let inv_status = payee_store.get_invoice_status(&hash);
+                ensure!(
+                    inv_status == Some(CkbInvoiceStatus::Paid),
+                    "UniversalPaymentAndRelayOracle: payer {} ({payer_pk:?}) has Success payment {hash} but payee {} invoice status is {inv_status:?}",
+                    NAMES[*payer_idx],
+                    NAMES[*payee_idx]
+                );
+                if let (Some(sess_pre), Some(inv_pre)) =
+                    (session.payment_preimage(), payee_store.get_preimage(&hash))
+                {
+                    ensure!(
+                        sess_pre == inv_pre,
+                        "UniversalPaymentAndRelayOracle: payer {} payment {hash} preimage disagrees with payee {} invoice store",
+                        NAMES[*payer_idx],
+                        NAMES[*payee_idx]
+                    );
+                }
+            }
+        }
+        // 2. Universal relay zero-loss: every fulfilled forwarded `Offered` TLC (pruned or live)
+        //    must have its paired upstream `Received` TLC fulfilled (pruned, live, or on-chain).
+        for (&relay_pk, (relay_idx, relay_store)) in &node_stores {
+            let channels: BTreeMap<Hash256, ChannelActorState> = relay_store
+                .get_all_channel_states()
+                .into_iter()
+                .map(|st| (st.get_id(), st))
+                .collect();
+            let upstream_fulfilled = |in_channel: Hash256, in_tlc_id: u64, payment_hash: Hash256| {
+                if simulation::was_received_tlc_fulfilled(in_channel, relay_pk, in_tlc_id) {
+                    return true;
+                }
+                if ChannelActorStateStore::get_onchain_tlc_settlement(
+                    relay_store,
+                    &in_channel,
+                    fnn::fiber_types::TLCId::Received(in_tlc_id),
+                    &payment_hash,
+                )
+                .is_some_and(|r| r.preimage.is_some())
+                {
+                    return true;
+                }
+                channels.get(&in_channel).is_some_and(|ch| {
+                    ch.is_waiting_onchain_settlement()
+                        || ch
+                            .get_received_tlc(fnn::fiber_types::TLCId::Received(in_tlc_id))
+                            .is_some_and(|tlc| {
+                                matches!(
+                                    tlc.removed_reason,
+                                    Some(fnn::fiber_types::RemoveTlcReason::RemoveTlcFulfill(_))
+                                )
+                            })
+                })
+            };
+            for pruned in simulation::pruned_relay_offered_fulfills(relay_pk) {
+                ensure!(
+                    upstream_fulfilled(pruned.in_channel, pruned.in_tlc_id, pruned.payment_hash),
+                    "UniversalPaymentAndRelayOracle: relay {} pruned fulfilled forwarded Offered TLC ({}, {}) for {} without fulfilling upstream Received TLC ({}, {}) — uncompensated relay loss",
+                    NAMES[*relay_idx],
+                    pruned.out_channel,
+                    pruned.out_tlc_id,
+                    pruned.payment_hash,
+                    pruned.in_channel,
+                    pruned.in_tlc_id
+                );
+            }
+            for (out_channel, ch) in &channels {
+                for tlc in &ch.tlc_state.offered_tlcs.tlcs {
+                    let Some((in_channel, in_tlc_id)) = tlc.forwarding_tlc else {
+                        continue;
+                    };
+                    let downstream_fulfilled = matches!(
+                        tlc.removed_reason,
+                        Some(fnn::fiber_types::RemoveTlcReason::RemoveTlcFulfill(_))
+                    ) || ChannelActorStateStore::get_onchain_tlc_settlement(
+                        relay_store,
+                        out_channel,
+                        tlc.tlc_id,
+                        &tlc.payment_hash,
+                    )
+                    .is_some_and(|r| r.preimage.is_some());
+                    if downstream_fulfilled {
+                        ensure!(
+                            upstream_fulfilled(in_channel, in_tlc_id, tlc.payment_hash),
+                            "UniversalPaymentAndRelayOracle: relay {} live fulfilled forwarded Offered TLC ({out_channel}, {}) for {} without fulfilling upstream Received TLC ({in_channel}, {in_tlc_id}) — uncompensated relay loss",
+                            NAMES[*relay_idx],
+                            tlc.id(),
+                            tlc.payment_hash
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
