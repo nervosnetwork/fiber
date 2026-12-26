@@ -1011,15 +1011,62 @@ impl Driver {
         })?;
         let after_a = self.runtime.chain.lock_udt_balance(&lock_a, &udt_script);
         let after_b = self.runtime.chain.lock_udt_balance(&lock_b, &udt_script);
-        ensure!(
-            after_a.saturating_sub(before_a) == expected_a
-                && after_b.saturating_sub(before_b) == expected_b,
-            "UDT cooperative shutdown balance mismatch on {}-{}: expected=({expected_a},{expected_b}) actual=({},{})",
-            NAMES[a],
-            NAMES[b],
-            after_a.saturating_sub(before_a),
-            after_b.saturating_sub(before_b),
-        );
+        let delta_a = after_a.saturating_sub(before_a);
+        let delta_b = after_b.saturating_sub(before_b);
+        if lock_a == lock_b {
+            let expected_total = expected_a.saturating_add(expected_b);
+            ensure!(
+                delta_a == expected_total,
+                "UDT cooperative shutdown shared-lock balance mismatch on {}-{}: expected_total={expected_total} actual={delta_a}",
+                NAMES[a],
+                NAMES[b],
+            );
+            // Even when both peers share a shutdown lock script, verify the close tx outputs
+            // match the exact per-endpoint UDT payout multiset.
+            let close_tx = self
+                .runtime
+                .chain
+                .confirmed_transaction(tx_hash)
+                .context("UDT coop shutdown confirmed tx missing")?;
+            let mut actual_outputs: Vec<u128> = close_tx
+                .outputs()
+                .into_iter()
+                .enumerate()
+                .filter_map(|(idx, out)| {
+                    (out.type_().to_opt().as_ref() == Some(&udt_script)).then(|| {
+                        let data = close_tx
+                            .outputs_data()
+                            .get(idx)
+                            .map(|d| d.raw_data().to_vec())
+                            .unwrap_or_default();
+                        data.get(..16)
+                            .and_then(|s| <[u8; 16]>::try_from(s).ok())
+                            .map(u128::from_le_bytes)
+                            .unwrap_or(0)
+                    })
+                })
+                .filter(|&amt| amt > 0)
+                .collect();
+            let mut expected_outputs: Vec<u128> = [expected_a, expected_b]
+                .into_iter()
+                .filter(|&amt| amt > 0)
+                .collect();
+            actual_outputs.sort_unstable();
+            expected_outputs.sort_unstable();
+            ensure!(
+                actual_outputs == expected_outputs,
+                "UDT cooperative shutdown per-output payout mismatch on {}-{}: expected={expected_outputs:?} actual={actual_outputs:?}",
+                NAMES[a],
+                NAMES[b],
+            );
+        } else {
+            ensure!(
+                delta_a == expected_a && delta_b == expected_b,
+                "UDT cooperative shutdown balance mismatch on {}-{}: expected=({expected_a},{expected_b}) actual=({delta_a},{delta_b})",
+                NAMES[a],
+                NAMES[b],
+            );
+        }
         self.coverage.hit("udt_coop_shutdown_settled");
         self.runtime.note(format_args!(
             "UDT cooperative shutdown settled {}-{} channel={channel_id} tx={tx_hash}",
