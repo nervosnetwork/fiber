@@ -2104,7 +2104,7 @@ impl Driver {
                 let core_closed = s
                     .runtime
                     .channel(core_peer, &victim_ch)
-                    .is_some_and(|st| st.is_closed());
+                    .is_some_and(|st| matches!(st.state, fnn::fiber::ChannelState::Closed(_)));
                 Ok((core_spent && core_closed).then_some(()))
             },
         )?;
@@ -2185,9 +2185,10 @@ impl Driver {
             }
             let full_settled = s.runtime.chain.commitment_settled(commitment);
             let settled_close = [core_peer, victim].into_iter().all(|n| {
-                s.runtime
-                    .channel(n, &victim_ch)
-                    .is_some_and(|st| st.is_closed() && !st.is_waiting_onchain_settlement())
+                s.runtime.channel(n, &victim_ch).is_some_and(|st| {
+                    matches!(st.state, fnn::fiber::ChannelState::Closed(_))
+                        && !st.is_waiting_onchain_settlement()
+                })
             });
             let no_reestablishing = (0..topology.nodes).all(|n| {
                 !s.runtime.node_available(n)

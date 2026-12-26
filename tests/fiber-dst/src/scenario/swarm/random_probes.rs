@@ -1498,14 +1498,16 @@ impl Driver {
                 s.scan_onchain([payer, actual_relay, payee])?;
             }
             let up_done = [payer, actual_relay].into_iter().all(|n| {
-                s.runtime
-                    .channel(n, &actual_up)
-                    .is_some_and(|st| st.is_closed() && !st.is_waiting_onchain_settlement())
+                s.runtime.channel(n, &actual_up).is_some_and(|st| {
+                    matches!(st.state, fnn::fiber::ChannelState::Closed(_))
+                        && !st.is_waiting_onchain_settlement()
+                })
             });
             let down_done = [actual_relay, payee].into_iter().all(|n| {
-                s.runtime
-                    .channel(n, &actual_down)
-                    .is_some_and(|st| st.is_closed() && !st.is_waiting_onchain_settlement())
+                s.runtime.channel(n, &actual_down).is_some_and(|st| {
+                    matches!(st.state, fnn::fiber::ChannelState::Closed(_))
+                        && !st.is_waiting_onchain_settlement()
+                })
             });
             Ok((up_done && down_done).then_some(()))
         })?;
@@ -1981,7 +1983,7 @@ impl Driver {
                 }
                 let done = [payer, payee].into_iter().all(|n| {
                     s.runtime.channel(n, &ch).is_some_and(|st| {
-                        matches!(st.state, ChannelState::Closed(_))
+                        matches!(st.state, fnn::fiber::ChannelState::Closed(_))
                             && !st.is_waiting_onchain_settlement()
                     })
                 });
@@ -3518,9 +3520,10 @@ impl Driver {
                 let payer_ok =
                     s.runtime.payment_status(payer, payment) == Some(PaymentStatus::Success);
                 let closed = [payer, payee].into_iter().all(|n| {
-                    s.runtime
-                        .channel(n, &channel)
-                        .is_some_and(|st| st.is_closed() && !st.is_waiting_onchain_settlement())
+                    s.runtime.channel(n, &channel).is_some_and(|st| {
+                        matches!(st.state, fnn::fiber::ChannelState::Closed(_))
+                            && !st.is_waiting_onchain_settlement()
+                    })
                 });
                 Ok((settled && payer_ok && closed).then_some(()))
             },
@@ -3554,7 +3557,7 @@ impl Driver {
         use fnn::fiber::network::get_chain_hash;
         use fnn::fiber::payment::SendPaymentWithRouterCommand;
         use fnn::fiber::types::{ChannelFlags, FiberMessage, OpenChannelV2, ShutdownV2};
-        use fnn::fiber::{ChannelState, FiberActorCommand, HashAlgorithm, PaymentStatus, Privkey};
+        use fnn::fiber::{FiberActorCommand, HashAlgorithm, PaymentStatus, Privkey};
         use fnn::fiber_types::{
             AddTlcCommand, PaymentCustomRecords, PaymentHopData, PeeledPaymentOnionPacket,
             RouterHop,
@@ -3938,7 +3941,7 @@ impl Driver {
                         .all(|n| {
                             s.runtime
                                 .channel(n, &ch)
-                                .is_some_and(|st| matches!(st.state, ChannelState::Closed(_)))
+                                .is_some_and(|st| matches!(st.state, fnn::fiber::ChannelState::Closed(_)))
                         })
                         .then_some(()))
                 })?;

@@ -362,7 +362,9 @@ impl PartialCoreLivenessOracle {
         }
         for &(core_node, ch_id) in expected_closed_non_core_channels {
             match harness.channel(core_node, &ch_id) {
-                Some(st) if st.is_closed() && core_side_settled_on_chain(&st) => {}
+                Some(st)
+                    if matches!(st.state, ChannelState::Closed(_))
+                        && core_side_settled_on_chain(&st) => {}
                 Some(st) => {
                     reasons.push(PendingReason::CoreWatchtowerStalled {
                         node: core_node,

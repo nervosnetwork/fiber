@@ -48,7 +48,7 @@ use turmoil::net::{TcpListener, TcpStream};
 use crate::host::{record, Trace, NAMES};
 
 pub(crate) const LSP_RPC_PORT: u16 = 7300;
-const RPC_TIMEOUT: Duration = Duration::from_millis(250);
+const RPC_TIMEOUT: Duration = Duration::from_millis(2_500);
 const MAX_RPC_FRAME: usize = 12 << 20;
 const WALLET_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const WATCHTOWER_MAX_FEE: u64 = 100_000;

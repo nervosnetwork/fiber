@@ -535,13 +535,16 @@ impl Driver {
                 let settled = s.runtime.chain.commitment_settled(commitment);
                 let payer_ok = s.runtime.payment_status(0, p_wt) == Some(PaymentStatus::Success);
                 let signed = s.runtime.wallets.borrow()[0].watchtower_sigs_applied >= 1;
-                let lsp_closed = s
-                    .runtime
-                    .channel(lsp_node, &ch_hosted)
-                    .is_some_and(|st| st.is_closed() && !st.is_waiting_onchain_settlement());
+                let lsp_closed = s.runtime.channel(lsp_node, &ch_hosted).is_some_and(|st| {
+                    matches!(st.state, ChannelState::Closed(_))
+                        && !st.is_waiting_onchain_settlement()
+                });
                 let tenant_closed = s
                     .tenant_channel_state(&tenant_id, ch_hosted)?
-                    .is_some_and(|st| st.is_closed() && !st.is_waiting_onchain_settlement());
+                    .is_some_and(|st| {
+                        matches!(st.state, ChannelState::Closed(_))
+                            && !st.is_waiting_onchain_settlement()
+                    });
                 let pub_drained = [0, lsp_node].into_iter().all(|node| {
                     s.runtime.channel(node, &ch_pub).is_some_and(|st| {
                         !st.tlc_state.waiting_ack && st.tlc_state.all_tlcs().next().is_none()
@@ -1003,7 +1006,10 @@ impl Driver {
                     }
                     Ok(s.runtime
                         .channel(cheater, &ch)
-                        .is_some_and(|st| st.is_closed() && !st.is_waiting_onchain_settlement())
+                        .is_some_and(|st| {
+                            matches!(st.state, ChannelState::Closed(_))
+                                && !st.is_waiting_onchain_settlement()
+                        })
                         .then_some(()))
                 },
             )?;
@@ -1020,9 +1026,10 @@ impl Driver {
                     s.scan_onchain([cheater, victim])?;
                 }
                 let settled = [cheater, victim].into_iter().all(|node| {
-                    s.runtime
-                        .channel(node, &ch)
-                        .is_some_and(|st| st.is_closed() && !st.is_waiting_onchain_settlement())
+                    s.runtime.channel(node, &ch).is_some_and(|st| {
+                        matches!(st.state, ChannelState::Closed(_))
+                            && !st.is_waiting_onchain_settlement()
+                    })
                 });
                 Ok(settled.then_some(()))
             },
@@ -1703,7 +1710,7 @@ impl Driver {
                 }
                 let converged = [cheater, victim].into_iter().all(|node| {
                     s.runtime.channel(node, &ch).is_some_and(|st| {
-                        st.is_closed()
+                        matches!(st.state, ChannelState::Closed(_))
                             && !st.is_waiting_onchain_settlement()
                             && st.tlc_state.all_tlcs().next().is_none()
                     })
