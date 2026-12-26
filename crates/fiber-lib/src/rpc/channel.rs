@@ -683,6 +683,10 @@ where
                 continue;
             };
             let rpc_state: ChannelState = state.state.into();
+            // The record is read after the index, so the channel may have become ready in between.
+            if only_pending && !rpc_state.is_pending() {
+                continue;
+            }
             let offered_tlc_balance = state.get_offered_tlc_balance().rpc_err()?;
             let received_tlc_balance = state.get_received_tlc_balance().rpc_err()?;
             // Enrich with failure_detail from ChannelOpenRecord when available
