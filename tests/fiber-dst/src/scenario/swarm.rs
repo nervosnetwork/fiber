@@ -3038,6 +3038,8 @@ impl Driver {
                 *completed =
                     !unfinished && !active && self.runtime.node_available(payment.order.from);
             }
+            drop(cached_stores);
+            drop(raw_stores);
             peak = peak.max(in_flight);
             if !mpp_burst_observed && active_mpp_count >= 2 {
                 self.coverage.hit("in_wave_concurrent_mpp_burst");
