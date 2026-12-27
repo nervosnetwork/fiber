@@ -2774,7 +2774,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
 
         // First pass: insert messages into cache, check deps, collect
         // messages that are ready for verification.
-        let mut to_verify: Vec<(BroadcastMessage, bool)> = Vec::with_capacity(messages.len());
+        let mut to_verify: Vec<BroadcastMessage> = Vec::with_capacity(messages.len());
         let mut deferred_channel_updates: Vec<ChannelUpdate> = Vec::new();
         let mut no_deps_channel_updates: Vec<ChannelUpdate> = Vec::new();
         let mut newly_confirmed_spent_outpoints: HashSet<OutPoint> = HashSet::new();
@@ -2844,7 +2844,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                         }
                         continue;
                     }
-                    to_verify.push((message, true));
+                    to_verify.push(message);
                 }
                 Ok(InsertMessageStatus::InsertedDuplicate) => {
                     observe_duplicate_broadcast_message();
@@ -2863,7 +2863,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                         }
                         continue;
                     }
-                    to_verify.push((message, false));
+                    to_verify.push(message);
                 }
                 Ok(InsertMessageStatus::Duplicate) => {
                     observe_duplicate_broadcast_message();
@@ -2888,7 +2888,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                         }
                         continue;
                     }
-                    to_verify.push((message, false));
+                    to_verify.push(message);
                 }
                 Err(error @ GossipMessageProcessingError::NewerMessageSaved(_)) => {
                     observe_rejected_broadcast_message(error.rejected_broadcast_metrics_reason());
@@ -2941,7 +2941,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             use futures::stream::{FuturesUnordered, StreamExt};
             let mut tasks = FuturesUnordered::new();
 
-            for (message, is_inserted) in to_verify {
+            for message in to_verify {
                 let store = store.clone();
                 let chain_actor = chain_actor.clone();
                 let chain_client = chain_client.clone();
@@ -2955,11 +2955,11 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                         &chain_client,
                     )
                     .await;
-                    (message, is_inserted, r)
+                    (message, r)
                 });
             }
 
-            while let Some((message, is_inserted, verify_result)) = tasks.next().await {
+            while let Some((message, verify_result)) = tasks.next().await {
                 match verify_result {
                     Ok((verified_message, is_newly_applied)) => {
                         self.remove_pending_message(&message, &[*peer]);
@@ -2982,9 +2982,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                     Err(
                         error @ VerifyBroadcastMessageError::StaleChannelAnnouncement(timestamp, _),
                     ) => {
-                        if is_inserted {
-                            self.remove_pending_message(&message, &[*peer]);
-                        }
+                        self.remove_pending_message(&message, &[*peer]);
                         if let BroadcastMessage::ChannelAnnouncement(ca) = &message {
                             self.verified_spent_channel_outpoints
                                 .insert(ca.channel_outpoint.clone());
@@ -3019,9 +3017,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                         );
                     }
                     Err(error) => {
-                        if is_inserted {
-                            self.remove_pending_message(&message, &[*peer]);
-                        }
+                        self.remove_pending_message(&message, &[*peer]);
                         observe_rejected_broadcast_message(
                             error.rejected_broadcast_metrics_reason(),
                         );

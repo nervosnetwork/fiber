@@ -1902,6 +1902,20 @@ impl FakeChainGossipContext {
             .unwrap();
         let _ = self.save_active_sync(peer, Vec::new()).await;
     }
+
+    /// Run a store maintenance sweep and return how many live cell lookups it made.
+    async fn live_cell_calls_in_next_sweep(&self) -> usize {
+        self.chain_client.reset_live_cell_calls();
+        self.gossip_service
+            .get_extended_actor()
+            .send_message(ExtendedGossipMessageStoreMessage::Tick)
+            .unwrap();
+        // The store actor handles messages in order, so the sweep is done once this returns.
+        let _ = self
+            .save_active_sync(crate::gen_rand_fiber_public_key(), Vec::new())
+            .await;
+        self.chain_client.live_cell_calls()
+    }
 }
 
 fn make_cu(ch: &ChannelTestContext, ts: u64) -> crate::fiber::types::ChannelUpdate {
@@ -2018,4 +2032,73 @@ async fn test_repeated_spent_outpoint_updates_share_lookup_on_both_ingress_paths
         );
         assert_eq!(ctx.chain_client.live_cell_calls(), 1);
     }
+}
+
+#[tokio::test]
+async fn test_active_sync_retry_drops_settled_announcement_from_pending() {
+    let ctx = FakeChainGossipContext::new().await;
+
+    // A spent funding cell settles the announcement as stale. A funding transaction unknown to
+    // the chain settles it as invalid, which must not be penalized again by the next sweep.
+    let mut lookups_after_settled = Vec::new();
+    for funding_tx_known in [true, false] {
+        let peer = crate::gen_rand_fiber_public_key();
+        let ch = ChannelTestContext::gen().await;
+        let op = ch.channel_outpoint().clone();
+        if funding_tx_known {
+            ctx.chain_client
+                .insert_channel(&ch, FakeCellLiveness::RpcError);
+        } else {
+            ctx.chain_client
+                .set_liveness(&op, FakeCellLiveness::RpcError);
+        }
+        let batch = vec![BroadcastMessage::ChannelAnnouncement(
+            ch.channel_announcement.clone(),
+        )];
+
+        // The lookup fails, so the announcement stays pending and the sweep retries it.
+        assert!(matches!(
+            ctx.save_active_sync(peer, batch.clone()).await,
+            ActiveSyncSaveMessagesResult::Pending
+        ));
+        assert!(ctx.live_cell_calls_in_next_sweep().await > 0);
+
+        ctx.chain_client.set_liveness(&op, FakeCellLiveness::Spent);
+        let result = ctx.save_active_sync(peer, batch).await;
+        if funding_tx_known {
+            assert!(matches!(result, ActiveSyncSaveMessagesResult::Validated(_)));
+        } else {
+            assert!(matches!(result, ActiveSyncSaveMessagesResult::Rejected(_)));
+        }
+        lookups_after_settled.push(ctx.live_cell_calls_in_next_sweep().await);
+    }
+    assert_eq!(lookups_after_settled, [0, 0]);
+}
+
+#[tokio::test]
+async fn test_active_sync_drops_settled_announcement_already_pending_from_another_peer() {
+    let ctx = FakeChainGossipContext::new().await;
+    let first_peer = crate::gen_rand_fiber_public_key();
+    let second_peer = crate::gen_rand_fiber_public_key();
+    let ch = ChannelTestContext::gen().await;
+    let op = ch.channel_outpoint().clone();
+    ctx.chain_client
+        .insert_channel(&ch, FakeCellLiveness::RpcError);
+    let batch = vec![BroadcastMessage::ChannelAnnouncement(
+        ch.channel_announcement.clone(),
+    )];
+    assert!(matches!(
+        ctx.save_active_sync(first_peer, batch.clone()).await,
+        ActiveSyncSaveMessagesResult::Pending
+    ));
+
+    // Each peer's own pending copy is dropped once its batch settles the announcement.
+    ctx.chain_client.set_liveness(&op, FakeCellLiveness::Spent);
+    for peer in [second_peer, first_peer] {
+        assert!(matches!(
+            ctx.save_active_sync(peer, batch.clone()).await,
+            ActiveSyncSaveMessagesResult::Validated(_)
+        ));
+    }
+    assert_eq!(ctx.live_cell_calls_in_next_sweep().await, 0);
 }
