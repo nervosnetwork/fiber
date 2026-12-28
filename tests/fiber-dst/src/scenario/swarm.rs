@@ -344,6 +344,7 @@ pub(super) struct InWaveChaosScheduler {
     update_state: InWaveUpdateState,
     update_cycles_done: u8,
     disabled_channels: BTreeSet<(usize, Hash256)>,
+    mutated_expiry_channels: BTreeSet<(usize, Hash256)>,
     offer_state: InWaveOfferState,
     conflict_rpc_state: InWaveConflictRpcState,
     force_close_state: InWaveForceCloseState,
@@ -379,6 +380,7 @@ impl InWaveChaosScheduler {
             },
             update_cycles_done: 0,
             disabled_channels: BTreeSet::new(),
+            mutated_expiry_channels: BTreeSet::new(),
             offer_state: InWaveOfferState::Idle {
                 next_tick: offer_tick,
             },
@@ -1705,6 +1707,9 @@ impl InWaveChaosScheduler {
             } => match rx.try_recv() {
                 Ok(Ok(())) => {
                     self.disabled_channels.remove(&(sender, channel));
+                    if driver.chaos.is_some() {
+                        self.mutated_expiry_channels.insert((sender, channel));
+                    }
                     if let Some(ch) = driver.runtime.channel(sender, &channel) {
                         ensure!(
                             ch.local_tlc_info.enabled,
@@ -2231,6 +2236,35 @@ impl InWaveChaosScheduler {
             }
         }
         self.disabled_channels.clear();
+        // Restore any channel whose `tlc_expiry_delta` was lowered below the heterogeneous
+        // `commitment_delay_epoch` ceiling during a chaos wave so subsequent healthy recovery
+        // waves (`must_succeed = true`) are not rejected with `IncorrectTlcExpiry`.
+        let restore_delta = fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA - 60_000;
+        let mutated_expiry: Vec<(usize, Hash256)> =
+            self.mutated_expiry_channels.iter().copied().collect();
+        for (sender, channel) in mutated_expiry {
+            if let Some(ch) = driver.runtime.channel(sender, &channel) {
+                if ch.is_ready() && ch.local_tlc_info.tlc_expiry_delta < restore_delta {
+                    if let Ok(reply) = driver.runtime.request(sender, |reply| {
+                        FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                            channel_id: channel,
+                            command: ChannelCommand::Update(
+                                UpdateCommand {
+                                    enabled: Some(true),
+                                    tlc_expiry_delta: Some(restore_delta),
+                                    tlc_minimum_value: None,
+                                    tlc_fee_proportional_millionths: None,
+                                },
+                                reply,
+                            ),
+                        })
+                    }) {
+                        let _ = driver.reply("in-wave cleanup restore tlc_expiry_delta", reply);
+                    }
+                }
+            }
+        }
+        self.mutated_expiry_channels.clear();
         if self.in_flight_ops > 0 {
             driver.coverage.hit("in_wave_concurrent_chaos_overlapped");
         }

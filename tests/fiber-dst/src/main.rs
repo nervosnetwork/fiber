@@ -110,6 +110,8 @@ usage:
         let mut skip_pending = false;
         let mut assert_coverage = false;
         let mut trace_mode = TraceMode::Digest;
+        let mut jobs: usize = 1;
+        let mut only_index: Option<usize> = None;
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--fixtures-only" => fixtures_only = true,
@@ -118,6 +120,22 @@ usage:
                 "--trace" => {
                     let raw = args.next().context("provide a mode for --trace")?;
                     trace_mode = TraceMode::parse(&raw)?;
+                }
+                "-j" | "--jobs" => {
+                    jobs = args
+                        .next()
+                        .context("provide a value for --jobs")?
+                        .parse::<usize>()
+                        .context("invalid value for --jobs")?
+                        .max(1);
+                }
+                "--only-index" => {
+                    only_index = Some(
+                        args.next()
+                            .context("provide a value for --only-index")?
+                            .parse::<usize>()
+                            .context("invalid value for --only-index")?,
+                    );
                 }
                 "--help" | "-h" => {
                     println!("{USAGE}");
@@ -137,12 +155,140 @@ usage:
             .into_iter()
             .filter(|entry| !fixtures_only || entry.is_fixture)
             .collect();
+        if let Some(idx) = only_index {
+            let entry = selected
+                .get(idx)
+                .with_context(|| format!("corpus index {idx} out of range"))?;
+            let output = with_trace_mode(trace_mode, || {
+                with_fault_profile_override(entry.fault_profile, || {
+                    run_with_report(entry.scenario, entry.seed)
+                })
+            })
+            .with_context(|| format!("corpus entry failed: {}", entry.label))?;
+            if assert_coverage {
+                output
+                    .report
+                    .assert_coverage()
+                    .with_context(|| format!("corpus coverage gate failed: {}", entry.label))?;
+            }
+            println!(
+                "PASS {} trace_digest={} state_digest={}",
+                entry.label, output.report.trace_digest, output.report.state_digest
+            );
+            return Ok(());
+        }
         eprintln!(
-            "fiber-dst corpus: running {} entries from {} (trace={})",
+            "fiber-dst corpus: running {} entries from {} (trace={}, jobs={jobs})",
             selected.len(),
             corpus_path.display(),
             trace_mode.as_str()
         );
+        if jobs > 1 {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::Mutex;
+
+            let exe = std::env::current_exe().context("resolve current executable")?;
+            let mut work: Vec<usize> = Vec::new();
+            for (idx, entry) in selected.iter().enumerate() {
+                if skip_pending {
+                    if let Some(pr) = &entry.pending_pr {
+                        println!("SKIP {} (pending-pr:{pr})", entry.label);
+                        continue;
+                    }
+                }
+                work.push(idx);
+            }
+            // LPT heuristic: schedule heavy random/high-density entries first to minimize tail.
+            work.sort_by_key(|&idx| {
+                let e = &selected[idx];
+                let weight: usize = if !e.is_fixture {
+                    if e.label.contains("--payments 128") {
+                        1000
+                    } else if e.label.contains("--chaos") {
+                        500
+                    } else {
+                        200
+                    }
+                } else if e.label.contains("extreme-high-density") {
+                    800
+                } else {
+                    10
+                };
+                std::cmp::Reverse(weight)
+            });
+            let next_pos = AtomicUsize::new(0);
+            let failures: Mutex<Vec<(usize, String, String)>> = Mutex::new(Vec::new());
+            let worker_count = jobs.min(work.len().max(1));
+            std::thread::scope(|s| {
+                for _ in 0..worker_count {
+                    s.spawn(|| loop {
+                        let pos = next_pos.fetch_add(1, Ordering::Relaxed);
+                        let Some(&idx) = work.get(pos) else {
+                            break;
+                        };
+                        let entry = &selected[idx];
+                        let mut cmd = std::process::Command::new(&exe);
+                        cmd.arg("corpus")
+                            .arg(&corpus_path)
+                            .arg("--only-index")
+                            .arg(idx.to_string())
+                            .arg("--trace")
+                            .arg(trace_mode.as_str());
+                        if fixtures_only {
+                            cmd.arg("--fixtures-only");
+                        }
+                        if assert_coverage {
+                            cmd.arg("--assert-coverage");
+                        }
+                        match cmd.output() {
+                            Ok(out) if out.status.success() => {
+                                let stdout = String::from_utf8_lossy(&out.stdout);
+                                for line in stdout.lines() {
+                                    if line.starts_with("PASS ") {
+                                        println!("{line}");
+                                    }
+                                }
+                            }
+                            Ok(out) => {
+                                let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+                                let tail: String = stderr
+                                    .lines()
+                                    .rev()
+                                    .take(12)
+                                    .collect::<Vec<_>>()
+                                    .into_iter()
+                                    .rev()
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                eprintln!("FAIL {}:\n{tail}", entry.label);
+                                failures.lock().unwrap().push((
+                                    idx,
+                                    entry.label.clone(),
+                                    tail,
+                                ));
+                            }
+                            Err(err) => {
+                                eprintln!("FAIL {} (spawn): {err}", entry.label);
+                                failures.lock().unwrap().push((
+                                    idx,
+                                    entry.label.clone(),
+                                    err.to_string(),
+                                ));
+                            }
+                        }
+                    });
+                }
+            });
+            let failed = failures.into_inner().unwrap();
+            if !failed.is_empty() {
+                bail!(
+                    "corpus finished with {} failing entry(ies); first: {}",
+                    failed.len(),
+                    failed[0].1
+                );
+            }
+            return Ok(());
+        }
         for entry in selected {
             if skip_pending {
                 if let Some(pr) = &entry.pending_pr {
@@ -190,8 +336,17 @@ usage:
     let mut corpus_path_opt: Option<PathBuf> = None;
     let mut promote_note: Option<String> = None;
     let mut assert_coverage = false;
+    let mut jobs: usize = 1;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "-j" | "--jobs" => {
+                jobs = args
+                    .next()
+                    .context("provide a value for --jobs")?
+                    .parse::<usize>()
+                    .context("invalid value for --jobs")?
+                    .max(1);
+            }
             "--payments" => {
                 payments_opt = Some(
                     args.next()
@@ -350,6 +505,226 @@ usage:
             None
         };
 
+        if jobs > 1 && !guided {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::Mutex;
+
+            let exe = std::env::current_exe().context("resolve current executable")?;
+            let pid = std::process::id();
+            let next_idx = AtomicUsize::new(0);
+            struct ParallelSeedResult {
+                cur_seed: u64,
+                wall_ms: u64,
+                profile: FaultProfile,
+                payments: usize,
+                phases: usize,
+                lsp: bool,
+                cmd: String,
+                outcome: std::result::Result<(String, String, Vec<String>), String>,
+            }
+            let results: Mutex<Vec<ParallelSeedResult>> = Mutex::new(Vec::new());
+            let worker_count = jobs.min(runs.max(1));
+            std::thread::scope(|s| {
+                for _ in 0..worker_count {
+                    s.spawn(|| loop {
+                        if deadline.is_some_and(|d| Instant::now() >= d) {
+                            break;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= runs {
+                            break;
+                        }
+                        let cur_seed = start_seed.wrapping_add(idx as u64);
+                        let (payments, phases, fault_policy, lsp, base_profile) =
+                            resolve_params(cur_seed);
+                        let chosen_profile =
+                            base_profile.unwrap_or_else(|| FaultProfile::from_seed(cur_seed));
+                        let policy_flag = match fault_policy {
+                            RandomFaultPolicy::Windows => "",
+                            RandomFaultPolicy::Continuous => " --chaos",
+                            RandomFaultPolicy::Payments => " --chaos-payments",
+                        };
+                        let lsp_flag = if lsp { "" } else { " --no-lsp" };
+                        let cmd_str = format!(
+                            "fiber-dst random {cur_seed} --payments {payments} --phases {phases}{policy_flag}{lsp_flag} --fault-profile {}",
+                            chosen_profile.as_str()
+                        );
+                        let report_path = std::env::temp_dir().join(format!(
+                            "fiber-dst-sweep-{pid}-{idx}-{cur_seed}.json"
+                        ));
+                        let mut cmd = std::process::Command::new(&exe);
+                        cmd.arg("random")
+                            .arg(cur_seed.to_string())
+                            .arg("--payments")
+                            .arg(payments.to_string())
+                            .arg("--phases")
+                            .arg(phases.to_string())
+                            .arg("--fault-profile")
+                            .arg(chosen_profile.as_str())
+                            .arg("--trace")
+                            .arg(trace_mode.as_str())
+                            .arg("--report-json")
+                            .arg(&report_path);
+                        match fault_policy {
+                            RandomFaultPolicy::Windows => {}
+                            RandomFaultPolicy::Continuous => {
+                                cmd.arg("--chaos");
+                            }
+                            RandomFaultPolicy::Payments => {
+                                cmd.arg("--chaos-payments");
+                            }
+                        }
+                        if !lsp {
+                            cmd.arg("--no-lsp");
+                        }
+                        let started = Instant::now();
+                        let outcome = match cmd.output() {
+                            Ok(out) if out.status.success() => {
+                                let parsed = std::fs::read_to_string(&report_path)
+                                    .ok()
+                                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+                                let _ = std::fs::remove_file(&report_path);
+                                if let Some(val) = parsed {
+                                    let td = val["trace_digest"]
+                                        .as_str()
+                                        .unwrap_or("unknown")
+                                        .to_owned();
+                                    let sd = val["state_digest"]
+                                        .as_str()
+                                        .unwrap_or("unknown")
+                                        .to_owned();
+                                    let zero_hits = val["coverage"]
+                                        .as_object()
+                                        .map(|m| {
+                                            m.iter()
+                                                .filter(|(_, v)| v.as_u64() == Some(0))
+                                                .map(|(k, _)| k.clone())
+                                                .collect::<Vec<_>>()
+                                        })
+                                        .unwrap_or_default();
+                                    Ok((td, sd, zero_hits))
+                                } else {
+                                    Ok(("unknown".to_owned(), "unknown".to_owned(), Vec::new()))
+                                }
+                            }
+                            Ok(out) => {
+                                let _ = std::fs::remove_file(&report_path);
+                                let stderr = String::from_utf8_lossy(&out.stderr);
+                                let root = stderr
+                                    .lines()
+                                    .rev()
+                                    .find(|l| {
+                                        let t = l.trim();
+                                        !t.is_empty()
+                                            && !t.starts_with("note:")
+                                            && !t.starts_with("Caused by:")
+                                    })
+                                    .map(|l| {
+                                        let t = l.trim();
+                                        t.split_once(": ")
+                                            .filter(|(p, _)| {
+                                                p.chars().all(|c| c.is_ascii_digit())
+                                                    || *p == "Error"
+                                            })
+                                            .map(|(_, rest)| rest)
+                                            .unwrap_or(t)
+                                            .to_owned()
+                                    })
+                                    .unwrap_or_else(|| format!("exit status {}", out.status));
+                                Err(root)
+                            }
+                            Err(err) => {
+                                let _ = std::fs::remove_file(&report_path);
+                                Err(err.to_string())
+                            }
+                        };
+                        let wall_ms = started.elapsed().as_millis() as u64;
+                        match &outcome {
+                            Ok((td, sd, zh)) => {
+                                let td_short = &td[..td.len().min(12)];
+                                let sd_short = &sd[..sd.len().min(12)];
+                                println!(
+                                    "PASS seed={cur_seed} wall_ms={wall_ms} profile={} payments={payments} phases={phases} zero_hits={} trace_digest={td_short} state_digest={sd_short}",
+                                    chosen_profile.as_str(),
+                                    zh.len()
+                                );
+                            }
+                            Err(root) => {
+                                let fp = FailureFingerprint::from_error(root);
+                                eprintln!(
+                                    "FAIL {cmd_str}\n  wall_ms={wall_ms} fingerprint={} [{}] error: {root}",
+                                    fp.hash, fp.category
+                                );
+                            }
+                        }
+                        results.lock().unwrap().push(ParallelSeedResult {
+                            cur_seed,
+                            wall_ms,
+                            profile: chosen_profile,
+                            payments,
+                            phases,
+                            lsp,
+                            cmd: cmd_str,
+                            outcome,
+                        });
+                    });
+                }
+            });
+            let mut finished = results.into_inner().unwrap();
+            finished.sort_by_key(|r| r.cur_seed);
+            executed = finished.len();
+            for item in finished {
+                match item.outcome {
+                    Ok((td, sd, zh)) => {
+                        passed += 1;
+                        let cur_zero_set: BTreeSet<String> = zh.iter().cloned().collect();
+                        aggregate_zero_hits = Some(match aggregate_zero_hits {
+                            Some(prev) => prev.intersection(&cur_zero_set).cloned().collect(),
+                            None => cur_zero_set,
+                        });
+                        if let Some(f) = ndjson_file.as_mut() {
+                            let row = serde_json::json!({
+                                "seed": item.cur_seed,
+                                "status": "PASS",
+                                "wall_ms": item.wall_ms,
+                                "profile": item.profile.as_str(),
+                                "payments": item.payments,
+                                "phases": item.phases,
+                                "lsp": item.lsp,
+                                "zero_hits": zh.len(),
+                                "trace_digest": td,
+                                "state_digest": sd,
+                            });
+                            writeln!(f, "{row}")?;
+                        }
+                    }
+                    Err(root) => {
+                        failed += 1;
+                        let fp = FailureFingerprint::from_error(&root);
+                        clusters
+                            .entry(fp.hash.clone())
+                            .or_insert_with(|| (fp.clone(), Vec::new()))
+                            .1
+                            .push(item.cmd.clone());
+                        if let Some(f) = ndjson_file.as_mut() {
+                            let row = serde_json::json!({
+                                "seed": item.cur_seed,
+                                "status": "FAIL",
+                                "wall_ms": item.wall_ms,
+                                "profile": item.profile.as_str(),
+                                "payments": item.payments,
+                                "phases": item.phases,
+                                "lsp": item.lsp,
+                                "fingerprint": fp,
+                                "command": item.cmd,
+                                "error": root,
+                            });
+                            writeln!(f, "{row}")?;
+                        }
+                    }
+                }
+            }
+        } else {
         for idx in 0..runs {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 eprintln!(
@@ -459,6 +834,7 @@ usage:
                     }
                 }
             }
+        }
         }
         let aggregate_zero_hits: Vec<String> = aggregate_zero_hits
             .unwrap_or_default()
