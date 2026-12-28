@@ -1456,19 +1456,52 @@ impl Host {
         );
 
         let mut tasks = tokio::task::JoinSet::new();
+        macro_rules! stop_on_sqlite_fault {
+            ($fault:expr) => {{
+                let fault = $fault;
+                let disconnected = {
+                    let mut nodes = self.nodes.borrow_mut();
+                    let slot = &mut nodes[self.index];
+                    slot.storage_failed = true;
+                    std::mem::take(&mut slot.connected)
+                };
+                for peer in disconnected {
+                    record(
+                        &self.trace,
+                        format_args!("{} disconnected from {}", NAMES[self.index], NAMES[peer]),
+                    );
+                }
+                if let Some(lsp_cfg) = &self.lsp {
+                    lsp_cfg.slot.replace(None);
+                }
+                record(
+                    &self.trace,
+                    format_args!("{} SQLite fault {fault:?} stopped Fiber", NAMES[self.index]),
+                );
+                drop(tasks);
+                return std::future::pending().await;
+            }};
+        }
         let _lsp_runtime = if let Some(lsp_cfg) = &self.lsp {
-            let lsp_runtime = Rc::new(
-                start_lsp_runtime(
-                    &runtime,
-                    config.clone(),
-                    self.key.clone(),
-                    store.clone(),
-                    lsp_cfg.dir.clone(),
-                    lsp_cfg.biscuit_seed,
-                    lsp_cfg.config.clone(),
-                )
-                .await?,
-            );
+            let lsp_runtime = match start_lsp_runtime(
+                &runtime,
+                config.clone(),
+                self.key.clone(),
+                store.clone(),
+                lsp_cfg.dir.clone(),
+                lsp_cfg.biscuit_seed,
+                lsp_cfg.config.clone(),
+            )
+            .await
+            {
+                Ok(rt) => Rc::new(rt),
+                Err(err) => {
+                    if let Some(fault) = self.disk.fatal_hit() {
+                        stop_on_sqlite_fault!(fault);
+                    }
+                    return Err(err);
+                }
+            };
             lsp_cfg.slot.replace(Some(LspHandle {
                 actor: lsp_runtime.lsp_actor.clone(),
                 admin_token: lsp_runtime.admin_token.clone(),
@@ -1556,32 +1589,6 @@ impl Host {
                         .await
                 }));
             }
-        }
-        macro_rules! stop_on_sqlite_fault {
-            ($fault:expr) => {{
-                let fault = $fault;
-                let disconnected = {
-                    let mut nodes = self.nodes.borrow_mut();
-                    let slot = &mut nodes[self.index];
-                    slot.storage_failed = true;
-                    std::mem::take(&mut slot.connected)
-                };
-                for peer in disconnected {
-                    record(
-                        &self.trace,
-                        format_args!("{} disconnected from {}", NAMES[self.index], NAMES[peer]),
-                    );
-                }
-                if let Some(lsp_cfg) = &self.lsp {
-                    lsp_cfg.slot.replace(None);
-                }
-                record(
-                    &self.trace,
-                    format_args!("{} SQLite fault {fault:?} stopped Fiber", NAMES[self.index]),
-                );
-                drop(tasks);
-                return std::future::pending().await;
-            }};
         }
         loop {
             tokio::select! {

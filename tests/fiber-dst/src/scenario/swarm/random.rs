@@ -1442,6 +1442,45 @@ impl Driver {
             None
         };
 
+        // Restore any channel whose `tlc_expiry_delta` was lowered below the heterogeneous
+        // `commitment_delay_epoch` ceiling during a chaos wave (including nodes that were
+        // offline during `InWaveUpdateState::cleanup()`), then sync gossip so all peers'
+        // `NetworkGraph`s observe the restored delta before healthy recovery probes run.
+        let restore_delta = fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA - 60_000;
+        let mut restored_any_delta = false;
+        for edge in &edges {
+            for &node in &[edge.sender, edge.receiver] {
+                if let Some(ch) = self.runtime.channel(node, &edge.channel) {
+                    if ch.is_ready() && ch.local_tlc_info.tlc_expiry_delta < restore_delta {
+                        if let Ok(reply) = self.runtime.request(node, |reply| {
+                            fnn::fiber::FiberActorCommand::ControlFiberChannel(
+                                fnn::fiber::channel::ChannelCommandWithId {
+                                    channel_id: edge.channel,
+                                    command: fnn::fiber::channel::ChannelCommand::Update(
+                                        fnn::fiber::channel::UpdateCommand {
+                                            enabled: Some(true),
+                                            tlc_expiry_delta: Some(restore_delta),
+                                            tlc_minimum_value: None,
+                                            tlc_fee_proportional_millionths: None,
+                                        },
+                                        reply,
+                                    ),
+                                },
+                            )
+                        }) {
+                            let _ = self.reply("recovery restore tlc_expiry_delta", reply);
+                            restored_any_delta = true;
+                        }
+                    }
+                }
+            }
+        }
+        if restored_any_delta {
+            for _ in 0..20 {
+                self.step()?;
+            }
+        }
+
         // Sync missed historical gossip announcements to nodes that crashed during funding
         // and advance past PaymentHistory's 60s failure-relaxation cooldown before healthy probes.
         self.runtime.sync_gossip()?;
