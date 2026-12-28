@@ -507,7 +507,7 @@ fn check_watch_channel<S: WatchtowerStore>(
                                                                         on_chain_commitment_number = commitment_number,
                                                                         output_data_len,
                                                                         "Failed to send revocation tx: {:?}, error: {:?}",
-                                                                        tx,
+                                                                        tx.hash(),
                                                                         err
                                                                     );
                                                                 }
@@ -2566,6 +2566,50 @@ fn verified_watch_preimage<S: WatchtowerStore>(
     }
 }
 
+fn validate_non_terminal_settlement_tx(
+    input_output: &CellOutput,
+    input_output_data: &[u8],
+    tx: &TransactionView,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match crate::ckb::settlement::classify_settlement_transition(
+        input_output,
+        input_output_data,
+        &tx.data(),
+        0,
+    ) {
+        crate::ckb::settlement::SettlementTransition::Successor { .. } => {}
+        other => {
+            return Err(Box::new(RpcError::Other(anyhow!(
+                "non-terminal settlement tx failed transition classification: {:?}",
+                other
+            ))));
+        }
+    }
+    let output0 = tx
+        .outputs()
+        .get(0)
+        .ok_or_else(|| RpcError::Other(anyhow!("non-terminal settlement tx missing output[0]")))?;
+    let data0_len = tx
+        .outputs_data()
+        .get(0)
+        .map(|d| d.raw_data().len())
+        .unwrap_or(0);
+    let occupied = output0
+        .occupied_capacity(
+            Capacity::bytes(data0_len)
+                .map_err(|err| ArithmeticError::new(format!("output[0] data len error: {err}")))?,
+        )
+        .map_err(|err| ArithmeticError::new(format!("output[0] occupied capacity error: {err}")))?
+        .as_u64();
+    let capacity: u64 = output0.capacity().unpack();
+    if capacity < occupied {
+        return Err(Box::new(RpcError::Other(anyhow!(
+            "non-terminal settlement output[0] capacity ({capacity}) < occupied capacity ({occupied})"
+        ))));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_settlement_tx<S: WatchtowerStore>(
     events: &crate::signing::SigningEvents,
@@ -2763,12 +2807,18 @@ fn build_settlement_tx<S: WatchtowerStore>(
                 let local_pubkey_hash = channel_data_local_settlement_pubkey_hash(&channel_data);
                 debug!("channel_data local_settlement_key pubkey hash: {:?}，sw settlement_remote_pubkey_hash: {:?}, sw settlement_local_pubkey_hash: {:?}, for_remote: {}",
                     local_pubkey_hash, sw.settlement_remote_pubkey_hash, sw.settlement_local_pubkey_hash, for_remote);
-                let (our_slot, other_slot, our_balance_amount, balance_unlock_type) = if for_remote
-                {
+                let (
+                    our_slot,
+                    other_slot,
+                    our_balance_amount,
+                    other_balance_amount,
+                    balance_unlock_type,
+                ) = if for_remote {
                     (
                         sw.settlement_local_pubkey_hash,
                         sw.settlement_remote_pubkey_hash,
                         sw.settlement_local_amount,
+                        sw.settlement_remote_amount,
                         0xFFu8,
                     )
                 } else {
@@ -2776,6 +2826,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                         sw.settlement_remote_pubkey_hash,
                         sw.settlement_local_pubkey_hash,
                         sw.settlement_remote_amount,
+                        sw.settlement_local_amount,
                         0xFEu8,
                     )
                 };
@@ -2783,10 +2834,11 @@ fn build_settlement_tx<S: WatchtowerStore>(
                 if !local_balance_unsettled && our_slot != [0u8; 20] {
                     return Ok(None);
                 }
-                two_parties_all_settled = local_balance_unsettled
-                    && other_slot == [0u8; 20]
-                    && sw.pending_htlcs.is_empty();
-                if two_parties_all_settled {
+                let other_party_settled = other_slot == [0u8; 20] && other_balance_amount == 0;
+                let immediate_terminal_sweep =
+                    local_balance_unsettled && other_party_settled && sw.pending_htlcs.is_empty();
+                if immediate_terminal_sweep {
+                    two_parties_all_settled = true;
                     (
                         Unlock {
                             unlock_type: balance_unlock_type,
@@ -2865,6 +2917,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                     let self_fundable_balance_beats_tlc = external_signer
                         && !is_udt_channel
                         && local_balance_unsettled
+                        && !other_party_settled
                         && all_tlcs_expired
                         && our_balance_amount >= self_fundable_min
                         && (best_priority.is_none_or(|(self_fundable, _, _, _)| !self_fundable)
@@ -2878,6 +2931,9 @@ fn build_settlement_tx<S: WatchtowerStore>(
                         && ((unlock_option.is_none() && pending_tlcs_count == 0)
                             || self_fundable_balance_beats_tlc)
                     {
+                        if other_party_settled {
+                            two_parties_all_settled = true;
+                        }
                         unlock_option = Some((
                             Unlock {
                                 unlock_type: balance_unlock_type,
@@ -3288,6 +3344,9 @@ fn build_settlement_tx<S: WatchtowerStore>(
                 .output_data(Bytes::default())
                 .witness(witness_for_commitment_cell.pack())
                 .build();
+            if !two_parties_all_settled {
+                validate_non_terminal_settlement_tx(&cell_output, &[], &template_tx)?;
+            }
             return build_signed_settlement_tx(
                 events,
                 store,
@@ -3396,6 +3455,9 @@ fn build_settlement_tx<S: WatchtowerStore>(
                     vec![new_commitment_output, adjusted_settlement_output]
                 };
                 let tx = tx_builder.set_outputs(outputs).build();
+                if !two_parties_all_settled {
+                    validate_non_terminal_settlement_tx(&cell_output, &[], &tx)?;
+                }
                 return build_signed_settlement_tx(
                     events,
                     store,
@@ -3574,6 +3636,13 @@ fn build_settlement_tx<S: WatchtowerStore>(
                 .output_data(settlement_output_data)
                 .witness(witness_for_commitment_cell.pack())
                 .build();
+            if !two_parties_all_settled {
+                validate_non_terminal_settlement_tx(
+                    &cell_output,
+                    output_data.as_bytes(),
+                    &template_tx,
+                )?;
+            }
             return build_signed_settlement_tx(
                 events,
                 store,
@@ -3714,6 +3783,13 @@ fn build_settlement_tx<S: WatchtowerStore>(
                         .set_outputs(outputs)
                         .set_outputs_data(outputs_data)
                         .build();
+                    if !two_parties_all_settled {
+                        validate_non_terminal_settlement_tx(
+                            &cell_output,
+                            output_data.as_bytes(),
+                            &tx,
+                        )?;
+                    }
                     return build_signed_settlement_tx(
                         events,
                         store,

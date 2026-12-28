@@ -16,6 +16,8 @@ struct TestWatchtowerStore {
     settlements: Mutex<Vec<(Hash256, TLCId, OnChainTlcSettlement)>>,
     preimages: Mutex<Vec<(NodeId, Hash256, Hash256)>>,
     registered_features: Mutex<Vec<ChannelFeatures>>,
+    signers:
+        Mutex<std::collections::HashMap<(NodeId, Hash256), fiber_types::WatchtowerSignerState>>,
 }
 
 impl TestWatchtowerStore {
@@ -107,27 +109,40 @@ impl WatchtowerStore for TestWatchtowerStore {
 
     fn get_watchtower_signer(
         &self,
-        _node_id: &NodeId,
-        _channel_id: &Hash256,
+        node_id: &NodeId,
+        channel_id: &Hash256,
     ) -> fiber_types::WatchtowerSignerState {
-        fiber_types::WatchtowerSignerState::Internal
+        self.signers
+            .lock()
+            .expect("lock poisoned")
+            .get(&(node_id.clone(), *channel_id))
+            .cloned()
+            .unwrap_or(fiber_types::WatchtowerSignerState::Internal)
     }
 
     fn put_watchtower_signer(
         &self,
-        _node_id: &NodeId,
-        _channel_id: &Hash256,
-        _state: fiber_types::WatchtowerSignerState,
+        node_id: &NodeId,
+        channel_id: &Hash256,
+        state: fiber_types::WatchtowerSignerState,
     ) {
+        self.signers
+            .lock()
+            .expect("lock poisoned")
+            .insert((node_id.clone(), *channel_id), state);
     }
 
     fn update_watchtower_signer<R, E>(
         &self,
-        _node_id: &NodeId,
-        _channel_id: &Hash256,
+        node_id: &NodeId,
+        channel_id: &Hash256,
         update: impl FnOnce(&mut fiber_types::WatchtowerSignerState) -> Result<R, E>,
     ) -> Result<R, E> {
-        update(&mut fiber_types::WatchtowerSignerState::Internal)
+        let mut signers = self.signers.lock().expect("lock poisoned");
+        let entry = signers
+            .entry((node_id.clone(), *channel_id))
+            .or_insert(fiber_types::WatchtowerSignerState::Internal);
+        update(entry)
     }
 
     fn insert_onchain_tlc_settlement(
@@ -2120,9 +2135,12 @@ fn test_wt02_reconcile_combined_terminal_witness_balance_before_htlc() {
     );
 
     let channel_id = Hash256::from([9u8; 32]);
+    let raw_witness = tx.witnesses().get(0).unwrap().raw_data();
+    let sw = SettlementWitness::build_from_witness(&raw_witness[XUDT_COMPATIBLE_WITNESS.len()..])
+        .expect("valid settlement witness");
     let remaining = reconcile_settlement_witness(
         &tx.data(),
-        0,
+        &sw,
         &channel_id,
         &store,
         &NodeId::local(),
@@ -2182,9 +2200,12 @@ fn test_wt02_reconcile_combined_terminal_witness_htlc_before_balance() {
     );
 
     let channel_id = Hash256::from([10u8; 32]);
+    let raw_witness = tx.witnesses().get(0).unwrap().raw_data();
+    let sw = SettlementWitness::build_from_witness(&raw_witness[XUDT_COMPATIBLE_WITNESS.len()..])
+        .expect("valid settlement witness");
     let remaining = reconcile_settlement_witness(
         &tx.data(),
-        0,
+        &sw,
         &channel_id,
         &store,
         &NodeId::local(),
@@ -2380,102 +2401,14 @@ fn test_build_settlement_tx_prioritizes_preimage_over_timeout_for_local_signer()
 #[tokio::test]
 async fn reconcile_watchtower_held_cells_releases_reorged_tx_but_keeps_active_ones() {
     use std::collections::HashMap;
-
-    use ckb_jsonrpc_types::{
-        BlockNumber, CellWithStatus, HeaderView, JsonBytes, OutPoint as JsonOutPoint,
-        OutputsValidator, Status, Timestamp, Transaction as JsonTransaction,
-        TransactionWithStatusResponse, TxStatus, Uint32,
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
     };
-    use ckb_sdk::rpc::ckb_indexer::{Cell, Order, Pagination, SearchKey, Tx};
+
     use ckb_sdk::traits::{CellCollector, CellCollectorError, CellQueryOptions, LiveCell};
-    use ckb_sdk::RpcError;
-    use ckb_types::H256;
-
-    struct StatusChain {
-        statuses: HashMap<H256, Result<Option<Status>, String>>,
-    }
-
-    #[async_trait::async_trait]
-    impl WatchtowerChain for StatusChain {
-        fn cell_collector(&self) -> Box<dyn CellCollector + Send> {
-            Box::new(new_default_cell_collector("http://127.0.0.1:8114"))
-        }
-
-        async fn get_transaction(
-            &self,
-            hash: H256,
-        ) -> Result<Option<TransactionWithStatusResponse>, RpcError> {
-            match self.statuses.get(&hash) {
-                Some(Ok(Some(status))) => Ok(Some(TransactionWithStatusResponse {
-                    transaction: None,
-                    tx_status: TxStatus {
-                        status: status.clone(),
-                        block_hash: None,
-                        block_number: None,
-                        tx_index: None,
-                        reason: None,
-                    },
-                    cycles: None,
-                    time_added_to_pool: None,
-                    fee: None,
-                    min_replace_fee: None,
-                })),
-                Some(Ok(None)) | None => Ok(None),
-                Some(Err(msg)) => Err(RpcError::Other(anyhow::anyhow!("{msg}"))),
-            }
-        }
-
-        async fn get_tip_header(&self) -> Result<HeaderView, RpcError> {
-            unimplemented!()
-        }
-
-        async fn get_header_by_number(
-            &self,
-            _number: BlockNumber,
-        ) -> Result<Option<HeaderView>, RpcError> {
-            unimplemented!()
-        }
-
-        async fn get_block_median_time(&self, _hash: H256) -> Result<Option<Timestamp>, RpcError> {
-            unimplemented!()
-        }
-
-        async fn get_live_cell(
-            &self,
-            _outpoint: JsonOutPoint,
-            _with_data: bool,
-        ) -> Result<CellWithStatus, RpcError> {
-            unimplemented!()
-        }
-
-        async fn get_cells(
-            &self,
-            _key: SearchKey,
-            _order: Order,
-            _limit: Uint32,
-            _after: Option<JsonBytes>,
-        ) -> Result<Pagination<Cell>, RpcError> {
-            unimplemented!()
-        }
-
-        async fn get_transactions(
-            &self,
-            _key: SearchKey,
-            _order: Order,
-            _limit: Uint32,
-            _after: Option<JsonBytes>,
-        ) -> Result<Pagination<Tx>, RpcError> {
-            unimplemented!()
-        }
-
-        async fn send_transaction(
-            &self,
-            _tx: JsonTransaction,
-            _outputs_validator: Option<OutputsValidator>,
-        ) -> Result<H256, RpcError> {
-            unimplemented!()
-        }
-    }
 
     #[derive(Clone, Default)]
     struct RecordingCollector(Vec<OutPoint>);
@@ -2522,17 +2455,91 @@ async fn reconcile_watchtower_held_cells_releases_reorged_tx_but_keeps_active_on
     crate::ckb::held_cells::hold_for_watchtower_tx(tx_committed, [c_committed.clone()], now_ms);
     crate::ckb::held_cells::hold_for_watchtower_tx(tx_rpc_err, [c_err.clone()], now_ms);
 
-    let chain = StatusChain {
-        statuses: HashMap::from([
-            (tx_reorged_unknown.into(), Ok(Some(Status::Unknown))),
-            (tx_reorged_none.into(), Ok(None)),
-            (tx_pending.into(), Ok(Some(Status::Pending))),
-            (tx_committed.into(), Ok(Some(Status::Committed))),
-            (tx_rpc_err.into(), Err("transient rpc timeout".to_string())),
-        ]),
-    };
+    let statuses: HashMap<String, Option<&'static str>> = HashMap::from([
+        (format!("{tx_reorged_unknown:#x}"), Some("unknown")),
+        (format!("{tx_reorged_none:#x}"), None),
+        (format!("{tx_pending:#x}"), Some("pending")),
+        (format!("{tx_committed:#x}"), Some("committed")),
+    ]);
+    let err_hash = format!("{tx_rpc_err:#x}");
 
-    reconcile_watchtower_held_cells(&chain, now_ms).await;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local rpc stub");
+    let addr = listener.local_addr().expect("local addr");
+    listener.set_nonblocking(true).expect("set nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+                    let id = parsed.get("id").cloned().unwrap_or(serde_json::json!(1));
+                    let tx_hash = parsed
+                        .get("params")
+                        .and_then(|p| p.get(0))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let resp_body = if tx_hash == err_hash {
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": "transient rpc timeout" }
+                        })
+                        .to_string()
+                    } else if let Some(Some(status)) = statuses.get(tx_hash) {
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "transaction": null,
+                                "tx_status": {
+                                    "status": status,
+                                    "block_hash": null,
+                                    "block_number": null,
+                                    "tx_index": null,
+                                    "reason": null
+                                },
+                                "cycles": null,
+                                "time_added_to_pool": null,
+                                "fee": null,
+                                "min_replace_fee": null
+                            }
+                        })
+                        .to_string()
+                    } else {
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": null
+                        })
+                        .to_string()
+                    };
+                    let http_resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(http_resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let ckb_client = CkbRpcClient::new(&format!("http://{addr}"));
+    reconcile_watchtower_held_cells(&ckb_client, now_ms);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
 
     let mut collector = RecordingCollector::default();
     crate::ckb::held_cells::lock_held(&mut collector, now_ms).unwrap();
@@ -2561,4 +2568,340 @@ async fn reconcile_watchtower_held_cells_releases_reorged_tx_but_keeps_active_on
     crate::ckb::held_cells::release_for_watchtower_tx(tx_pending);
     crate::ckb::held_cells::release_for_watchtower_tx(tx_committed);
     crate::ckb::held_cells::release_for_watchtower_tx(tx_rpc_err);
+}
+
+#[test]
+fn test_build_settlement_tx_terminal_sweep_when_other_settled_and_only_expired_counterparty_htlcs_remain(
+) {
+    use crate::ckb::settlement::{classify_settlement_transition, SettlementTransition};
+    use crate::fiber::onchain_tlc_reconcile::tracked_settlement_tlcs;
+    use crate::fiber::types::HashAlgorithm;
+    use fiber_types::SettlementTlc;
+
+    let local_settlement_key = Privkey::from(&[21u8; 32]);
+    let remote_settlement_key = Privkey::from(&[22u8; 32]).pubkey();
+    let payment_hash = Hash256::from([0x31u8; 32]);
+
+    // Counterparty-offered HTLC (Received from our perspective when for_remote=true):
+    // expired, no preimage known, amount 50 CKB (< 99 CKB CommitmentLock occupied capacity).
+    let settlement_data = SettlementData {
+        local_amount: 100_000_000_000,
+        remote_amount: 50_000_000_000,
+        tlcs: vec![SettlementTlc {
+            tlc_id: TLCId::Received(0),
+            payment_amount: 5_000_000_000,
+            payment_hash,
+            hash_algorithm: HashAlgorithm::CkbHash,
+            expiry: 1_000,
+            local_key: Some(local_settlement_key.clone()),
+            local_key_pubkey: None,
+            local_key_commitment_number: None,
+            remote_key: remote_settlement_key,
+        }],
+    };
+    let channel_data = ChannelData {
+        channel_id: Hash256::from([29u8; 32]),
+        funding_udt_type_script: None,
+        local_settlement_key: Some(local_settlement_key),
+        local_settlement_key_pubkey: None,
+        remote_settlement_key,
+        local_funding_pubkey: Privkey::from(&[23u8; 32]).pubkey(),
+        remote_funding_pubkey: Privkey::from(&[24u8; 32]).pubkey(),
+        remote_settlement_data: settlement_data.clone(),
+        pending_remote_settlement_data: settlement_data.clone(),
+        local_settlement_data: settlement_data.clone(),
+        revocation_data: None,
+        channel_features: ChannelFeatures::V2,
+    };
+
+    // Previous settlement tx was remote settling their own balance (unlock_type 0xFE),
+    // leaving remote slot zeroed ([0; 20], 0), our balance 1000 CKB, and the 50 CKB expired HTLC.
+    let initial_witness_body = settlement_data_to_witness(
+        &settlement_data,
+        true,
+        channel_data.local_settlement_pubkey(),
+        channel_data.remote_settlement_key,
+    );
+    let mut prev_sw =
+        SettlementWitness::build_from_witness(&[&[0x01], initial_witness_body.as_slice()].concat())
+            .expect("valid initial settlement witness");
+    prev_sw.unlocks.push(Unlock {
+        unlock_type: 0xFE,
+        with_preimage: false,
+        signature: [0u8; 65],
+        preimage: None,
+    });
+    let mut current_sw = prev_sw.clone();
+    assert!(current_sw.update());
+
+    let since = Since::new(
+        SinceType::EpochNumberWithFraction,
+        EpochNumberWithFraction::new(3, 0, 1).full_value(),
+        true,
+    )
+    .value();
+    let mut args =
+        ckb_hash::blake2b_256(channel_data_x_only_aggregated_pubkey(&channel_data, false))[..20]
+            .to_vec();
+    args.extend_from_slice(&since.to_le_bytes());
+    args.extend_from_slice(&1u64.to_be_bytes());
+    args.extend_from_slice(&blake160(&current_sw.to_witness()).0);
+    args.push(1);
+    args.push(ChannelFeatures::V2.bits());
+    let commitment_lock = get_script_by_contract(Contract::CommitmentLock, &args);
+    let commitment_output = CellOutput::new_builder()
+        .capacity(105_000_000_000u64) // 1000 CKB our balance + 50 CKB expired HTLC
+        .lock(commitment_lock)
+        .build();
+    let commitment_cell = Cell {
+        output: commitment_output.clone().into(),
+        output_data: Some(ckb_jsonrpc_types::JsonBytes::from_vec(vec![])),
+        out_point: OutPoint::new(Byte32::from([28u8; 32]), 0).into(),
+        block_number: 2u64.into(),
+        tx_index: 1u32.into(),
+    };
+
+    let signer = LocalSigner::new(SecretKey::from_slice(&[27u8; 32]).unwrap());
+    let mut collector = SettlementFeeCollector(ckb_sdk::traits::LiveCell {
+        output: CellOutput::new_builder()
+            .capacity(200_000_000_000u64)
+            .lock(get_script_by_contract(
+                Contract::Secp256k1Lock,
+                signer.pubkey_hash(),
+            ))
+            .build(),
+        output_data: Default::default(),
+        out_point: OutPoint::new(Byte32::from([27u8; 32]), 0),
+        block_number: 1,
+        tx_index: 1,
+    });
+    let store = TestWatchtowerStore::default();
+    store
+        .channels
+        .lock()
+        .unwrap()
+        .push((NodeId::local(), channel_data.clone()));
+    let tracked = tracked_settlement_tlcs(&settlement_data, true, ChannelFeatures::V2);
+
+    let tx = build_settlement_tx(
+        &Default::default(),
+        commitment_cell,
+        EpochNumberWithFraction::new(10, 0, 1),
+        EpochNumberWithFraction::new(13, 0, 1),
+        3_000, // HTLC expired, no preimage
+        &NodeId::local(),
+        true,
+        channel_data,
+        &settlement_data,
+        Some(prev_sw),
+        &tracked,
+        &signer,
+        &mut collector,
+        &store,
+    )
+    .expect("build terminal sweep settlement")
+    .expect("must produce terminal sweep tx");
+
+    assert_eq!(
+        tx.outputs().len(),
+        1,
+        "terminal sweep must emit 1 output instead of an under-capacity CommitmentLock output[0]"
+    );
+    let output0 = tx.outputs().get(0).unwrap();
+    let cap0: u64 = output0.capacity().unpack();
+    let occ0 = output0
+        .occupied_capacity(Capacity::bytes(0).unwrap())
+        .unwrap()
+        .as_u64();
+    assert!(cap0 >= occ0, "output[0] capacity {cap0} < occupied {occ0}");
+    assert!(matches!(
+        classify_settlement_transition(&commitment_output, &[], &tx.data(), 0),
+        SettlementTransition::Terminal { .. }
+    ));
+}
+
+#[test]
+fn test_build_settlement_tx_external_signer_does_not_orphan_claimable_htlc_when_other_settled() {
+    use crate::ckb::settlement::{classify_settlement_transition, SettlementTransition};
+    use crate::fiber::onchain_tlc_reconcile::tracked_settlement_tlcs;
+    use crate::fiber::types::HashAlgorithm;
+    use fiber_types::SettlementTlc;
+
+    let local_settlement_pubkey = Privkey::from(&[31u8; 32]).pubkey();
+    let remote_settlement_key = Privkey::from(&[32u8; 32]).pubkey();
+    let payment_hash = Hash256::from([0x41u8; 32]);
+
+    // External signer channel: our balance is 2000 CKB (>= EXTERNAL_SELF_FUNDABLE_CKB_MIN_CAPACITY),
+    // and we also have an expired our-offered HTLC (1000 CKB) claimable by timeout.
+    // Counterparty already settled (other_slot == [0; 20]).
+    let settlement_data = SettlementData {
+        local_amount: 200_000_000_000,
+        remote_amount: 50_000_000_000,
+        tlcs: vec![SettlementTlc {
+            tlc_id: TLCId::Offered(0),
+            payment_amount: 100_000_000_000,
+            payment_hash,
+            hash_algorithm: HashAlgorithm::CkbHash,
+            expiry: 1_000,
+            local_key: None,
+            local_key_pubkey: Some(local_settlement_pubkey),
+            local_key_commitment_number: Some(0),
+            remote_key: remote_settlement_key,
+        }],
+    };
+    let channel_data = ChannelData {
+        channel_id: Hash256::from([39u8; 32]),
+        funding_udt_type_script: None,
+        local_settlement_key: None,
+        local_settlement_key_pubkey: Some(local_settlement_pubkey),
+        remote_settlement_key,
+        local_funding_pubkey: Privkey::from(&[33u8; 32]).pubkey(),
+        remote_funding_pubkey: Privkey::from(&[34u8; 32]).pubkey(),
+        remote_settlement_data: settlement_data.clone(),
+        pending_remote_settlement_data: settlement_data.clone(),
+        local_settlement_data: settlement_data.clone(),
+        revocation_data: None,
+        channel_features: ChannelFeatures::V2,
+    };
+
+    let initial_witness_body = settlement_data_to_witness(
+        &settlement_data,
+        true,
+        channel_data.local_settlement_pubkey(),
+        channel_data.remote_settlement_key,
+    );
+    let mut prev_sw =
+        SettlementWitness::build_from_witness(&[&[0x01], initial_witness_body.as_slice()].concat())
+            .expect("valid initial settlement witness");
+    prev_sw.unlocks.push(Unlock {
+        unlock_type: 0xFE,
+        with_preimage: false,
+        signature: [0u8; 65],
+        preimage: None,
+    });
+    let mut current_sw = prev_sw.clone();
+    assert!(current_sw.update());
+
+    let since = Since::new(
+        SinceType::EpochNumberWithFraction,
+        EpochNumberWithFraction::new(3, 0, 1).full_value(),
+        true,
+    )
+    .value();
+    let mut args =
+        ckb_hash::blake2b_256(channel_data_x_only_aggregated_pubkey(&channel_data, false))[..20]
+            .to_vec();
+    args.extend_from_slice(&since.to_le_bytes());
+    args.extend_from_slice(&1u64.to_be_bytes());
+    args.extend_from_slice(&blake160(&current_sw.to_witness()).0);
+    args.push(1);
+    args.push(ChannelFeatures::V2.bits());
+    let commitment_lock = get_script_by_contract(Contract::CommitmentLock, &args);
+    let commitment_output = CellOutput::new_builder()
+        .capacity(300_000_000_000u64) // 2000 CKB balance + 1000 CKB HTLC
+        .lock(commitment_lock)
+        .build();
+    let commitment_cell = Cell {
+        output: commitment_output.clone().into(),
+        output_data: Some(ckb_jsonrpc_types::JsonBytes::from_vec(vec![])),
+        out_point: OutPoint::new(Byte32::from([38u8; 32]), 0).into(),
+        block_number: 2u64.into(),
+        tx_index: 1u32.into(),
+    };
+
+    let signer = LocalSigner::new(SecretKey::from_slice(&[37u8; 32]).unwrap());
+    let mut collector = SettlementFeeCollector(ckb_sdk::traits::LiveCell {
+        output: CellOutput::new_builder()
+            .capacity(200_000_000_000u64)
+            .lock(get_script_by_contract(
+                Contract::Secp256k1Lock,
+                signer.pubkey_hash(),
+            ))
+            .build(),
+        output_data: Default::default(),
+        out_point: OutPoint::new(Byte32::from([37u8; 32]), 0),
+        block_number: 1,
+        tx_index: 1,
+    });
+    let store = TestWatchtowerStore::default();
+    store
+        .channels
+        .lock()
+        .unwrap()
+        .push((NodeId::local(), channel_data.clone()));
+    store.put_watchtower_signer(
+        &NodeId::local(),
+        &channel_data.channel_id,
+        fiber_types::WatchtowerSignerState::External(Default::default()),
+    );
+    let tracked = tracked_settlement_tlcs(&settlement_data, true, ChannelFeatures::V2);
+
+    // External signer queues a pending signing request and returns Ok(None).
+    let res = build_settlement_tx(
+        &Default::default(),
+        commitment_cell,
+        EpochNumberWithFraction::new(10, 0, 1),
+        EpochNumberWithFraction::new(13, 0, 1),
+        3_000,
+        &NodeId::local(),
+        true,
+        channel_data.clone(),
+        &settlement_data,
+        Some(prev_sw),
+        &tracked,
+        &signer,
+        &mut collector,
+        &store,
+    )
+    .expect("build external settlement request");
+    assert!(res.is_none());
+
+    let fiber_types::WatchtowerSignerState::External(ext) =
+        store.get_watchtower_signer(&NodeId::local(), &channel_data.channel_id)
+    else {
+        panic!("expected external signer state");
+    };
+    assert_eq!(ext.pending_requests.len(), 1);
+    let req = ext.pending_requests.values().next().unwrap();
+    let raw_witness = req
+        .content
+        .transaction
+        .witnesses()
+        .get(0)
+        .unwrap()
+        .raw_data();
+    let parsed =
+        SettlementWitness::build_from_witness(&raw_witness[XUDT_COMPATIBLE_WITNESS.len()..])
+            .expect("valid settlement witness");
+    assert_eq!(
+        parsed.unlocks[0].unlock_type, 0,
+        "must claim HTLC 0 first instead of issuing a terminal balance sweep that orphans the HTLC"
+    );
+    assert!(matches!(
+        classify_settlement_transition(&commitment_output, &[], &req.content.transaction, 0),
+        SettlementTransition::Successor { .. }
+    ));
+}
+
+#[test]
+fn test_unlock_debug_redacts_preimage_and_signature() {
+    let unlock = Unlock {
+        unlock_type: 0,
+        with_preimage: true,
+        signature: [0xcd; 65],
+        preimage: Some(Hash256::from([0xab; 32])),
+    };
+    let formatted = format!("{unlock:?}");
+    assert!(
+        !formatted.contains("abababab"),
+        "Unlock Debug output must not leak hex preimage: {formatted}"
+    );
+    assert!(
+        !formatted.contains("205, 205"),
+        "Unlock Debug output must not leak raw signature bytes: {formatted}"
+    );
+    assert!(
+        formatted.contains("[REDACTED]"),
+        "Unlock Debug output should indicate redaction: {formatted}"
+    );
 }

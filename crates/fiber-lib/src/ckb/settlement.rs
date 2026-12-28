@@ -168,12 +168,23 @@ impl Htlc {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Unlock {
     pub(crate) unlock_type: u8,
     pub(crate) with_preimage: bool,
     pub(crate) signature: [u8; 65],
     pub(crate) preimage: Option<Hash256>,
+}
+
+impl std::fmt::Debug for Unlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Unlock")
+            .field("unlock_type", &self.unlock_type)
+            .field("with_preimage", &self.with_preimage)
+            .field("signature", &"[REDACTED]")
+            .field("preimage", &self.preimage.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl Unlock {
