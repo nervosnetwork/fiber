@@ -9,7 +9,7 @@ use fiber_types::{
     PersistedJitReservation, PersistedJitSponsoredOpen, Pubkey,
 };
 
-use super::config::JitChannelConfig;
+use super::config::{JitChannelConfig, DEFAULT_JIT_MAX_INFLIGHT_OPENS_PER_IP};
 use super::types::{
     JitChannelRegister, OpenChannelV2, JIT_REGISTER_FLAG_RECEIVER_PAYS_OPEN_FEE,
     JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE,
@@ -614,10 +614,7 @@ impl JitSession {
     }
 
     pub(crate) fn effective_ip_open_limit(&self, bucket: IpBucket) -> usize {
-        let configured = self.config.max_inflight_opens_per_ip;
-        if configured == 0 {
-            return 0;
-        }
+        let configured = DEFAULT_JIT_MAX_INFLIGHT_OPENS_PER_IP;
         match bucket {
             IpBucket::Unknown => configured.min(MAX_UNKNOWN_IP_INFLIGHT_OPENS),
             IpBucket::V4(_) | IpBucket::V6Prefix(_) => configured,

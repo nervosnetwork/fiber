@@ -722,12 +722,6 @@ impl FiberConfig {
             if self.jit_max_inflight_opens() == 0 {
                 return Err("jit.max_inflight_opens must be > 0".to_string());
             }
-            if self.jit_max_inflight_opens_per_ip() == 0 {
-                return Err("jit.max_inflight_opens_per_ip must be > 0".to_string());
-            }
-            if self.jit_funding_timeout_seconds() == 0 {
-                return Err("jit.funding_timeout_seconds must be > 0".to_string());
-            }
             if self.jit_max_funding() > u128::from(u64::MAX) {
                 return Err("jit.max_funding must fit in u64".to_string());
             }
@@ -787,9 +781,6 @@ impl FiberConfig {
                     self.jit_max_funding(),
                     min_max_funding
                 ));
-            }
-            if self.jit_preimage_timeout_seconds() == 0 {
-                return Err("jit.preimage_timeout_seconds must be > 0".to_string());
             }
         }
         Ok(())
@@ -854,12 +845,6 @@ impl FiberConfig {
         self.jit.sponsor_max_total_ckb
     }
 
-    pub fn jit_funding_timeout_seconds(&self) -> u64 {
-        self.jit
-            .funding_timeout_seconds
-            .unwrap_or(DEFAULT_JIT_FUNDING_TIMEOUT_SECONDS)
-    }
-
     pub fn jit_open_failure_cooldown_seconds(&self) -> u64 {
         self.jit
             .open_failure_cooldown_seconds
@@ -868,18 +853,6 @@ impl FiberConfig {
 
     pub fn jit_self_funded_reserve(&self) -> bool {
         self.jit.self_funded_reserve.unwrap_or(false)
-    }
-
-    pub fn jit_preimage_timeout_seconds(&self) -> u64 {
-        self.jit
-            .preimage_timeout_seconds
-            .unwrap_or(DEFAULT_JIT_PREIMAGE_TIMEOUT_SECONDS)
-    }
-
-    pub fn jit_max_inflight_opens_per_ip(&self) -> usize {
-        self.jit
-            .max_inflight_opens_per_ip
-            .unwrap_or(DEFAULT_JIT_MAX_INFLIGHT_OPENS_PER_IP)
     }
 
     /// Receiver CKB cap advertised in `JitChannelRegister`. `None` refuses CKB JIT opens.
@@ -923,11 +896,8 @@ impl FiberConfig {
             sponsor_receiver_reserve: self.jit_sponsor_receiver_reserve(),
             sponsor_allowed_peers: self.jit_sponsor_allowed_peers(),
             sponsor_max_total_ckb: self.jit_sponsor_max_total_ckb(),
-            funding_timeout_seconds: self.jit_funding_timeout_seconds(),
             open_failure_cooldown_seconds: self.jit_open_failure_cooldown_seconds(),
             self_funded_reserve: self.jit_self_funded_reserve(),
-            preimage_timeout_seconds: self.jit_preimage_timeout_seconds(),
-            max_inflight_opens_per_ip: self.jit_max_inflight_opens_per_ip(),
         }
     }
 
@@ -1059,16 +1029,10 @@ pub struct JitConfig {
     pub sponsor_allowed_peers: Option<Vec<String>>,
     /// Maximum cumulative CKB shannons committed to sponsored receiver reserves.
     pub sponsor_max_total_ckb: Option<u64>,
-    /// Funding negotiation timeout for JIT channel opens, in seconds.
-    pub funding_timeout_seconds: Option<u64>,
     /// Base cooldown after a failed or aborted JIT channel open for the same peer, in seconds.
     pub open_failure_cooldown_seconds: Option<u64>,
     /// Enable permissionless preimage-first JIT opens where the receiver's first CKB payment funds its own refundable reserve.
     pub self_funded_reserve: Option<bool>,
-    /// Timeout in seconds to wait for a pre-broadcast JIT receiver to fulfill with the payment preimage.
-    pub preimage_timeout_seconds: Option<u64>,
-    /// Maximum concurrent in-flight JIT opens allowed per peer IP address.
-    pub max_inflight_opens_per_ip: Option<usize>,
     /// Per-UDT JIT policies referencing `ckb.udt_whitelist` entries by name.
     pub udts: Vec<JitUdtConfig>,
 }
@@ -1232,11 +1196,8 @@ pub struct JitChannelConfig {
     pub sponsor_receiver_reserve: bool,
     pub sponsor_allowed_peers: Option<HashSet<Pubkey>>,
     pub sponsor_max_total_ckb: Option<u64>,
-    pub funding_timeout_seconds: u64,
     pub open_failure_cooldown_seconds: u64,
     pub self_funded_reserve: bool,
-    pub preimage_timeout_seconds: u64,
-    pub max_inflight_opens_per_ip: usize,
 }
 
 impl JitChannelConfig {

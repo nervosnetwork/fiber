@@ -691,7 +691,6 @@ fn enqueue_caps_and_ip_bucket_pre_broadcast_accounting() {
     use std::net::{IpAddr, Ipv6Addr};
 
     let config = JitChannelConfig {
-        max_inflight_opens_per_ip: 4,
         open_failure_cooldown_seconds: 30,
         ..JitChannelConfig::default()
     };
@@ -736,7 +735,10 @@ fn enqueue_caps_and_ip_bucket_pre_broadcast_accounting() {
     assert_eq!(v6_a, v6_b);
     let unknown = IpBucket::from_opt(None);
     assert_eq!(session.effective_ip_open_limit(unknown), 2);
-    assert_eq!(session.effective_ip_open_limit(v6_a), 4);
+    assert_eq!(
+        session.effective_ip_open_limit(v6_a),
+        crate::fiber::config::DEFAULT_JIT_MAX_INFLIGHT_OPENS_PER_IP
+    );
 
     // Pre-broadcast channel keeps slot & IP accounting after take_funded_payment.
     let pb_peer = gen_rand_fiber_public_key();

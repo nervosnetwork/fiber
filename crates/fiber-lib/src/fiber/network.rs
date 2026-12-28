@@ -63,6 +63,7 @@ use super::channel::{
     DEFAULT_MAX_TLC_VALUE_IN_FLIGHT, PEER_CHANNEL_RESPONSE_TIMEOUT,
 };
 use super::channel_signer::{ChannelSigner, SubmitChannelSignatureCommand};
+use super::config::{DEFAULT_JIT_FUNDING_TIMEOUT_SECONDS, DEFAULT_JIT_PREIMAGE_TIMEOUT_SECONDS};
 use super::gossip::{
     get_latest_startup_broadcast_message_cursor, GossipActorMessage, GossipMessageStore,
     GossipMessageUpdates,
@@ -7422,7 +7423,7 @@ where
                 PEER_CHANNEL_RESPONSE_TIMEOUT
             ) {
                 Ok(Ok(())) => {
-                    let timeout_secs = state.jit.config().preimage_timeout_seconds;
+                    let timeout_secs = DEFAULT_JIT_PREIMAGE_TIMEOUT_SECONDS;
                     debug!(
                         channel_id = ?channel_id,
                         payment_hash = ?payment_hash,
@@ -10404,7 +10405,7 @@ where
         if is_jit_open {
             ephemeral_config.funding_timeout_seconds = ephemeral_config
                 .funding_timeout_seconds
-                .min(self.jit.config().funding_timeout_seconds);
+                .min(DEFAULT_JIT_FUNDING_TIMEOUT_SECONDS);
             ephemeral_config.jit_setup_phase_timeouts = true;
             if !channel_actor_state.is_acceptor && channel_actor_state.to_remote_amount == 0 {
                 ephemeral_config.require_zero_remote_funding = true;
@@ -14271,7 +14272,7 @@ where
         let jit_timeout = Some(
             self.channel_ephemeral_config
                 .funding_timeout_seconds
-                .min(self.jit.config().funding_timeout_seconds),
+                .min(DEFAULT_JIT_FUNDING_TIMEOUT_SECONDS),
         );
         let pre_broadcast_jit = pre_broadcast_reserve_ckb.is_some();
         let sponsor_remote_reserve_max_ckb = if let Some(reserve_ckb) = pre_broadcast_reserve_ckb {

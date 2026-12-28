@@ -3326,7 +3326,6 @@ async fn test_jit_open_failure_triggers_per_peer_cooldown_and_caps_timeout() {
             .build(),
     )
     .await;
-    assert_eq!(lsp.fiber_config.jit_funding_timeout_seconds(), 180);
 
     let mut payer = NetworkNode::new_with_node_name("jit-cooldown-payer").await;
     let (middleware, fund_calls) = ZeroBalanceWalletMiddleware::new();
@@ -3473,7 +3472,6 @@ async fn test_jit_restore_rehydrates_sponsor_cap_and_timeout() {
                 config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
                 config.jit.open_fee = Some(0);
                 config.jit.sponsor_receiver_reserve = Some(true);
-                config.jit.funding_timeout_seconds = Some(120);
                 config.tlc_min_value = Some(500);
             })
             .build(),
@@ -4265,8 +4263,6 @@ async fn test_jit_self_funded_reserve_open_without_allowlist_and_exact_accountin
                 config.jit.open_fee = Some(open_fee);
                 config.jit.min_amount = Some(min_amount);
                 config.jit.self_funded_reserve = Some(true);
-                config.jit.preimage_timeout_seconds = Some(15);
-                config.jit.max_inflight_opens_per_ip = Some(2);
                 config.tlc_min_value = Some(500);
             })
             .build(),
@@ -4379,7 +4375,6 @@ async fn test_jit_self_funded_reserve_aborts_without_broadcast_on_preimage_refus
                 config.jit.open_fee = Some(open_fee);
                 config.jit.min_amount = Some(min_amount);
                 config.jit.self_funded_reserve = Some(true);
-                config.jit.preimage_timeout_seconds = Some(15);
                 config.jit.open_failure_cooldown_seconds = Some(30);
                 config.tlc_min_value = Some(500);
             })
@@ -4869,8 +4864,6 @@ async fn test_jit_self_funded_receiver_recovers_confirmation_after_restart_witho
                 config.jit.open_fee = Some(open_fee);
                 config.jit.min_amount = Some(min_amount);
                 config.jit.self_funded_reserve = Some(true);
-                config.jit.preimage_timeout_seconds = Some(15);
-                config.jit.max_inflight_opens_per_ip = Some(2);
                 config.tlc_min_value = Some(500);
             })
             .build(),
@@ -5037,8 +5030,6 @@ fn test_jit_config_validate_rejects_invalid_combinations() {
             open_fee: Some(1_000),
             min_amount: Some(reserve + 2_000),
             max_funding: Some(reserve * 3),
-            preimage_timeout_seconds: Some(15),
-            max_inflight_opens_per_ip: Some(2),
             ..Default::default()
         },
         tlc_min_value: Some(500),
@@ -5057,10 +5048,6 @@ fn test_jit_config_validate_rejects_invalid_combinations() {
     let mut conflict = base();
     conflict.jit.sponsor_receiver_reserve = Some(true);
     assert!(conflict.validate().is_err());
-
-    let mut zero_ip = base();
-    zero_ip.jit.max_inflight_opens_per_ip = Some(0);
-    assert!(zero_ip.validate().is_err());
 
     let mut huge_fee = base();
     huge_fee.jit.max_open_fee = Some(u128::from(u64::MAX) + 1);
@@ -5183,19 +5170,12 @@ fn test_jit_config_validate_rejects_new_audit_gaps() {
             open_fee: Some(1_000),
             min_amount: Some(reserve + 2_000),
             max_funding: Some(reserve * 3),
-            preimage_timeout_seconds: Some(15),
-            funding_timeout_seconds: Some(180),
-            max_inflight_opens_per_ip: Some(2),
             ..Default::default()
         },
         tlc_min_value: Some(500),
         ..Default::default()
     };
     assert!(base().validate().is_ok());
-
-    let mut zero_funding_timeout = base();
-    zero_funding_timeout.jit.funding_timeout_seconds = Some(0);
-    assert!(zero_funding_timeout.validate().is_err());
 
     let mut dead_self_funded = base();
     dead_self_funded.jit.min_amount = Some(reserve + 1_000_000);
@@ -5230,11 +5210,8 @@ fn test_jit_hosted_tenant_config_clears_jit_fields() {
             sponsor_receiver_reserve: Some(true),
             sponsor_allowed_peers: Some(vec!["deadbeef".to_string()]),
             sponsor_max_total_ckb: Some(5_000),
-            funding_timeout_seconds: Some(60),
             open_failure_cooldown_seconds: Some(10),
             self_funded_reserve: Some(true),
-            preimage_timeout_seconds: Some(15),
-            max_inflight_opens_per_ip: Some(2),
             udts: vec![jit_udt_cfg(
                 "JIT UDT A",
                 Some(10),

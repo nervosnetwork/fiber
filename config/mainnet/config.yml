@@ -36,14 +36,7 @@ fiber:
   #   max_funding: 100000000000
   #   inbound_cushion: 0
   #   max_inflight_opens: 8
-  #   max_inflight_opens_per_ip: 2
-  #   funding_timeout_seconds: 180
-  #   open_failure_cooldown_seconds: 30
   #   self_funded_reserve: false
-  #   preimage_timeout_seconds: 15
-  #   sponsor_receiver_reserve: false
-  #   sponsor_allowed_peers: []
-  #   sponsor_max_total_ckb: 100000000000
   #   ## Ensure `max_inbound_peers` is sized generously for expected concurrent JIT receivers.
   #   udts:
   #     - name: USDI

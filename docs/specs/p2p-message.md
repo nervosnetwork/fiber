@@ -135,9 +135,8 @@ open.
 
 Before our funding signature is sent, per-phase funding timeouts abort a
 stalled open: 30 seconds in `NegotiatingFunding` and 60 seconds in
-`CollaboratingFundingTx` / `SigningCommitment`, each capped by
-`jit_funding_timeout_seconds` (default 180 seconds) and
-`funding_timeout_seconds`. A receiver disconnect, an upstream
+`CollaboratingFundingTx` / `SigningCommitment`, each capped by the 180-second
+JIT funding timeout and `funding_timeout_seconds`. A receiver disconnect, an upstream
 TLC removal, or a failed open does the same: the channel is abandoned, the
 payment fails, and the in-flight slot is freed.
 
@@ -149,7 +148,7 @@ and its payment in place and fails only payments queued behind it.
 
 Removing the upstream TLC after the open can no longer be abandoned fails the
 payment immediately. The channel stays tracked, occupies one
-`jit_max_inflight_opens` slot, and blocks the next open to that receiver until
+`fiber.jit.max_inflight_opens` slot, and blocks the next open to that receiver until
 the channel is ready or the funding actor stops. When the channel becomes ready
 after that TLC is gone, the reservation is dropped. A later payment uses the
 ready channel when it can forward, and opens another channel when it cannot.
