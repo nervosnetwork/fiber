@@ -473,14 +473,8 @@ impl JitSession {
             .is_some_and(|map| !map.is_empty())
     }
 
-    pub(crate) fn registration(
-        &self,
-        peer: &Pubkey,
-        asset: &JitAsset,
-    ) -> Option<&JitRegistration> {
-        self.registrations
-            .get(peer)
-            .and_then(|map| map.get(asset))
+    pub(crate) fn registration(&self, peer: &Pubkey, asset: &JitAsset) -> Option<&JitRegistration> {
+        self.registrations.get(peer).and_then(|map| map.get(asset))
     }
 
     pub(crate) fn allows_zero_open_fee(&self, next: &Pubkey) -> bool {

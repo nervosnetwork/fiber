@@ -6488,7 +6488,9 @@ where
                 let receiver_pays_open_fee = udt_type_script.is_none()
                     && state.jit.peer_receiver_pays_open_fee(&next_node_id);
                 let meets_min_amount = match udt_type_script.as_ref() {
-                    None => amount_to_forward >= state.jit.config().min_amount.max(state.tlc_min_value),
+                    None => {
+                        amount_to_forward >= state.jit.config().min_amount.max(state.tlc_min_value)
+                    }
                     Some(script) => state
                         .jit
                         .config()
@@ -8822,10 +8824,7 @@ where
         } else {
             let mut any_registered = false;
             for register in pending_registers {
-                if self
-                    .fiber
-                    .apply_jit_channel_register(peer_pubkey, register)
-                {
+                if self.fiber.apply_jit_channel_register(peer_pubkey, register) {
                     any_registered = true;
                 }
             }
@@ -10425,24 +10424,27 @@ where
                     &channel_actor_state.funding_udt_type_script,
                 ) {
                     let local_reserved = local_reserved_cap.as_u64();
-                    let remaining_budget =
-                        match channel_actor_state.funding_udt_type_script.as_ref() {
-                            Some(script) => self
-                                .jit
-                                .config()
-                                .udt_policy(script)
-                                .map_or(0, |policy| policy.ckb_capacity)
-                                .saturating_sub(local_reserved),
-                            None => {
-                                let used_ckb = channel_actor_state.to_local_amount.saturating_add(
-                                    u128::from(channel_actor_state.local_reserved_ckb_amount),
-                                );
-                                u64::try_from(
-                                    self.jit.config().max_funding.saturating_sub(used_ckb),
-                                )
+                    let remaining_budget = match channel_actor_state
+                        .funding_udt_type_script
+                        .as_ref()
+                    {
+                        Some(script) => self
+                            .jit
+                            .config()
+                            .udt_policy(script)
+                            .map_or(0, |policy| policy.ckb_capacity)
+                            .saturating_sub(local_reserved),
+                        None => {
+                            let used_ckb =
+                                channel_actor_state
+                                    .to_local_amount
+                                    .saturating_add(u128::from(
+                                        channel_actor_state.local_reserved_ckb_amount,
+                                    ));
+                            u64::try_from(self.jit.config().max_funding.saturating_sub(used_ckb))
                                 .unwrap_or(u64::MAX)
-                            }
-                        };
+                        }
+                    };
                     let cap = remaining_budget.min(local_reserved);
                     if let Some(saved_cap) = self.jit.sponsored_channel_cap(&channel_id) {
                         ephemeral_config.sponsor_remote_reserve_max_ckb = Some(saved_cap.min(cap));
@@ -13918,7 +13920,10 @@ where
             return None;
         }
 
-        if self.jit.amount_exceeds_registration(&target, &asset, amount) {
+        if self
+            .jit
+            .amount_exceeds_registration(&target, &asset, amount)
+        {
             self.record_jit_rejection_probe_failure(&session);
             self.fail_jit_payment(payment_hash, "amount exceeds receiver JIT maximum")
                 .await;
@@ -14631,7 +14636,10 @@ where
                     return false;
                 }
             };
-            (open_fee, self.jit.config().min_amount.max(self.tlc_min_value))
+            (
+                open_fee,
+                self.jit.config().min_amount.max(self.tlc_min_value),
+            )
         };
         let mut register = register;
         register.open_fee = open_fee;

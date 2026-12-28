@@ -117,8 +117,7 @@ impl<S> InvoiceBackend<S> {
                 .into();
             let secio_kp = SecioKeyPair::from(kp);
             let keypair = (
-                PublicKey::from_slice(secio_kp.public_key().inner_ref())
-                    .expect("valid public key"),
+                PublicKey::from_slice(secio_kp.public_key().inner_ref()).expect("valid public key"),
                 private_key.into(),
             );
 

@@ -1196,13 +1196,13 @@ impl JitConfig {
             }
             match Self::resolve_single_udt(entry, whitelist) {
                 Ok((script, policy)) => {
-                    if resolved.contains_key(&script) {
+                    if let std::collections::hash_map::Entry::Vacant(e) = resolved.entry(script) {
+                        e.insert(policy);
+                    } else {
                         tracing::warn!(
                             udt_name = %entry.name,
                             "Skipping fiber.jit.udts entry with duplicate resolved script"
                         );
-                    } else {
-                        resolved.insert(script, policy);
                     }
                 }
                 Err(err) => {

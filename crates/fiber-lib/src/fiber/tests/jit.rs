@@ -226,9 +226,8 @@ jit:
     assert!(
         crate::config::validate_jit_udt_whitelist(&config, &matching_whitelist, &services).is_ok()
     );
-    let resolved = config.jit_channel_config_with_whitelist(
-        matching_whitelist.udt_whitelist.as_ref().unwrap(),
-    );
+    let resolved = config
+        .jit_channel_config_with_whitelist(matching_whitelist.udt_whitelist.as_ref().unwrap());
     let policy_a = resolved.udt_policy(&script_a).expect("UDT A policy");
     assert_eq!(policy_a.min_amount, 11);
     assert_eq!(policy_a.max_funding, 42);
@@ -248,8 +247,9 @@ jit:
         },
         ..FiberConfig::default()
     };
-    let err = crate::config::validate_jit_udt_whitelist(&unknown_cfg, &matching_whitelist, &services)
-        .unwrap_err();
+    let err =
+        crate::config::validate_jit_udt_whitelist(&unknown_cfg, &matching_whitelist, &services)
+            .unwrap_err();
     assert!(err.contains("UNKNOWN"), "unexpected error: {err}");
 
     // Duplicate UDT name in fiber.jit.udts fails validate() and resolve_udts().
@@ -264,11 +264,13 @@ jit:
         ..FiberConfig::default()
     };
     assert!(dup_jit_cfg.validate().unwrap_err().contains("duplicate"));
-    assert!(
-        crate::config::validate_jit_udt_whitelist(&dup_jit_cfg, &matching_whitelist, &services)
-            .unwrap_err()
-            .contains("duplicate")
-    );
+    assert!(crate::config::validate_jit_udt_whitelist(
+        &dup_jit_cfg,
+        &matching_whitelist,
+        &services
+    )
+    .unwrap_err()
+    .contains("duplicate"));
 
     // Ambiguous duplicate UDT name in ckb.udt_whitelist fails.
     let ambig_whitelist = crate::ckb::CkbConfig {
@@ -313,8 +315,9 @@ jit:
             },
             ..FiberConfig::default()
         };
-        let err = crate::config::validate_jit_udt_whitelist(&regex_cfg, &regex_whitelist, &services)
-            .unwrap_err();
+        let err =
+            crate::config::validate_jit_udt_whitelist(&regex_cfg, &regex_whitelist, &services)
+                .unwrap_err();
         assert!(
             err.contains("regex") || err.contains("concrete"),
             "unexpected error for '{bad_args}': {err}"
@@ -2253,7 +2256,13 @@ async fn test_udt_jit_registration_rejects_ckb_mismatch_unwhitelisted_and_unfund
             .node_name(Some("jit-udt-zero-cap-lsp".to_string()))
             .fiber_config_updater(move |config| {
                 config.jit.service_enabled = Some(true);
-                config.jit.udts = vec![jit_udt_cfg("JIT UDT A", None, Some(0), Some(u64::MAX), None)];
+                config.jit.udts = vec![jit_udt_cfg(
+                    "JIT UDT A",
+                    None,
+                    Some(0),
+                    Some(u64::MAX),
+                    None,
+                )];
             })
             .build(),
     )
@@ -5015,7 +5024,9 @@ fn test_jit_register_rejects_unknown_flag_bits() {
 
 #[test]
 fn test_jit_config_validate_rejects_invalid_combinations() {
-    use crate::fiber::config::{FiberConfig, JitConfig, DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT};
+    use crate::fiber::config::{
+        FiberConfig, JitConfig, DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT,
+    };
 
     let reserve = u128::from(DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT);
     let base = || FiberConfig {
@@ -5159,7 +5170,9 @@ fn test_jit_sponsor_allowed_peers_yaml_parse() {
 
 #[test]
 fn test_jit_config_validate_rejects_new_audit_gaps() {
-    use crate::fiber::config::{FiberConfig, JitConfig, DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT};
+    use crate::fiber::config::{
+        FiberConfig, JitConfig, DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT,
+    };
 
     let reserve = u128::from(DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT);
     let base = || FiberConfig {
@@ -5252,8 +5265,20 @@ async fn test_multi_asset_jit_ckb_and_multiple_udts_in_one_session() {
                 config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
                 config.tlc_min_value = Some(500);
                 config.jit.udts = vec![
-                    jit_udt_cfg("JIT UDT A", Some(100), Some(HUGE_CKB_AMOUNT), Some(u64::MAX), None),
-                    jit_udt_cfg("JIT UDT B", Some(200), Some(HUGE_CKB_AMOUNT), Some(u64::MAX), None),
+                    jit_udt_cfg(
+                        "JIT UDT A",
+                        Some(100),
+                        Some(HUGE_CKB_AMOUNT),
+                        Some(u64::MAX),
+                        None,
+                    ),
+                    jit_udt_cfg(
+                        "JIT UDT B",
+                        Some(200),
+                        Some(HUGE_CKB_AMOUNT),
+                        Some(u64::MAX),
+                        None,
+                    ),
                 ];
             })
             .build(),
@@ -5322,8 +5347,48 @@ async fn test_multi_asset_jit_ckb_and_multiple_udts_in_one_session() {
 
     receiver.connect_to(&mut lsp).await;
     // Expect all 3 asset registrations (CKB, UDT A, UDT B) on the same session.
-    for _ in 0..3 {
-        wait_jit_registration(&mut receiver, &mut lsp).await;
+    // Count events without assuming strict phase ordering, because the LSP can
+    // acknowledge asset 1 while the receiver is still sending assets 2 and 3.
+    let mut sent = 0usize;
+    let mut accepted = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while sent < 3 || accepted < 3 {
+        tokio::select! {
+            event = receiver.event_emitter.recv() => {
+                if let Some(crate::fiber::NetworkServiceEvent::DebugEvent(
+                    crate::fiber::network::DebugEvent::Common(name),
+                )) = event
+                {
+                    if name == "JitChannelRegisterSent" {
+                        sent += 1;
+                    } else if name == "JitChannelRegisterAccepted" {
+                        accepted += 1;
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                panic!("Timed out waiting for receiver JIT registrations: sent={sent}, accepted={accepted}");
+            }
+        }
+    }
+    let mut registered = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while registered < 3 {
+        tokio::select! {
+            event = lsp.event_emitter.recv() => {
+                if let Some(crate::fiber::NetworkServiceEvent::DebugEvent(
+                    crate::fiber::network::DebugEvent::Common(name),
+                )) = event
+                {
+                    if name == "JitChannelRegistered" {
+                        registered += 1;
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                panic!("Timed out waiting for LSP JIT registrations: registered={registered}");
+            }
+        }
     }
 
     // Invoice checks: CKB quotes open_fee, UDT A/B quote 0 and enforce their own min_amount, unconfigured UDT is non-JIT.
@@ -5336,14 +5401,20 @@ async fn test_multi_asset_jit_ckb_and_multiple_udts_in_one_session() {
 
     let udt_a_invoice = new_receiver_invoice(&receiver, 1_000, Some(jit_udt_script())).await;
     assert_eq!(
-        udt_a_invoice.trampoline_route_hint().copied().map(Into::into),
+        udt_a_invoice
+            .trampoline_route_hint()
+            .copied()
+            .map(Into::into),
         Some(lsp.pubkey)
     );
     assert_eq!(udt_a_invoice.jit_open_fee(), None);
 
     let udt_b_invoice = new_receiver_invoice(&receiver, 1_200, Some(other_udt_script())).await;
     assert_eq!(
-        udt_b_invoice.trampoline_route_hint().copied().map(Into::into),
+        udt_b_invoice
+            .trampoline_route_hint()
+            .copied()
+            .map(Into::into),
         Some(lsp.pubkey)
     );
     assert_eq!(udt_b_invoice.jit_open_fee(), None);
