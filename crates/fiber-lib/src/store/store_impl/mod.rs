@@ -719,6 +719,66 @@ impl ChannelRecords {
 
 #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
 impl Store {
+    pub(crate) fn simulation_all_stored_preimages(&self) -> Vec<(Hash256, Hash256)> {
+        use std::collections::BTreeSet;
+
+        let mut seen: BTreeSet<(Hash256, Hash256)> = BTreeSet::new();
+        for kv in self.collect_by_prefix(&[PREIMAGE_PREFIX]) {
+            if kv.key.len() == 33 {
+                let hash = Hash256::from(
+                    <[u8; 32]>::try_from(&kv.key[1..33]).expect("32-byte payment hash"),
+                );
+                let preimage: Hash256 = deserialize_from(&kv.value, "Hash256");
+                seen.insert((hash, preimage));
+            }
+        }
+        #[cfg(feature = "watchtower")]
+        for kv in self.collect_by_prefix(&[WATCHTOWER_PREIMAGE_PREFIX]) {
+            if kv.key.len() >= 33 {
+                let hash = Hash256::from(
+                    <[u8; 32]>::try_from(&kv.key[1..33]).expect("32-byte payment hash"),
+                );
+                let preimage: Hash256 = deserialize_from(&kv.value, "Hash256");
+                seen.insert((hash, preimage));
+            }
+        }
+        for session in self.get_all_payment_sessions() {
+            if let Some(preimage) = session.payment_preimage() {
+                seen.insert((session.payment_hash(), preimage));
+            }
+        }
+        seen.into_iter().collect()
+    }
+
+    pub(crate) fn simulation_all_attempt_channel_index_entries(
+        &self,
+    ) -> Vec<(PaymentSessionKey, u64)> {
+        let mut out = Vec::new();
+        for kv in self.collect_by_prefix(&[ATTEMPT_CHANNEL_INDEX_PREFIX]) {
+            if !matches!(kv.key.len(), 77 | 117) {
+                continue;
+            }
+            let session_end = kv.key.len() - 8;
+            let session_key = PaymentSessionKey {
+                payment_hash: Hash256::from(
+                    <[u8; 32]>::try_from(&kv.key[37..69]).expect("32-byte payment hash"),
+                ),
+                upstream_tlc_key: (session_end == 109).then(|| UpstreamTlcKey {
+                    incoming_channel_id: Hash256::from(
+                        <[u8; 32]>::try_from(&kv.key[69..101]).expect("32-byte upstream channel"),
+                    ),
+                    incoming_tlc_id: u64::from_le_bytes(
+                        kv.key[101..109].try_into().expect("8-byte upstream TLC"),
+                    ),
+                }),
+            };
+            let attempt_id =
+                u64::from_le_bytes(kv.key[session_end..].try_into().expect("8-byte attempt id"));
+            out.push((session_key, attempt_id));
+        }
+        out
+    }
+
     pub(crate) fn simulation_channel_records(&self, id: &Hash256) -> Option<ChannelRecords> {
         let rows = self.multi_get(&[channel_mutable_key(id), channel_immutable_key(id)]);
         ChannelRecords::from_rows(*id, rows.try_into().expect("two keys requested"))
@@ -2445,6 +2505,10 @@ impl ChannelActorStateStore for Store {
     }
 
     fn get_channel_actor_state(&self, id: &Hash256) -> Option<ChannelActorState> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if crate::simulation::is_running() && !crate::simulation::is_marks_suppressed() {
+            crate::simulation::record_store_channel_read();
+        }
         self.channel_states().get(id)
     }
 
@@ -2488,6 +2552,13 @@ impl ChannelActorStateStore for Store {
     }
 
     fn get_channel_states(&self, pubkey: Option<Pubkey>) -> Vec<(Pubkey, Hash256, ChannelState)> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if pubkey.is_none()
+            && crate::simulation::is_running()
+            && !crate::simulation::is_marks_suppressed()
+        {
+            crate::simulation::record_store_channel_scan();
+        }
         let prefix = match pubkey {
             Some(pubkey) => {
                 let pubkey_bytes = pubkey.serialize();

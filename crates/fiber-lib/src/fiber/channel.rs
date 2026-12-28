@@ -5704,6 +5704,23 @@ where
             ACTOR_HANDLE_WARN_THRESHOLD_MS,
         );
 
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let _hot_path_work_guard = {
+            let label = match &message {
+                ChannelActorMessage::PeerMessage(_) => Some("PeerMessage"),
+                ChannelActorMessage::Command(ChannelCommand::AddTlc(_, _)) => Some("AddTlc"),
+                ChannelActorMessage::Command(ChannelCommand::RemoveTlc(_, _)) => Some("RemoveTlc"),
+                ChannelActorMessage::Command(ChannelCommand::CompleteForward(_, _)) => {
+                    Some("CompleteForward")
+                }
+                ChannelActorMessage::Event(ChannelEvent::ForwardTlcResult(_)) => {
+                    Some("ForwardTlcResult")
+                }
+                _ => None,
+            };
+            crate::simulation::HotPathChannelWorkGuard::enter(label)
+        };
+
         let signature_exchange_was_finished =
             Self::funding_signature_exchange_finished(state.state);
 

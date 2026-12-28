@@ -197,24 +197,110 @@ impl SimulatedChainDriver for SimulatedChainClock {
             !tx.inputs().is_empty(),
             "simulated transaction must have at least one input"
         );
+        anyhow::ensure!(
+            tx.outputs().len() == tx.outputs_data().len(),
+            "simulated transaction outputs length ({}) != outputs_data length ({})",
+            tx.outputs().len(),
+            tx.outputs_data().len(),
+        );
         let inputs: Vec<_> = tx.inputs().into_iter().collect();
         self.verify_inputs_maturity(state, &inputs)?;
         let mut total_inputs = 0u128;
+        let mut input_lock_hashes = std::collections::BTreeSet::new();
+        let mut input_udt: std::collections::BTreeMap<[u8; 32], u128> =
+            std::collections::BTreeMap::new();
         for input in &inputs {
             let cell = confirmed_cell(state, &input.previous_output()).ok_or_else(|| {
                 anyhow::anyhow!("unknown simulated input {}", input.previous_output())
             })?;
             total_inputs += u128::from(Unpack::<u64>::unpack(&cell.output.capacity()));
+            let lock_hash: [u8; 32] = cell.output.lock().calc_script_hash().unpack();
+            input_lock_hashes.insert(lock_hash);
+            if let Some(type_script) = cell.output.type_().to_opt() {
+                if cell.output_data.len() >= 16 {
+                    let amount = u128::from_le_bytes(
+                        cell.output_data[..16]
+                            .try_into()
+                            .expect("16-byte UDT amount"),
+                    );
+                    let type_hash: [u8; 32] = type_script.calc_script_hash().unpack();
+                    let entry = input_udt.entry(type_hash).or_insert(0);
+                    *entry = entry.checked_add(amount).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "simulated transaction input UDT 0x{} amount overflow",
+                            hex::encode(type_hash)
+                        )
+                    })?;
+                }
+            }
         }
-        let total_outputs: u128 = tx
+        let mut total_outputs = 0u128;
+        let mut output_udt: std::collections::BTreeMap<[u8; 32], (u128, Option<[u8; 32]>)> =
+            std::collections::BTreeMap::new();
+        let mut short_type_outputs: Vec<(usize, [u8; 32], usize)> = Vec::new();
+        for (idx, (output, data)) in tx
             .outputs()
             .into_iter()
-            .map(|output| u128::from(Unpack::<u64>::unpack(&output.capacity())))
-            .sum();
+            .zip(tx.outputs_data())
+            .enumerate()
+        {
+            let cap: u64 = Unpack::<u64>::unpack(&output.capacity());
+            let data_bytes = data.raw_data();
+            let occupied = output
+                .occupied_capacity(ckb_types::core::Capacity::bytes(data_bytes.len())?)?
+                .as_u64();
+            anyhow::ensure!(
+                cap >= occupied,
+                "simulated output[{idx}] capacity ({cap}) is below occupied_capacity ({occupied})"
+            );
+            total_outputs = total_outputs.saturating_add(u128::from(cap));
+            if let Some(type_script) = output.type_().to_opt() {
+                let type_hash: [u8; 32] = type_script.calc_script_hash().unpack();
+                if data_bytes.len() >= 16 {
+                    let amount = u128::from_le_bytes(
+                        data_bytes[..16].try_into().expect("16-byte UDT amount"),
+                    );
+                    let owner_lock_hash: Option<[u8; 32]> = type_script
+                        .args()
+                        .raw_data()
+                        .get(..32)
+                        .and_then(|slice| slice.try_into().ok());
+                    let entry = output_udt.entry(type_hash).or_insert((0, owner_lock_hash));
+                    entry.0 = entry.0.checked_add(amount).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "simulated transaction output UDT 0x{} amount overflow",
+                            hex::encode(type_hash)
+                        )
+                    })?;
+                } else {
+                    short_type_outputs.push((idx, type_hash, data_bytes.len()));
+                }
+            }
+        }
+        for (idx, type_hash, len) in short_type_outputs {
+            if input_udt.contains_key(&type_hash) || output_udt.contains_key(&type_hash) {
+                anyhow::bail!(
+                    "simulated output[{idx}] has truncated UDT data ({len} < 16 bytes) for type 0x{}",
+                    hex::encode(type_hash)
+                );
+            }
+        }
         anyhow::ensure!(
             total_outputs <= total_inputs,
             "simulated transaction creates capacity"
         );
+        for (type_hash, (out_amount, owner_lock_hash)) in output_udt {
+            let is_owner_mode = owner_lock_hash
+                .is_some_and(|owner| input_lock_hashes.contains(&owner));
+            if !is_owner_mode {
+                let in_amount = input_udt.get(&type_hash).copied().unwrap_or(0);
+                anyhow::ensure!(
+                    out_amount <= in_amount,
+                    "simulated transaction inflates UDT 0x{} (out={out_amount} > in={in_amount})",
+                    hex::encode(type_hash)
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1287,5 +1373,190 @@ impl SimulatedCkbActorBackend for SimulatedNodeCkbBackend {
             )
             .map(|_| ())
             .map_err(map_submit_error_301)
+    }
+}
+
+#[cfg(test)]
+mod consensus_validation_tests {
+    use ckb_types::core::tx_pool::TxStatus;
+    use ckb_types::core::TransactionBuilder;
+    use ckb_types::packed::{Bytes, CellInput, CellOutput, OutPoint, Script};
+    use ckb_types::prelude::*;
+    use fnn::ckb::tests::test_utils::{MockChainState, SimulatedChainDriver};
+    use fnn::fiber::Hash256;
+
+    use super::SimulatedChainClock;
+
+    fn seed_confirmed_cell(
+        state: &mut MockChainState,
+        capacity: u64,
+        lock: Script,
+        type_script: Option<Script>,
+        data: Vec<u8>,
+    ) -> OutPoint {
+        let mut output_builder = CellOutput::new_builder().capacity(capacity).lock(lock);
+        if let Some(ts) = type_script {
+            output_builder = output_builder.type_(Some(ts).pack());
+        }
+        let tx = TransactionBuilder::default()
+            .output(output_builder.build())
+            .output_data(data.pack())
+            .build();
+        let hash: Hash256 = tx.hash().into();
+        state.txs.insert(
+            hash,
+            fnn::ckb::client::GetTxResponse {
+                transaction: Some(tx.clone()),
+                tx_status: TxStatus::Committed(1, ckb_types::H256::from([0x11; 32]), 0),
+            },
+        );
+        OutPoint::new(tx.hash(), 0)
+    }
+
+    #[test]
+    fn sabotage_under_occupied_capacity_output_is_rejected() {
+        let clock = SimulatedChainClock::default();
+        clock.activate();
+        let mut state = MockChainState::new();
+        let lock_58 = Script::new_builder()
+            .code_hash(ckb_types::packed::Byte32::new([0x22; 32]))
+            .args([0xaau8; 58].pack())
+            .build();
+        let input_op = seed_confirmed_cell(
+            &mut state,
+            200_000_000_000,
+            lock_58.clone(),
+            None,
+            vec![],
+        );
+
+        // 58-byte args lock cell has occupied_capacity = 99 CKB (9_900_000_000 shannons);
+        // 50 CKB must be rejected by CKB consensus validation.
+        let bad_tx = TransactionBuilder::default()
+            .input(CellInput::new(input_op, 0))
+            .output(
+                CellOutput::new_builder()
+                    .capacity(5_000_000_000u64)
+                    .lock(lock_58)
+                    .build(),
+            )
+            .output_data(Bytes::default())
+            .build();
+        let err = clock
+            .validate_spend(&state, &bad_tx)
+            .expect_err("under-occupied-capacity output must be rejected");
+        assert!(
+            err.to_string().contains("below occupied_capacity"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn sabotage_udt_inflation_without_owner_lock_is_rejected() {
+        let clock = SimulatedChainClock::default();
+        clock.activate();
+        let mut state = MockChainState::new();
+        let user_lock = Script::new_builder()
+            .code_hash(ckb_types::packed::Byte32::new([0x33; 32]))
+            .args([0x01u8; 20].pack())
+            .build();
+        let udt_type = Script::new_builder()
+            .code_hash(ckb_types::packed::Byte32::new([0x44; 32]))
+            .args([0x99u8; 32])
+            .build();
+        let input_op = seed_confirmed_cell(
+            &mut state,
+            200_000_000_000,
+            user_lock.clone(),
+            Some(udt_type.clone()),
+            100u128.to_le_bytes().to_vec(),
+        );
+
+        let inflating_tx = TransactionBuilder::default()
+            .input(CellInput::new(input_op, 0))
+            .output(
+                CellOutput::new_builder()
+                    .capacity(200_000_000_000u64)
+                    .lock(user_lock)
+                    .type_(Some(udt_type).pack())
+                    .build(),
+            )
+            .output_data(200u128.to_le_bytes().to_vec().pack())
+            .build();
+        let err = clock
+            .validate_spend(&state, &inflating_tx)
+            .expect_err("UDT inflation without owner lock must be rejected");
+        assert!(
+            err.to_string().contains("inflates UDT"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn sabotage_udt_output_overflow_and_truncated_data_are_rejected() {
+        let clock = SimulatedChainClock::default();
+        clock.activate();
+        let mut state = MockChainState::new();
+        let user_lock = Script::new_builder()
+            .code_hash(ckb_types::packed::Byte32::new([0x33; 32]))
+            .args([0x01u8; 20].pack())
+            .build();
+        let udt_type = Script::new_builder()
+            .code_hash(ckb_types::packed::Byte32::new([0x44; 32]))
+            .args([0x99u8; 32])
+            .build();
+        let input_op = seed_confirmed_cell(
+            &mut state,
+            400_000_000_000,
+            user_lock.clone(),
+            Some(udt_type.clone()),
+            u128::MAX.to_le_bytes().to_vec(),
+        );
+
+        let overflow_tx = TransactionBuilder::default()
+            .input(CellInput::new(input_op.clone(), 0))
+            .output(
+                CellOutput::new_builder()
+                    .capacity(200_000_000_000u64)
+                    .lock(user_lock.clone())
+                    .type_(Some(udt_type.clone()).pack())
+                    .build(),
+            )
+            .output(
+                CellOutput::new_builder()
+                    .capacity(200_000_000_000u64)
+                    .lock(user_lock.clone())
+                    .type_(Some(udt_type.clone()).pack())
+                    .build(),
+            )
+            .output_data(u128::MAX.to_le_bytes().to_vec().pack())
+            .output_data(1u128.to_le_bytes().to_vec().pack())
+            .build();
+        let err = clock
+            .validate_spend(&state, &overflow_tx)
+            .expect_err("UDT output sum overflow must be rejected");
+        assert!(
+            err.to_string().contains("amount overflow"),
+            "unexpected error: {err}"
+        );
+
+        let truncated_tx = TransactionBuilder::default()
+            .input(CellInput::new(input_op, 0))
+            .output(
+                CellOutput::new_builder()
+                    .capacity(200_000_000_000u64)
+                    .lock(user_lock)
+                    .type_(Some(udt_type).pack())
+                    .build(),
+            )
+            .output_data([0u8; 8].pack())
+            .build();
+        let err = clock
+            .validate_spend(&state, &truncated_tx)
+            .expect_err("truncated < 16 byte UDT output data must be rejected");
+        assert!(
+            err.to_string().contains("truncated UDT data"),
+            "unexpected error: {err}"
+        );
     }
 }

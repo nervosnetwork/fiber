@@ -4,11 +4,13 @@ mod error;
 #[cfg(test)]
 mod log_tests;
 mod shadow;
+mod work_budget;
 
 pub(crate) use error::with_error_oracle;
 #[cfg(test)]
 use error::{decode_64_hex, LogSecrets};
 pub use shadow::ShadowModel;
+pub(crate) use work_budget::HotPathWorkBudgetOracle;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -5873,6 +5875,102 @@ impl ResourceLifecycleOracle {
         }
         Ok(())
     }
+
+    /// Audit payment actor lifecycle and payment index hygiene at quiescence:
+    /// 1. Zero lingering live `PaymentActor`s (catches leaked `dry_run` actors / 60s timers).
+    /// 2. Zero dangling `AttemptChannelIndex` rows for terminal sessions with no pending work.
+    /// 3. Zero `PaymentSession`s stranded in `Created` when all persisted attempts are `Failed`.
+    pub(crate) fn check_live_payment_actors(coverage: &CoverageTracker) -> Result<()> {
+        let live_actors = simulation::live_payment_actors();
+        if !live_actors.is_empty() {
+            coverage.record_never_violation("never:resource_lifecycle_violation");
+            bail!(
+                "ResourceLifecycleOracle: {} lingering PaymentActor(s) still alive at quiescence: {:?}",
+                live_actors.len(),
+                live_actors
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn audit_payment_resources(
+        harness: &Harness,
+        coverage: &CoverageTracker,
+    ) -> Result<()> {
+        Self::check_live_payment_actors(coverage)?;
+
+        for (node, name) in NAMES.iter().enumerate().take(harness.peers.len()) {
+            if !harness.node_available(node) {
+                continue;
+            }
+            if let Ok(store) = harness.store(node) {
+                Self::audit_payment_store_scope(name, &store, coverage)?;
+            }
+        }
+        if let Some(lsp_node) = harness.lsp_node {
+            if harness.node_available(lsp_node) {
+                if let Ok(store) = harness.store(lsp_node) {
+                    for ns in store.hosted_tenant_namespaces() {
+                        let tstore = store.namespaced(ns.clone());
+                        Self::audit_payment_store_scope(
+                            &format!("tenant:{ns:?}"),
+                            &tstore,
+                            coverage,
+                        )?;
+                    }
+                }
+            }
+        }
+        coverage.hit("global_oracle_payment_resources_checked");
+        Ok(())
+    }
+
+    pub(crate) fn audit_payment_store_scope(
+        scope: &str,
+        store: &Store,
+        coverage: &CoverageTracker,
+    ) -> Result<()> {
+        use fnn::fiber_types::AttemptStatus;
+
+        let _suppress = simulation::MarkSuppressionGuard::new();
+        let sessions: BTreeMap<_, _> = store
+            .get_all_payment_sessions()
+            .into_iter()
+            .map(|s| (s.session_key(), s))
+            .collect();
+
+        for (skey, session) in &sessions {
+            if session.status == PaymentStatus::Created {
+                let attempts = store.get_attempts(*skey);
+                if !attempts.is_empty()
+                    && attempts.iter().all(|a| a.status == AttemptStatus::Failed)
+                {
+                    coverage.record_never_violation("never:resource_lifecycle_violation");
+                    bail!(
+                        "ResourceLifecycleOracle: {scope} PaymentSession {skey:?} stranded in Created with {} Failed attempt(s) and zero active work",
+                        attempts.len()
+                    );
+                }
+            }
+        }
+
+        for (skey, attempt_id) in simulation::all_attempt_channel_index_entries(store) {
+            let Some(session) = sessions.get(&skey) else {
+                coverage.record_never_violation("never:resource_lifecycle_violation");
+                bail!(
+                    "ResourceLifecycleOracle: {scope} orphan AttemptChannelIndex row ({skey:?}, {attempt_id}) without PaymentSession"
+                );
+            };
+            if session.status.is_final() && !session.has_pending_payment_work(store) {
+                coverage.record_never_violation("never:resource_lifecycle_violation");
+                bail!(
+                    "ResourceLifecycleOracle: {scope} dangling AttemptChannelIndex row ({skey:?}, {attempt_id}) for final session ({:?}) with no pending work",
+                    session.status
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -5897,6 +5995,45 @@ mod tests {
         assert!(
             result
                 .expect_err("ErrorOracle must catch secret in structured field before message")
+                .to_string()
+                .contains("SecretHygieneOracle caught secret leak"),
+            "unexpected error"
+        );
+    }
+
+    #[test]
+    fn sabotage_payment_preimage_debug_log_caught_by_secret_hygiene_oracle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = fnn::store::open_store_with_migration(
+            dir.path(),
+            true,
+            fnn::fiber::config::DEFAULT_STORE_CHANNEL_CACHE_CAPACITY,
+            Box::new(|_| true),
+            Box::new(|_| {}),
+        )
+        .expect("open store");
+        let preimage = Hash256::from([0x42u8; 32]);
+        let payment_hash = Hash256::from([0x24u8; 32]);
+        fnn::watchtower::WatchtowerStore::insert_watch_preimage(
+            &store,
+            fnn::fiber_types::NodeId::local(),
+            payment_hash,
+            preimage,
+        );
+        let stored = fnn::simulation::all_stored_preimages(&store);
+        assert!(
+            stored.contains(&(payment_hash, preimage)),
+            "all_stored_preimages must discover watchtower preimages"
+        );
+        let result = with_error_oracle(|oracle| {
+            oracle.register_payment_preimage("sabotage_preimage", preimage);
+            tracing::debug!("unlock: Some({preimage:?}), unlock_amount: 100");
+            let coverage = CoverageTracker::default();
+            oracle.check(0, &coverage)
+        });
+        assert!(
+            result
+                .expect_err("SecretHygieneOracle must catch plaintext preimage in debug! log")
                 .to_string()
                 .contains("SecretHygieneOracle caught secret leak"),
             "unexpected error"
@@ -6032,6 +6169,30 @@ mod tests {
                         .copied(),
                     Some(1)
                 );
+            },
+        );
+    }
+
+    #[test]
+    fn sabotage_lingering_payment_actor_caught_by_resource_lifecycle_oracle() {
+        fnn::simulation::run(
+            11,
+            || Some(1_700_000_000_000),
+            || {
+                let coverage = CoverageTracker::default();
+                coverage.register_default_never_gates();
+                let actor = ractor::ActorId::Local(777);
+                let skey = fnn::fiber_types::PaymentSessionKey::from(Hash256::from([0x33u8; 32]));
+                fnn::simulation::record_payment_actor_started(actor, skey);
+                let err = super::ResourceLifecycleOracle::check_live_payment_actors(&coverage)
+                    .expect_err("lingering PaymentActor must fail ResourceLifecycleOracle");
+                assert!(
+                    err.to_string().contains("lingering PaymentActor(s)"),
+                    "unexpected error: {err}"
+                );
+                fnn::simulation::record_payment_actor_stopped(actor);
+                super::ResourceLifecycleOracle::check_live_payment_actors(&coverage)
+                    .expect("stopped PaymentActor must pass");
             },
         );
     }

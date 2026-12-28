@@ -942,6 +942,19 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                 crate::oracle::ResourceLifecycleOracle::check_duplicate_hold_timers(
                     &driver.coverage,
                 )?;
+                crate::oracle::HotPathWorkBudgetOracle::audit(
+                    &driver.runtime,
+                    &driver.coverage,
+                )?;
+                if !matches!(
+                    scenario,
+                    Scenario::ProtocolStateMachineFuzz | Scenario::HardeningProbe(_)
+                ) {
+                    crate::oracle::ResourceLifecycleOracle::audit_payment_resources(
+                        &driver.runtime,
+                        &driver.coverage,
+                    )?;
+                }
                 if !matches!(scenario, Scenario::ProtocolStateMachineFuzz) {
                     if let Err(err) = crate::oracle::OnionErrorOracle::audit(&driver.runtime) {
                         driver

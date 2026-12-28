@@ -1041,6 +1041,8 @@ pub struct PaymentActorState {
     // result arrives, the channel's persisted state may not own the attempt yet.
     // On restart those mailboxes disappear and durable channel ownership wins.
     pending_add_results: HashSet<u64>,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    _sim_lifecycle_guard: Option<crate::simulation::PaymentActorLifecycleGuard>,
 }
 
 impl PaymentActorState {
@@ -1058,6 +1060,8 @@ impl PaymentActorState {
             processed_closed_adds: HashSet::new(),
             attempts_with_retry_work: HashSet::new(),
             pending_add_results: HashSet::new(),
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            _sim_lifecycle_guard: None,
         }
     }
 }
@@ -1094,10 +1098,21 @@ where
 
     async fn pre_start(
         &self,
-        _myself: ActorRef<Self::Msg>,
+        myself: ActorRef<Self::Msg>,
         args: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
-        let state = PaymentActorState::new(args);
+        #[allow(unused_mut)]
+        let mut state = PaymentActorState::new(args);
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        {
+            state._sim_lifecycle_guard =
+                Some(crate::simulation::PaymentActorLifecycleGuard::start(
+                    myself.get_id(),
+                    state.session_key,
+                ));
+        }
+        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+        let _ = myself;
         Ok(state)
     }
 
@@ -1125,6 +1140,8 @@ where
         myself: ActorRef<Self::Msg>,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::record_payment_actor_stopped(myself.get_id());
         debug!("Payment actor is stopped {:?}", myself.get_name());
         self.network
             .send_message(FiberActorMessage::Event(

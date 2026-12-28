@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Result};
 use fnn::fiber::graph::NetworkGraphStateStore;
+#[cfg(test)]
+use fnn::fiber::Hash256;
 use fnn::simulation;
 use fnn::store::Store;
 use tracing::field::{Field, Visit};
@@ -246,6 +248,14 @@ impl ErrorOracle {
             .register(secrets);
     }
 
+    /// Register a 32-byte payment preimage so any plaintext appearance in tracing logs
+    /// (with or without `0x` prefix, across all levels) is caught immediately.
+    #[cfg(test)]
+    pub(crate) fn register_payment_preimage(&self, label: impl Into<String>, preimage: Hash256) {
+        let hex_str = hex::encode(preimage.as_ref());
+        self.register_secrets(&[(label.into(), hex_str)]);
+    }
+
     /// Check captured `ERROR` and forbidden `WARN` events against protocol-violation patterns and
     /// verify zero secret leaks across all tracing logs, logical traces, wallet session files, and
     /// unpaid hold-invoice preimages.
@@ -367,6 +377,17 @@ impl ErrorOracle {
         let mut secrets = harness.secrets.clone();
         // Also collect preimages for any invoice not in `Paid` state (must never leak in trace or
         // error logs before settlement).
+        let _suppress = simulation::MarkSuppressionGuard::new();
+        let mut log_only_preimages: Vec<(String, String)> = Vec::new();
+        let collect_all_preimages =
+            |scope: &str, store: &Store, out: &mut Vec<(String, String)>| {
+                for (hash, preimage) in simulation::all_stored_preimages(store) {
+                    out.push((
+                        format!("stored_preimage_{scope}_{hash}"),
+                        hex::encode(preimage.as_ref()),
+                    ));
+                }
+            };
         for (node, name) in NAMES.iter().enumerate().take(harness.peers.len()) {
             if !harness.node_available(node) {
                 continue;
@@ -377,6 +398,14 @@ impl ErrorOracle {
                         format!("unpaid_preimage_{name}_{hash}"),
                         hex::encode(preimage.as_ref()),
                     ));
+                }
+                collect_all_preimages(name, &store, &mut log_only_preimages);
+            }
+        }
+        if let Some(towers) = &harness.watchtowers {
+            for tower in towers.iter().take(harness.peers.len()) {
+                if let Some(tstore) = tower.store.borrow().clone() {
+                    collect_all_preimages(tower.name(), &tstore, &mut log_only_preimages);
                 }
             }
         }
@@ -391,12 +420,22 @@ impl ErrorOracle {
                                 hex::encode(preimage.as_ref()),
                             ));
                         }
+                        collect_all_preimages(
+                            &format!("{ns:?}"),
+                            &tstore,
+                            &mut log_only_preimages,
+                        );
                     }
                 }
             }
         }
 
         let secrets_lower: Vec<(String, String)> = secrets
+            .into_iter()
+            .filter(|(_, s)| !s.is_empty())
+            .map(|(label, s)| (label, s.to_ascii_lowercase()))
+            .collect();
+        let log_preimages_lower: Vec<(String, String)> = log_only_preimages
             .into_iter()
             .filter(|(_, s)| !s.is_empty())
             .map(|(label, s)| (label, s.to_ascii_lowercase()))
@@ -423,7 +462,7 @@ impl ErrorOracle {
         }
         {
             let logged = self.secrets.lock().expect("log secrets lock");
-            for (label, lower) in &secrets_lower {
+            for (label, lower) in secrets_lower.iter().chain(log_preimages_lower.iter()) {
                 if decode_64_hex(lower.as_bytes())
                     .is_some_and(|bytes| logged.logged_hex.contains(&bytes))
                     || logged

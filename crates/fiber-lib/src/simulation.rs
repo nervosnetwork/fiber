@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::Duration;
 
-use fiber_types::{Hash256, Pubkey};
+use fiber_types::{Hash256, PaymentSessionKey, Pubkey};
 use ractor::{ActorCell, ActorId};
 use rand::RngCore;
 use tokio::sync::oneshot;
@@ -116,6 +116,9 @@ struct Environment {
     musig2_nonce_reuses: Vec<([u8; 66], [u8; 32], [u8; 32])>,
     nonce_rotations: BTreeMap<(Hash256, Pubkey, u64, u8), u64>,
     hold_timers_armed: BTreeMap<(ActorId, Hash256, Hash256, u64), u64>,
+    live_payment_actors: BTreeMap<ActorId, PaymentSessionKey>,
+    active_hot_path_tasks: Vec<(tokio::task::Id, &'static str, u64, u64)>,
+    peak_hot_path_channel_work: BTreeMap<&'static str, (u64, u64)>,
     marks: BTreeMap<&'static str, u64>,
     marks_suppressed: u32,
 }
@@ -157,6 +160,9 @@ pub fn run<T>(seed: u64, clock: fn() -> Option<u64>, run: impl FnOnce() -> T) ->
             musig2_nonce_reuses: Vec::new(),
             nonce_rotations: BTreeMap::new(),
             hold_timers_armed: BTreeMap::new(),
+            live_payment_actors: BTreeMap::new(),
+            active_hot_path_tasks: Vec::new(),
+            peak_hot_path_channel_work: BTreeMap::new(),
             marks: BTreeMap::new(),
             marks_suppressed: 0,
         });
@@ -377,6 +383,182 @@ pub fn verify_attempt_channel_index(store: &Store) -> Result<(), String> {
 /// Verify secondary-index bijections (channel immutable/pubkey/outpoint & watchtower preimage).
 pub fn verify_store_index_bijections(store: &Store) -> Result<(), String> {
     store.simulation_verify_store_index_bijections()
+}
+
+/// Return whether `MarkSuppressionGuard` is currently active (driver/oracle reads).
+pub(crate) fn is_marks_suppressed() -> bool {
+    ENVIRONMENT.with_borrow(|environment| {
+        environment
+            .as_ref()
+            .is_some_and(|env| env.marks_suppressed > 0)
+    })
+}
+
+/// RAII guard stored in `PaymentActorState` so abrupt node crashes, panics, or `post_start`
+/// failures always deregister the actor from `live_payment_actors`.
+pub(crate) struct PaymentActorLifecycleGuard {
+    actor: ActorId,
+}
+
+impl PaymentActorLifecycleGuard {
+    pub(crate) fn start(actor: ActorId, session_key: PaymentSessionKey) -> Self {
+        record_payment_actor_started(actor, session_key);
+        Self { actor }
+    }
+}
+
+impl Drop for PaymentActorLifecycleGuard {
+    fn drop(&mut self) {
+        record_payment_actor_stopped(self.actor);
+    }
+}
+
+/// Record that a `PaymentActor` started for `session_key`.
+pub fn record_payment_actor_started(actor: ActorId, session_key: PaymentSessionKey) {
+    ENVIRONMENT.with_borrow_mut(|environment| {
+        if let Some(env) = environment.as_mut() {
+            env.live_payment_actors.insert(actor, session_key);
+        }
+    });
+}
+
+/// Record that a `PaymentActor` stopped.
+pub fn record_payment_actor_stopped(actor: ActorId) {
+    ENVIRONMENT.with_borrow_mut(|environment| {
+        if let Some(env) = environment.as_mut() {
+            env.live_payment_actors.remove(&actor);
+        }
+    });
+}
+
+/// Return all currently live `PaymentActor`s in deterministic `ActorId` order.
+pub fn live_payment_actors() -> Vec<(ActorId, PaymentSessionKey)> {
+    ENVIRONMENT.with_borrow(|environment| {
+        environment
+            .as_ref()
+            .map(|env| {
+                env.live_payment_actors
+                    .iter()
+                    .map(|(id, key)| (*id, *key))
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// Record a full-table `get_channel_states(None)` scan attributed to the current Tokio task.
+pub(crate) fn record_store_channel_scan() {
+    let Some(task_id) = tokio::task::try_id() else {
+        return;
+    };
+    ENVIRONMENT.with_borrow_mut(|environment| {
+        if let Some(env) = environment.as_mut() {
+            if env.marks_suppressed == 0 {
+                if let Some((_, _, scans, _)) = env
+                    .active_hot_path_tasks
+                    .iter_mut()
+                    .rev()
+                    .find(|(tid, _, _, _)| *tid == task_id)
+                {
+                    *scans = scans.saturating_add(1);
+                }
+            }
+        }
+    });
+}
+
+/// Record a `get_channel_actor_state` read attributed to the current Tokio task.
+pub(crate) fn record_store_channel_read() {
+    let Some(task_id) = tokio::task::try_id() else {
+        return;
+    };
+    ENVIRONMENT.with_borrow_mut(|environment| {
+        if let Some(env) = environment.as_mut() {
+            if env.marks_suppressed == 0 {
+                if let Some((_, _, _, reads)) = env
+                    .active_hot_path_tasks
+                    .iter_mut()
+                    .rev()
+                    .find(|(tid, _, _, _)| *tid == task_id)
+                {
+                    *reads = reads.saturating_add(1);
+                }
+            }
+        }
+    });
+}
+
+/// RAII guard attributing per-task `(full_channel_scans, channel_actor_reads)` to a single
+/// hot-path `ChannelActor` message, keyed by `tokio::task::try_id()` so concurrent tasks
+/// across `.await` points never cross-attribute work.
+pub struct HotPathChannelWorkGuard {
+    task_id: Option<tokio::task::Id>,
+}
+
+impl HotPathChannelWorkGuard {
+    /// Enter a hot-path channel work measurement scope for the current Tokio task.
+    pub fn enter(label: Option<&'static str>) -> Self {
+        let task_id = label.and_then(|label| {
+            let tid = tokio::task::try_id()?;
+            ENVIRONMENT.with_borrow_mut(|environment| {
+                if let Some(env) = environment.as_mut() {
+                    env.active_hot_path_tasks.push((tid, label, 0, 0));
+                }
+            });
+            Some(tid)
+        });
+        Self { task_id }
+    }
+}
+
+impl Drop for HotPathChannelWorkGuard {
+    fn drop(&mut self) {
+        let Some(tid) = self.task_id else {
+            return;
+        };
+        ENVIRONMENT.with_borrow_mut(|environment| {
+            let Some(env) = environment.as_mut() else {
+                return;
+            };
+            if let Some(pos) = env
+                .active_hot_path_tasks
+                .iter()
+                .rposition(|(id, _, _, _)| *id == tid)
+            {
+                let (_, label, scans, reads) = env.active_hot_path_tasks.remove(pos);
+                if scans > 0 || reads > 0 {
+                    let entry = env
+                        .peak_hot_path_channel_work
+                        .entry(label)
+                        .or_insert((0, 0));
+                    entry.0 = entry.0.max(scans);
+                    entry.1 = entry.1.max(reads);
+                }
+            }
+        });
+    }
+}
+
+/// Snapshot peak `(full_channel_scans, channel_actor_reads)` observed per hot-path
+/// `ChannelActor` message label.
+pub fn peak_hot_path_channel_work() -> BTreeMap<&'static str, (u64, u64)> {
+    ENVIRONMENT.with_borrow(|environment| {
+        environment
+            .as_ref()
+            .map(|env| env.peak_hot_path_channel_work.clone())
+            .unwrap_or_default()
+    })
+}
+
+/// Collect all persisted preimages in `store` (`PREIMAGE_PREFIX`, `WATCHTOWER_PREIMAGE_PREFIX`,
+/// and `PaymentSession.payment_preimage()`).
+pub fn all_stored_preimages(store: &Store) -> Vec<(Hash256, Hash256)> {
+    store.simulation_all_stored_preimages()
+}
+
+/// Collect all persisted `ATTEMPT_CHANNEL_INDEX_PREFIX` `(session_key, attempt_id)` entries.
+pub fn all_attempt_channel_index_entries(store: &Store) -> Vec<(PaymentSessionKey, u64)> {
+    store.simulation_all_attempt_channel_index_entries()
 }
 
 /// RAII guard suppressing `sim_mark!` recording while harness/oracle code inspects production
