@@ -1157,8 +1157,12 @@ pub enum FiberActorCommand {
     PreBroadcastJitTimeout(Hash256, Hash256),
     /// Broadcast an authorized pre-broadcast JIT funding tx immediately after preimage acceptance.
     BroadcastPreBroadcastJit(Hash256),
-    /// Open fee and carve-out policy confirmed by the liquidity node, for a JIT invoice.
-    GetJitInvoiceTerms(RpcReplyPort<Result<JitInvoiceTerms, String>>),
+    /// Open fee and carve-out policy confirmed by the liquidity node for an asset, for a JIT invoice.
+    /// Returns `Ok(None)` when the asset is not JIT-configured on this receiver.
+    GetJitInvoiceTerms(
+        Option<Script>,
+        RpcReplyPort<Result<Option<JitInvoiceTerms>, String>>,
+    ),
     /// A received TLC was removed. Drop a JIT open that was waiting on it.
     JitUpstreamTlcRemoved(Hash256),
     // Open a channel to a peer.
@@ -2008,7 +2012,14 @@ where
             deferred_hosted_trampoline_settlements: Default::default(),
             #[cfg(test)]
             test_state: Default::default(),
-            jit: JitSession::new(config.jit_channel_config()),
+            jit: {
+                let jit_config = if config.jit.udts.is_empty() {
+                    config.jit_channel_config()
+                } else {
+                    config.jit_channel_config_with_whitelist(&get_udt_whitelist())
+                };
+                JitSession::new(jit_config)
+            },
             jit_retry_delay_ms: Default::default(),
             jit_retry_armed: Default::default(),
             trampoline_probe_failures: Default::default(),
@@ -2263,10 +2274,12 @@ where
                                             tlc_expiry_delta: None,
                                         };
                                         let jit_open_fee_credit = if udt.is_none()
-                                            && state.jit.lsp_receiver_pays_open_fee()
+                                            && state.jit.lsp_receiver_pays_open_fee(&None)
                                         {
-                                            u64::try_from(state.jit.lsp_open_fee().unwrap_or(0))
-                                                .unwrap_or(u64::MAX)
+                                            u64::try_from(
+                                                state.jit.lsp_open_fee(&None).unwrap_or(0),
+                                            )
+                                            .unwrap_or(u64::MAX)
                                         } else {
                                             0
                                         };
@@ -4287,13 +4300,16 @@ where
                     }
                 }
             }
-            FiberActorCommand::GetJitInvoiceTerms(reply) => {
-                let err = if state.jit.config().udt_type_script.is_some() {
+            FiberActorCommand::GetJitInvoiceTerms(asset, reply) => {
+                if !state.jit.config().receiver_expects_jit_for_asset(&asset) {
+                    let _ = reply.send(Ok(None));
+                    return Ok(());
+                }
+                let err = if asset.is_some() {
                     "JIT liquidity node has not confirmed UDT registration"
                 } else {
                     "JIT liquidity node has not confirmed the open fee"
                 };
-                let target_udt = state.jit.config().udt_type_script.clone();
                 let has_ready_channel = state.jit.lsp_pubkey().is_some_and(|lsp| {
                     state
                         .peer_channel_index
@@ -4305,7 +4321,7 @@ where
                                 .store
                                 .get_channel_actor_state(&channel_id)
                                 .is_some_and(|ch| {
-                                    ch.funding_udt_type_script == target_udt
+                                    ch.funding_udt_type_script == asset
                                         && ch.state == ChannelState::ChannelReady
                                 })
                         })
@@ -4313,13 +4329,15 @@ where
                 let local_ckb_reserve = reserved_capacity(&state.default_shutdown_script, &None)
                     .map(|cap| cap.as_u64())
                     .unwrap_or(0);
-                let terms = state.jit.lsp_open_fee().map(|open_fee| JitInvoiceTerms {
-                    open_fee,
-                    min_amount: state.jit.lsp_min_amount().unwrap_or(0),
-                    self_funded_reserve: state.jit.lsp_self_funded_reserve(),
-                    receiver_pays_open_fee: state.jit.lsp_receiver_pays_open_fee(),
-                    has_ready_channel,
-                    local_ckb_reserve,
+                let terms = state.jit.lsp_terms(&asset).map(|lsp_terms| {
+                    Some(JitInvoiceTerms {
+                        open_fee: lsp_terms.open_fee,
+                        min_amount: lsp_terms.min_amount.unwrap_or(0),
+                        self_funded_reserve: lsp_terms.self_funded_reserve,
+                        receiver_pays_open_fee: lsp_terms.receiver_pays_open_fee,
+                        has_ready_channel,
+                        local_ckb_reserve,
+                    })
                 });
                 let _ = reply.send(terms.ok_or_else(|| err.to_string()));
             }
@@ -6469,10 +6487,13 @@ where
                 let registered_for_asset = state.jit.serves_asset(&next_node_id, &udt_type_script);
                 let receiver_pays_open_fee = udt_type_script.is_none()
                     && state.jit.peer_receiver_pays_open_fee(&next_node_id);
-                let meets_min_amount = if udt_type_script.is_none() {
-                    amount_to_forward >= state.jit.config().min_amount.max(state.tlc_min_value)
-                } else {
-                    amount_to_forward >= state.jit.config().udt_min_amount
+                let meets_min_amount = match udt_type_script.as_ref() {
+                    None => amount_to_forward >= state.jit.config().min_amount.max(state.tlc_min_value),
+                    Some(script) => state
+                        .jit
+                        .config()
+                        .udt_policy(script)
+                        .is_some_and(|policy| amount_to_forward >= policy.min_amount),
                 };
                 let min_expiry_limit = tlc_expiry_delta.saturating_add(DEFAULT_TLC_EXPIRY_DELTA);
                 let jit_open_eligible = !has_asset_channel
@@ -6481,9 +6502,11 @@ where
                     && state.is_peer_available(&next_node_id)
                     && meets_min_amount
                     && tlc_expiry_limit >= min_expiry_limit
-                    && !state
-                        .jit
-                        .amount_exceeds_registration(&next_node_id, amount_to_forward);
+                    && !state.jit.amount_exceeds_registration(
+                        &next_node_id,
+                        &udt_type_script,
+                        amount_to_forward,
+                    );
                 let allow_equal_fee = if !jit_open_eligible {
                     false
                 } else if udt_type_script.is_some() {
@@ -8623,7 +8646,7 @@ where
         let Some(current_peer) = self.public.peer_session_map.get(&pubkey).cloned() else {
             // Unconditionally clear buffered pre-Init registrations even when inbound
             // eviction already removed the session map entry.
-            self.fiber.jit.take_pending_register(&pubkey);
+            self.fiber.jit.take_pending_registers(&pubkey);
             debug!("Ignoring disconnect for peer {pubkey:?} on unknown session {session_id:?}");
             return;
         };
@@ -8788,20 +8811,25 @@ where
         self.fiber
             .maybe_send_jit_channel_register(peer_pubkey)
             .await;
+        let pending_registers = self.fiber.jit.take_pending_registers(&peer_pubkey);
         let registered = if self.fiber.jit.lsp_pubkey() == Some(peer_pubkey) {
-            if let Some(register) = self.fiber.jit.take_pending_register(&peer_pubkey) {
-                if self.fiber.peer_advertises_jit(&peer_pubkey) {
+            if self.fiber.peer_advertises_jit(&peer_pubkey) {
+                for register in pending_registers {
                     self.fiber.note_jit_lsp_ack(peer_pubkey, &register);
                 }
             }
             false
         } else {
-            self.fiber
-                .jit
-                .take_pending_register(&peer_pubkey)
-                .is_some_and(|register| {
-                    self.fiber.apply_jit_channel_register(peer_pubkey, register)
-                })
+            let mut any_registered = false;
+            for register in pending_registers {
+                if self
+                    .fiber
+                    .apply_jit_channel_register(peer_pubkey, register)
+                {
+                    any_registered = true;
+                }
+            }
+            any_registered
         };
         if registered {
             self.fiber
@@ -10397,22 +10425,24 @@ where
                     &channel_actor_state.funding_udt_type_script,
                 ) {
                     let local_reserved = local_reserved_cap.as_u64();
-                    let remaining_budget = if channel_actor_state.funding_udt_type_script.is_some()
-                    {
-                        self.jit
-                            .config()
-                            .udt_ckb_capacity
-                            .saturating_sub(local_reserved)
-                    } else {
-                        let used_ckb =
-                            channel_actor_state
-                                .to_local_amount
-                                .saturating_add(u128::from(
-                                    channel_actor_state.local_reserved_ckb_amount,
-                                ));
-                        u64::try_from(self.jit.config().max_funding.saturating_sub(used_ckb))
-                            .unwrap_or(u64::MAX)
-                    };
+                    let remaining_budget =
+                        match channel_actor_state.funding_udt_type_script.as_ref() {
+                            Some(script) => self
+                                .jit
+                                .config()
+                                .udt_policy(script)
+                                .map_or(0, |policy| policy.ckb_capacity)
+                                .saturating_sub(local_reserved),
+                            None => {
+                                let used_ckb = channel_actor_state.to_local_amount.saturating_add(
+                                    u128::from(channel_actor_state.local_reserved_ckb_amount),
+                                );
+                                u64::try_from(
+                                    self.jit.config().max_funding.saturating_sub(used_ckb),
+                                )
+                                .unwrap_or(u64::MAX)
+                            }
+                        };
                     let cap = remaining_budget.min(local_reserved);
                     if let Some(saved_cap) = self.jit.sponsored_channel_cap(&channel_id) {
                         ephemeral_config.sponsor_remote_reserve_max_ckb = Some(saved_cap.min(cap));
@@ -13888,7 +13918,7 @@ where
             return None;
         }
 
-        if self.jit.amount_exceeds_registration(&target, amount) {
+        if self.jit.amount_exceeds_registration(&target, &asset, amount) {
             self.record_jit_rejection_probe_failure(&session);
             self.fail_jit_payment(payment_hash, "amount exceeds receiver JIT maximum")
                 .await;
@@ -13906,7 +13936,7 @@ where
             return None;
         }
 
-        // jit_min_amount is a CKB shannon minimum; jit_udt_min_amount is a token minimum.
+        // jit.min_amount is a CKB shannon minimum; per-UDT min_amount is a token minimum.
         // A CKB JIT channel also inherits the node's tlc_min_value, so refuse amounts below it
         // before queueing or opening an unusable channel.
         if asset.is_none() && amount < self.jit.config().min_amount.max(self.tlc_min_value) {
@@ -13915,11 +13945,18 @@ where
                 .await;
             return None;
         }
-        if asset.is_some() && amount < self.jit.config().udt_min_amount {
-            self.record_jit_rejection_probe_failure(&session);
-            self.fail_jit_payment(payment_hash, "amount is below JIT UDT minimum")
-                .await;
-            return None;
+        if let Some(script) = asset.as_ref() {
+            let Some(udt_policy) = self.jit.config().udt_policy(script) else {
+                self.fail_jit_payment(payment_hash, "JIT UDT script is not configured")
+                    .await;
+                return None;
+            };
+            if amount < udt_policy.min_amount {
+                self.record_jit_rejection_probe_failure(&session);
+                self.fail_jit_payment(payment_hash, "amount is below JIT UDT minimum")
+                    .await;
+                return None;
+            }
         }
 
         let min_expiry_limit = session
@@ -13985,17 +14022,17 @@ where
         }
 
         if let Some(script) = asset.as_ref() {
-            if self.jit.config().udt_type_script.as_ref() != Some(script) {
+            let Some(udt_policy) = self.jit.config().udt_policy(script) else {
                 self.fail_jit_payment(payment_hash, "JIT UDT script is not configured")
                     .await;
                 return None;
-            }
+            };
             if !check_udt_script(script) {
                 self.fail_jit_payment(payment_hash, "JIT UDT script is not in udt_whitelist")
                     .await;
                 return None;
             }
-            if amount > self.jit.config().udt_max_funding {
+            if amount > udt_policy.max_funding {
                 self.fail_jit_payment(payment_hash, "JIT funding amount exceeds maximum")
                     .await;
                 return None;
@@ -14030,21 +14067,11 @@ where
             pre_broadcast_reserve_ckb,
             open_fee_carve_out,
         ) = if let Some(script) = asset.clone() {
-            if self.jit.config().udt_type_script.as_ref() != Some(&script) {
+            let Some(udt_policy) = self.jit.config().udt_policy(&script) else {
                 self.fail_jit_payment(payment_hash, "JIT UDT script is not configured")
                     .await;
                 return None;
-            }
-            if !check_udt_script(&script) {
-                self.fail_jit_payment(payment_hash, "JIT UDT script is not in udt_whitelist")
-                    .await;
-                return None;
-            }
-            if amount > self.jit.config().udt_max_funding {
-                self.fail_jit_payment(payment_hash, "JIT funding amount exceeds maximum")
-                    .await;
-                return None;
-            }
+            };
             // funding_amount is the token count. The CKB locked for the cell is
             // the protocol reserved capacity, checked against the configured budget.
             let reserved =
@@ -14065,7 +14092,7 @@ where
                 } else {
                     reserved
                 };
-            if required_ckb_capacity > self.jit.config().udt_ckb_capacity {
+            if required_ckb_capacity > udt_policy.ckb_capacity {
                 self.fail_jit_payment(
                     payment_hash,
                     "JIT UDT cell capacity exceeds configured CKB capacity",
@@ -14251,19 +14278,20 @@ where
             ) {
                 Ok(local_reserved) => {
                     let local_reserved = local_reserved.as_u64();
-                    let remaining_budget = if open_channel.funding_udt_type_script.is_some() {
-                        self.jit
+                    let remaining_budget = match open_channel.funding_udt_type_script.as_ref() {
+                        Some(script) => self
+                            .jit
                             .config()
-                            .udt_ckb_capacity
-                            .saturating_sub(local_reserved)
-                    } else {
-                        u64::try_from(
+                            .udt_policy(script)
+                            .map_or(0, |policy| policy.ckb_capacity)
+                            .saturating_sub(local_reserved),
+                        None => u64::try_from(
                             self.jit
                                 .config()
                                 .max_funding
                                 .saturating_sub(open_channel.funding_amount),
                         )
-                        .unwrap_or(u64::MAX)
+                        .unwrap_or(u64::MAX),
                     };
                     let cap = remaining_budget.min(local_reserved);
                     self.peer_will_be_sponsored_for_reserve(&target, cap)
@@ -14403,14 +14431,20 @@ where
             debug_event!(self.network, "JitChannelRegisterRejected");
             return false;
         }
-        if register.funding_udt_type_script != self.jit.config().udt_type_script {
-            let udt_only_lsp = !is_lsp_ack
-                && self.jit.config().udt_type_script.is_some()
-                && self.jit.config().max_funding == 0;
-            if is_lsp_ack || register.funding_udt_type_script.is_some() || udt_only_lsp {
-                debug_event!(self.network, "JitChannelRegisterRejected");
-                return false;
+        let asset_supported = if is_lsp_ack {
+            self.jit
+                .config()
+                .receiver_max_amount(&register.funding_udt_type_script)
+                .is_some()
+        } else {
+            match register.funding_udt_type_script.as_ref() {
+                None => self.jit.config().serves_ckb(),
+                Some(script) => self.jit.config().udt_policy(script).is_some(),
             }
+        };
+        if !asset_supported {
+            debug_event!(self.network, "JitChannelRegisterRejected");
+            return false;
         }
         if is_lsp_ack {
             // Init carries the peer's features. An acknowledgement that arrives
@@ -14521,29 +14555,30 @@ where
             debug_event!(self.network, "JitChannelRegisterRejected");
             return false;
         }
-        let open_fee = if let Some(script) = register.funding_udt_type_script.as_ref() {
+        let (open_fee, min_amount) = if let Some(script) = register.funding_udt_type_script.as_ref()
+        {
             // UDT charges 0. The configured CKB fee is not quoted and is not
             // added to the token amount. A script this node does not fund is silence.
-            if self.jit.config().udt_type_script.as_ref() != Some(script) {
+            let Some(policy) = self.jit.config().udt_policy(script) else {
                 debug!(
                     peer = format!("{peer_pubkey:?}"),
                     "Rejecting JitChannelRegister: UDT script is not configured"
                 );
                 debug_event!(self.network, "JitChannelRegisterRejected");
                 return false;
-            }
+            };
             if !check_udt_script(script) {
                 warn!(
                     peer = format!("{peer_pubkey:?}"),
-                    "Rejecting JitChannelRegister: jit_udt_type_script is not in ckb.udt_whitelist"
+                    "Rejecting JitChannelRegister: UDT script is not in ckb.udt_whitelist"
                 );
                 debug_event!(self.network, "JitChannelRegisterRejected");
                 return false;
             }
-            if self.jit.config().udt_max_funding == 0 {
+            if policy.max_funding == 0 {
                 debug!(
                     peer = format!("{peer_pubkey:?}"),
-                    "Rejecting JitChannelRegister: jit_udt_max_funding is 0"
+                    "Rejecting JitChannelRegister: UDT max_funding is 0"
                 );
                 debug_event!(self.network, "JitChannelRegisterRejected");
                 return false;
@@ -14556,10 +14591,10 @@ where
                     } else {
                         cap
                     };
-                    if required > self.jit.config().udt_ckb_capacity {
+                    if required > policy.ckb_capacity {
                         debug!(
                             peer = format!("{peer_pubkey:?}"),
-                            "Rejecting JitChannelRegister: jit_udt_ckb_capacity is below reserved capacity"
+                            "Rejecting JitChannelRegister: UDT ckb_capacity is below reserved capacity"
                         );
                         debug_event!(self.network, "JitChannelRegisterRejected");
                         return false;
@@ -14575,9 +14610,9 @@ where
                     return false;
                 }
             }
-            0
+            (0, policy.min_amount)
         } else {
-            if self.jit.config().udt_type_script.is_some() && self.jit.config().max_funding == 0 {
+            if !self.jit.config().serves_ckb() {
                 debug!(
                     peer = format!("{peer_pubkey:?}"),
                     "Rejecting JitChannelRegister: node is configured for UDT JIT only"
@@ -14585,7 +14620,7 @@ where
                 debug_event!(self.network, "JitChannelRegisterRejected");
                 return false;
             }
-            match self.jit.quoted_open_fee() {
+            let open_fee = match self.jit.quoted_open_fee() {
                 Ok(open_fee) => open_fee,
                 Err(reason) => {
                     debug!(
@@ -14595,7 +14630,8 @@ where
                     debug_event!(self.network, "JitChannelRegisterRejected");
                     return false;
                 }
-            }
+            };
+            (open_fee, self.jit.config().min_amount.max(self.tlc_min_value))
         };
         let mut register = register;
         register.open_fee = open_fee;
@@ -14606,12 +14642,11 @@ where
             self.jit.config().self_funded_reserve && is_ckb && register.receiver_pays_open_fee;
         register.self_funded_reserve = allow_carve_out;
         register.receiver_pays_open_fee = receiver_pays_open_fee;
-        register.min_amount = if is_ckb {
-            self.jit.config().min_amount.max(self.tlc_min_value)
-        } else {
-            self.jit.config().udt_min_amount
-        };
-        if let Some(existing) = self.jit.registration(&peer_pubkey) {
+        register.min_amount = min_amount;
+        if let Some(existing) = self
+            .jit
+            .registration(&peer_pubkey, &register.funding_udt_type_script)
+        {
             if existing != &register {
                 debug!(
                     peer = format!("{peer_pubkey:?}"),
@@ -14669,9 +14704,9 @@ where
                     expected_credit = expected_credit.saturating_add(u128::from(cap.as_u64()));
                 }
             }
-            if self.jit.lsp_receiver_pays_open_fee() {
+            if self.jit.lsp_receiver_pays_open_fee(&None) {
                 expected_credit =
-                    expected_credit.saturating_add(self.jit.lsp_open_fee().unwrap_or(0));
+                    expected_credit.saturating_add(self.jit.lsp_open_fee(&None).unwrap_or(0));
             }
         }
         let max_existing_ready_remote_balance = self
@@ -14726,32 +14761,15 @@ where
             );
             return;
         }
-        if self
-            .jit
-            .config()
-            .max_amount
-            .is_none_or(|max_amount| max_amount == 0)
-        {
+        let assets = self.jit.config().receiver_configured_assets();
+        if assets.is_empty() {
             debug!(
                 peer = format!("{peer_pubkey:?}"),
-                "Skipping JitChannelRegister: jit_max_amount is unset or zero"
+                "Skipping JitChannelRegister: no JIT asset has max_amount set"
             );
             return;
         }
-        if self
-            .jit
-            .config()
-            .udt_type_script
-            .as_ref()
-            .is_some_and(|script| !check_udt_script(script))
-        {
-            warn!(
-                peer = format!("{peer_pubkey:?}"),
-                "Skipping JitChannelRegister: jit_udt_type_script is not in ckb.udt_whitelist"
-            );
-            return;
-        }
-        let self_funded_reserve = if self.jit.config().udt_type_script.is_none() {
+        let self_funded_reserve = if assets.contains(&None) {
             let local_reserved = reserved_capacity(&self.default_shutdown_script, &None)
                 .map(|c| c.as_u64())
                 .unwrap_or(0);
@@ -14793,22 +14811,41 @@ where
         } else {
             false
         };
-        let outbound = self.jit.outbound_register(self_funded_reserve);
-        let outbound_self_funded = outbound.self_funded_reserve();
-        let outbound_receiver_pays_fee = outbound.receiver_pays_open_fee();
-        let message = FiberMessage::jit_channel_register(outbound);
-        match self.send_fiber_message(&peer_pubkey, message).await {
-            Ok(()) => {
-                self.jit
-                    .record_outbound_register(outbound_self_funded, outbound_receiver_pays_fee);
-                debug_event!(self.network, "JitChannelRegisterSent");
+        for asset in assets {
+            if let Some(script) = asset.as_ref() {
+                if !check_udt_script(script) {
+                    warn!(
+                        peer = format!("{peer_pubkey:?}"),
+                        "Skipping JitChannelRegister: UDT script is not in ckb.udt_whitelist"
+                    );
+                    continue;
+                }
             }
-            Err(err) => {
-                error!(
-                    peer = format!("{peer_pubkey:?}"),
-                    %err,
-                    "Failed to send JitChannelRegister"
-                );
+            let Some(outbound) = self
+                .jit
+                .outbound_register(&asset, asset.is_none() && self_funded_reserve)
+            else {
+                continue;
+            };
+            let outbound_self_funded = outbound.self_funded_reserve();
+            let outbound_receiver_pays_fee = outbound.receiver_pays_open_fee();
+            let message = FiberMessage::jit_channel_register(outbound);
+            match self.send_fiber_message(&peer_pubkey, message).await {
+                Ok(()) => {
+                    self.jit.record_outbound_register(
+                        asset,
+                        outbound_self_funded,
+                        outbound_receiver_pays_fee,
+                    );
+                    debug_event!(self.network, "JitChannelRegisterSent");
+                }
+                Err(err) => {
+                    error!(
+                        peer = format!("{peer_pubkey:?}"),
+                        %err,
+                        "Failed to send JitChannelRegister"
+                    );
+                }
             }
         }
     }

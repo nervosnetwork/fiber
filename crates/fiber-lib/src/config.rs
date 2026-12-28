@@ -46,22 +46,18 @@ pub(crate) fn validate_jit_udt_whitelist(
     ckb: &CkbConfig,
     services: &[Service],
 ) -> std::result::Result<(), String> {
-    if !services.contains(&Service::FIBER) || !services.contains(&Service::CkbChain) {
+    if !services.contains(&Service::FIBER)
+        || !services.contains(&Service::CkbChain)
+        || fiber.jit.udts.is_empty()
+    {
         return Ok(());
     }
-    let Some(script) = fiber.jit_udt_type_script() else {
-        return Ok(());
-    };
-    let whitelisted = ckb.udt_whitelist.as_ref().is_some_and(|wl| {
-        crate::ckb::config::UdtCfgInfosExt::find_matching_udt(wl, &script).is_some()
-    });
-    if !whitelisted {
+    let Some(whitelist) = ckb.udt_whitelist.as_ref() else {
         return Err(
-            "invalid fiber-jit-udt-type-script: script must be configured in ckb.udt_whitelist"
-                .to_string(),
+            "invalid fiber.jit.udts: entries must be configured in ckb.udt_whitelist".to_string(),
         );
-    }
-    Ok(())
+    };
+    fiber.jit.resolve_udts(whitelist).map(|_| ())
 }
 
 #[derive(Serialize, Deserialize, Parser, Copy, Clone, Debug, PartialEq)]

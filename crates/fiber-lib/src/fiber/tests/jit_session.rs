@@ -1,9 +1,11 @@
+use std::collections::HashMap;
+
 use ckb_types::packed::Script;
 use ckb_types::prelude::{Builder, Entity, Pack};
 use fiber_types::{ChannelFlags, Hash256, Pubkey};
 use musig2::SecNonce;
 
-use crate::fiber::config::JitChannelConfig;
+use crate::fiber::config::{JitChannelConfig, JitUdtPolicy};
 use crate::fiber::jit::{jit_channel_funding_amount, JitInboundOpen, JitSession};
 use crate::fiber::types::{JitChannelRegister, OpenChannelV2};
 use crate::{gen_rand_fiber_private_key, gen_rand_fiber_public_key};
@@ -93,17 +95,17 @@ fn inbound_cushion_stays_inside_the_registered_maximum() {
 fn lsp_ack_keeps_the_first_open_fee() {
     let peer = gen_rand_fiber_public_key();
     let mut session = capped_session(peer);
-    session.record_outbound_register(false, false);
+    session.record_outbound_register(None, false, false);
     assert!(session.accept_lsp(peer, &register(100)));
-    assert_eq!(session.lsp_open_fee(), Some(100));
+    assert_eq!(session.lsp_open_fee(&None), Some(100));
     assert!(!session.accept_lsp(peer, &register(500)));
-    assert_eq!(session.lsp_open_fee(), Some(100));
+    assert_eq!(session.lsp_open_fee(&None), Some(100));
     assert!(session.accept_lsp(peer, &register(100)));
     session.clear_session(peer);
-    assert!(session.lsp_open_fee().is_none());
-    session.record_outbound_register(false, false);
+    assert!(session.lsp_open_fee(&None).is_none());
+    session.record_outbound_register(None, false, false);
     assert!(session.accept_lsp(peer, &register(500)));
-    assert_eq!(session.lsp_open_fee(), Some(500));
+    assert_eq!(session.lsp_open_fee(&None), Some(500));
 }
 
 #[test]
@@ -115,11 +117,11 @@ fn lsp_ack_rejects_an_open_fee_above_the_receiver_maximum() {
         max_open_fee: Some(100),
         ..JitChannelConfig::default()
     });
-    session.record_outbound_register(false, false);
+    session.record_outbound_register(None, false, false);
     assert!(!session.accept_lsp(peer, &register(101)));
-    assert!(session.lsp_open_fee().is_none());
+    assert!(session.lsp_open_fee(&None).is_none());
     assert!(session.accept_lsp(peer, &register(100)));
-    assert_eq!(session.lsp_open_fee(), Some(100));
+    assert_eq!(session.lsp_open_fee(&None), Some(100));
 }
 
 fn inbound_open(amount: u128, flags: ChannelFlags, udt: bool) -> OpenChannelV2 {
@@ -153,7 +155,7 @@ fn inbound_open(amount: u128, flags: ChannelFlags, udt: bool) -> OpenChannelV2 {
 fn classify_open_aborts_public_udt_and_uncapped_opens() {
     let peer = gen_rand_fiber_public_key();
     let mut session = capped_session(peer);
-    session.record_outbound_register(false, false);
+    session.record_outbound_register(None, false, false);
     assert!(session.accept_lsp(peer, &register(0)));
     let private = inbound_open(50, ChannelFlags::empty(), false);
     assert!(matches!(
@@ -192,7 +194,7 @@ fn classify_open_aborts_public_udt_and_uncapped_opens() {
         max_open_fee: Some(0),
         ..JitChannelConfig::default()
     });
-    uncapped.record_outbound_register(false, false);
+    uncapped.record_outbound_register(None, false, false);
     assert!(!uncapped.accept_lsp(
         peer,
         &JitChannelRegister {
@@ -214,7 +216,7 @@ fn classify_open_aborts_public_udt_and_uncapped_opens() {
         max_open_fee: Some(0),
         ..JitChannelConfig::default()
     });
-    zero_capped.record_outbound_register(false, false);
+    zero_capped.record_outbound_register(None, false, false);
     assert!(!zero_capped.accept_lsp(
         peer,
         &JitChannelRegister {
@@ -231,52 +233,71 @@ fn classify_open_aborts_public_udt_and_uncapped_opens() {
 fn udt_ack_requires_the_registered_script_and_zero_fee() {
     let peer = gen_rand_fiber_public_key();
     let script = Script::default();
+    let mut udts = HashMap::new();
+    udts.insert(
+        script.clone(),
+        JitUdtPolicy {
+            max_amount: Some(1_000),
+            ..JitUdtPolicy::default()
+        },
+    );
     let config = JitChannelConfig {
         lsp_pubkey: Some(peer),
-        max_amount: Some(1_000),
+        max_amount: None,
         max_open_fee: Some(u128::MAX),
-        udt_type_script: Some(script.clone()),
+        udts,
+        has_configured_udts: true,
         ..JitChannelConfig::default()
     };
     let ack = JitChannelRegister {
-        funding_udt_type_script: Some(script),
+        funding_udt_type_script: Some(script.clone()),
         max_amount: 1_000,
         open_fee: 0,
         min_amount: 0,
         flags: 0,
     };
     let mut session = JitSession::new(config.clone());
-    session.record_outbound_register(false, false);
+    session.record_outbound_register(Some(script.clone()), false, false);
     assert!(session.accept_lsp(peer, &ack));
-    assert_eq!(session.lsp_open_fee(), Some(0));
+    assert_eq!(session.lsp_open_fee(&Some(script.clone())), Some(0));
 
     let mut priced = ack.clone();
     priced.open_fee = 1;
     let mut session = JitSession::new(config.clone());
-    session.record_outbound_register(false, false);
+    session.record_outbound_register(Some(script.clone()), false, false);
     assert!(!session.accept_lsp(peer, &priced));
-    assert!(session.lsp_open_fee().is_none());
+    assert!(session.lsp_open_fee(&Some(script.clone())).is_none());
 
     let mut ckb = ack.clone();
     ckb.funding_udt_type_script = None;
     let mut session = JitSession::new(config);
-    session.record_outbound_register(false, false);
+    session.record_outbound_register(Some(script.clone()), false, false);
     assert!(!session.accept_lsp(peer, &ckb));
-    assert!(session.lsp_open_fee().is_none());
+    assert!(session.lsp_open_fee(&Some(script)).is_none());
+    assert!(session.lsp_open_fee(&None).is_none());
 }
 
 #[test]
 fn classify_open_accepts_only_the_registered_udt() {
     let peer = gen_rand_fiber_public_key();
     let script = Script::default();
+    let mut udts = HashMap::new();
+    udts.insert(
+        script.clone(),
+        JitUdtPolicy {
+            max_amount: Some(100),
+            ..JitUdtPolicy::default()
+        },
+    );
     let mut session = JitSession::new(JitChannelConfig {
         lsp_pubkey: Some(peer),
-        max_amount: Some(100),
+        max_amount: None,
         max_open_fee: Some(0),
-        udt_type_script: Some(script.clone()),
+        udts,
+        has_configured_udts: true,
         ..JitChannelConfig::default()
     });
-    session.record_outbound_register(false, false);
+    session.record_outbound_register(Some(script.clone()), false, false);
     assert!(session.accept_lsp(
         peer,
         &JitChannelRegister {
@@ -608,29 +629,29 @@ fn lsp_ack_rejects_flag_upgrades_and_mid_session_self_funded_flip() {
     assert!(!session.accept_lsp(peer, &flagged_ack));
 
     // Outbound register without flags must reject flagged ack.
-    session.record_outbound_register(false, false);
+    session.record_outbound_register(None, false, false);
     assert!(!session.accept_lsp(peer, &flagged_ack));
 
     // Outbound without self_funded_reserve must reject ack asserting self_funded_reserve.
-    session.record_outbound_register(false, true);
+    session.record_outbound_register(None, false, true);
     assert!(!session.accept_lsp(peer, &flagged_ack));
 
     // Outbound with both flags accepts matching ack, then rejects mid-session flip.
-    session.record_outbound_register(true, true);
+    session.record_outbound_register(None, true, true);
     assert!(session.accept_lsp(peer, &flagged_ack));
-    assert!(session.lsp_self_funded_reserve());
+    assert!(session.lsp_self_funded_reserve(&None));
 
     let mut flipped = flagged_ack.clone();
     flipped.flags = JIT_REGISTER_FLAG_RECEIVER_PAYS_OPEN_FEE;
     assert!(!session.accept_lsp(peer, &flipped));
-    assert!(session.lsp_self_funded_reserve());
+    assert!(session.lsp_self_funded_reserve(&None));
 }
 
 #[test]
 fn classify_open_enforces_tlc_floors_and_active_invoice() {
     let peer = gen_rand_fiber_public_key();
     let mut session = capped_session(peer);
-    session.record_outbound_register(false, false);
+    session.record_outbound_register(None, false, false);
     assert!(session.accept_lsp(peer, &register(0)));
 
     let mut zero_tlc_num = inbound_open(50, ChannelFlags::empty(), false);
@@ -766,18 +787,212 @@ fn enqueue_caps_and_ip_bucket_pre_broadcast_accounting() {
 fn lsp_ack_rejects_mid_session_min_amount_mutation() {
     let peer = gen_rand_fiber_public_key();
     let mut session = capped_session(peer);
-    session.record_outbound_register(false, false);
+    session.record_outbound_register(None, false, false);
     let mut ack = register(0);
     ack.min_amount = 500;
     assert!(session.accept_lsp(peer, &ack));
-    assert_eq!(session.lsp_min_amount(), Some(500));
+    assert_eq!(session.lsp_min_amount(&None), Some(500));
 
     let mut mutated = ack.clone();
     mutated.min_amount = 999;
     assert!(!session.accept_lsp(peer, &mutated));
-    assert_eq!(session.lsp_min_amount(), Some(500));
+    assert_eq!(session.lsp_min_amount(&None), Some(500));
 
     mutated.min_amount = 0;
     assert!(!session.accept_lsp(peer, &mutated));
-    assert_eq!(session.lsp_min_amount(), Some(500));
+    assert_eq!(session.lsp_min_amount(&None), Some(500));
+}
+
+#[test]
+fn multi_asset_session_tracks_ckb_and_multiple_udts_independently() {
+    let peer = gen_rand_fiber_public_key();
+    let udt_a = Script::new_builder().args([9u8; 32].as_slice()).build();
+    let udt_b = Script::new_builder().args([8u8; 32].as_slice()).build();
+    let udt_c = Script::new_builder().args([7u8; 32].as_slice()).build();
+
+    let mut udts = HashMap::new();
+    udts.insert(
+        udt_a.clone(),
+        JitUdtPolicy {
+            min_amount: 10,
+            max_funding: 5_000,
+            ckb_capacity: 1_000,
+            max_amount: Some(1_000),
+        },
+    );
+    udts.insert(
+        udt_b.clone(),
+        JitUdtPolicy {
+            min_amount: 20,
+            max_funding: 8_000,
+            ckb_capacity: 1_000,
+            max_amount: Some(2_000),
+        },
+    );
+    let config = JitChannelConfig {
+        lsp_pubkey: Some(peer),
+        max_amount: Some(10_000),
+        max_open_fee: Some(500),
+        udts,
+        has_configured_udts: true,
+        ..JitChannelConfig::default()
+    };
+
+    let mut session = JitSession::new(config);
+    session.record_outbound_register(None, false, false);
+    session.record_outbound_register(Some(udt_a.clone()), false, false);
+    session.record_outbound_register(Some(udt_b.clone()), false, false);
+
+    assert!(session.accept_lsp(
+        peer,
+        &JitChannelRegister {
+            funding_udt_type_script: None,
+            max_amount: 10_000,
+            open_fee: 250,
+            min_amount: 100,
+            flags: 0,
+        }
+    ));
+    assert!(session.accept_lsp(
+        peer,
+        &JitChannelRegister {
+            funding_udt_type_script: Some(udt_a.clone()),
+            max_amount: 1_000,
+            open_fee: 0,
+            min_amount: 10,
+            flags: 0,
+        }
+    ));
+    assert!(session.accept_lsp(
+        peer,
+        &JitChannelRegister {
+            funding_udt_type_script: Some(udt_b.clone()),
+            max_amount: 2_000,
+            open_fee: 0,
+            min_amount: 20,
+            flags: 0,
+        }
+    ));
+
+    assert_eq!(session.lsp_open_fee(&None), Some(250));
+    assert_eq!(session.lsp_min_amount(&None), Some(100));
+    assert_eq!(session.lsp_open_fee(&Some(udt_a.clone())), Some(0));
+    assert_eq!(session.lsp_min_amount(&Some(udt_a.clone())), Some(10));
+    assert_eq!(session.lsp_open_fee(&Some(udt_b.clone())), Some(0));
+    assert_eq!(session.lsp_min_amount(&Some(udt_b.clone())), Some(20));
+
+    // Mutating UDT A mid-session fails without disturbing CKB or UDT B.
+    assert!(!session.accept_lsp(
+        peer,
+        &JitChannelRegister {
+            funding_udt_type_script: Some(udt_a.clone()),
+            max_amount: 1_000,
+            open_fee: 0,
+            min_amount: 99,
+            flags: 0,
+        }
+    ));
+    assert_eq!(session.lsp_min_amount(&Some(udt_a.clone())), Some(10));
+    assert_eq!(session.lsp_min_amount(&Some(udt_b.clone())), Some(20));
+    assert_eq!(session.lsp_open_fee(&None), Some(250));
+
+    // classify_open accepts registered assets within their own max_amount and aborts unconfigured UDT C.
+    let ckb_open = inbound_open(5_000, ChannelFlags::empty(), false);
+    assert!(matches!(
+        session.classify_open(peer, &ckb_open, false, 1, true),
+        JitInboundOpen::Accept
+    ));
+    let mut udt_a_open = inbound_open(1_000, ChannelFlags::empty(), true);
+    udt_a_open.funding_udt_type_script = Some(udt_a.clone());
+    assert!(matches!(
+        session.classify_open(peer, &udt_a_open, false, 1, true),
+        JitInboundOpen::Accept
+    ));
+    let mut udt_a_too_big = udt_a_open.clone();
+    udt_a_too_big.funding_amount = 1_001;
+    assert!(matches!(
+        session.classify_open(peer, &udt_a_too_big, false, 1, true),
+        JitInboundOpen::Abort(_)
+    ));
+    let mut udt_b_open = inbound_open(1_500, ChannelFlags::empty(), true);
+    udt_b_open.funding_udt_type_script = Some(udt_b.clone());
+    assert!(matches!(
+        session.classify_open(peer, &udt_b_open, false, 1, true),
+        JitInboundOpen::Accept
+    ));
+    let mut udt_c_open = inbound_open(100, ChannelFlags::empty(), true);
+    udt_c_open.funding_udt_type_script = Some(udt_c.clone());
+    assert!(matches!(
+        session.classify_open(peer, &udt_c_open, false, 1, true),
+        JitInboundOpen::Abort(_)
+    ));
+
+    // Pre-Init pending_registers preserves CKB + UDT A + UDT B without overwriting, and enforces asset cap.
+    assert!(session.queue_register(
+        peer,
+        JitChannelRegister {
+            funding_udt_type_script: None,
+            max_amount: 10_000,
+            open_fee: 0,
+            min_amount: 0,
+            flags: 0,
+        }
+        .into()
+    ));
+    assert!(session.queue_register(
+        peer,
+        JitChannelRegister {
+            funding_udt_type_script: Some(udt_a.clone()),
+            max_amount: 1_000,
+            open_fee: 0,
+            min_amount: 0,
+            flags: 0,
+        }
+        .into()
+    ));
+    assert!(session.queue_register(
+        peer,
+        JitChannelRegister {
+            funding_udt_type_script: Some(udt_b.clone()),
+            max_amount: 2_000,
+            open_fee: 0,
+            min_amount: 0,
+            flags: 0,
+        }
+        .into()
+    ));
+    assert!(!session.queue_register(
+        peer,
+        JitChannelRegister {
+            funding_udt_type_script: Some(udt_c),
+            max_amount: 100,
+            open_fee: 0,
+            min_amount: 0,
+            flags: 0,
+        }
+        .into()
+    ));
+    let pending = session.take_pending_registers(&peer);
+    assert_eq!(pending.len(), 3);
+    assert!(pending[0].funding_udt_type_script.is_none());
+    assert_eq!(
+        pending
+            .iter()
+            .filter(|r| r.funding_udt_type_script == Some(udt_a.clone()))
+            .count(),
+        1
+    );
+    assert_eq!(
+        pending
+            .iter()
+            .filter(|r| r.funding_udt_type_script == Some(udt_b.clone()))
+            .count(),
+        1
+    );
+
+    // clear_session removes all asset terms.
+    session.clear_session(peer);
+    assert!(session.lsp_open_fee(&None).is_none());
+    assert!(session.lsp_open_fee(&Some(udt_a)).is_none());
+    assert!(session.lsp_open_fee(&Some(udt_b)).is_none());
 }

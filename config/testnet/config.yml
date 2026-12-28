@@ -25,34 +25,39 @@ fiber:
   chain: testnet
 
   ## Just-in-time (JIT) channels (CKB amounts in shannons; UDT in token units).
-  ## Uncomment one role below. Full option details are in `fnn --help`.
+  ## Uncomment one role below. UDT entries reference `ckb.udt_whitelist` by `name`.
   ##
   ## Liquidity node (LSP):
-  # jit_service_enabled: true
-  # jit_open_fee: 1000
-  # jit_min_amount: 100000000
-  # jit_max_funding: 100000000000
-  # jit_inbound_cushion: 0
-  # jit_max_inflight_opens: 8
-  # jit_max_inflight_opens_per_ip: 2
-  # jit_funding_timeout_seconds: 180
-  # jit_open_failure_cooldown_seconds: 30
-  # jit_self_funded_reserve: false
-  # jit_preimage_timeout_seconds: 15
-  # jit_sponsor_receiver_reserve: false
-  # jit_sponsor_allowed_peers: []
-  # jit_sponsor_max_total_ckb: 100000000000
-  ## Ensure `max_inbound_peers` is sized generously for expected concurrent JIT receivers.
-  # jit_udt_type_script: '{"code_hash":"0x1142755a044bf2ee358cba9f2da187ce928c91cd4dc8692ded0337efa677d21a","hash_type":"type","args":"0x878fcc6f1f08d48e87bb1c3b3d5083f23f8a39c5d5c764f253b55b998526439b"}'
-  # jit_udt_min_amount: 1000000
-  # jit_udt_max_funding: 1000000000
-  # jit_udt_ckb_capacity: 20000000000
+  # jit:
+  #   service_enabled: true
+  #   open_fee: 1000
+  #   min_amount: 100000000
+  #   max_funding: 100000000000
+  #   inbound_cushion: 0
+  #   max_inflight_opens: 8
+  #   max_inflight_opens_per_ip: 2
+  #   funding_timeout_seconds: 180
+  #   open_failure_cooldown_seconds: 30
+  #   self_funded_reserve: false
+  #   preimage_timeout_seconds: 15
+  #   sponsor_receiver_reserve: false
+  #   sponsor_allowed_peers: []
+  #   sponsor_max_total_ckb: 100000000000
+  #   ## Ensure `max_inbound_peers` is sized generously for expected concurrent JIT receivers.
+  #   udts:
+  #     - name: RUSD
+  #       min_amount: 1000000
+  #       max_funding: 1000000000
+  #       ckb_capacity: 20000000000
   ##
-  ## Receiver:
-  # jit_lsp_pubkey: "PASTE_LIQUIDITY_NODE_PUBKEY"
-  # jit_max_open_fee: 1000
-  # jit_max_amount: 100000000000
-  # jit_udt_type_script: '{"code_hash":"0x1142755a044bf2ee358cba9f2da187ce928c91cd4dc8692ded0337efa677d21a","hash_type":"type","args":"0x878fcc6f1f08d48e87bb1c3b3d5083f23f8a39c5d5c764f253b55b998526439b"}'
+  ## Receiver (supports CKB and/or multiple whitelisted UDTs in one session):
+  # jit:
+  #   lsp_pubkey: "PASTE_LIQUIDITY_NODE_PUBKEY"
+  #   max_open_fee: 1000
+  #   max_amount: 100000000000
+  #   udts:
+  #     - name: RUSD
+  #       max_amount: 1000000000
 
   ## SOCKS5 proxy settings
   ## Uncomment to route all outbound P2P connections through a SOCKS5 proxy (e.g. Tor).

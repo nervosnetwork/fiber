@@ -175,12 +175,34 @@ impl MockContext {
             script_cell_deps.insert(contract, cell_deps);
         }
 
-        let mock_udt_infos = UdtCfgInfos(vec![UdtArgInfo {
-            name: "Mock UDT".to_string(),
-            script: UdtScript::default(),
-            auto_accept_amount: None,
-            cell_deps: vec![],
-        }]);
+        let mock_udt_infos = UdtCfgInfos(vec![
+            UdtArgInfo {
+                name: "Mock UDT".to_string(),
+                script: UdtScript::default(),
+                auto_accept_amount: None,
+                cell_deps: vec![],
+            },
+            UdtArgInfo {
+                name: "JIT UDT A".to_string(),
+                script: UdtScript {
+                    code_hash: H256::default(),
+                    hash_type: ckb_types::core::ScriptHashType::Data,
+                    args: format!("0x{}", hex::encode([9u8; 32])),
+                },
+                auto_accept_amount: None,
+                cell_deps: vec![],
+            },
+            UdtArgInfo {
+                name: "JIT UDT B".to_string(),
+                script: UdtScript {
+                    code_hash: H256::default(),
+                    hash_type: ckb_types::core::ScriptHashType::Data,
+                    args: format!("0x{}", hex::encode([8u8; 32])),
+                },
+                auto_accept_amount: None,
+                cell_deps: vec![],
+            },
+        ]);
 
         let contracts = ContractsInfo {
             contract_default_scripts,

@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
 
 use ckb_types::packed::Script;
+use ckb_types::prelude::Entity;
 
 use fiber_types::{
     Hash256, PersistedJit, PersistedJitCarveOut, PersistedJitOpen, PersistedJitQueue,
@@ -179,18 +180,27 @@ struct PreBroadcastJitOpen {
     ip_bucket: IpBucket,
 }
 
+/// Asset key for JIT registrations and terms (`None` = CKB, `Some(script)` = UDT).
+pub(crate) type JitAsset = Option<Script>;
+
+/// LSP-acknowledged terms for one asset in the current session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LspAssetTerms {
+    pub open_fee: u128,
+    pub min_amount: Option<u128>,
+    pub self_funded_reserve: bool,
+    pub receiver_pays_open_fee: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct JitSession {
     config: JitChannelConfig,
-    registrations: HashMap<Pubkey, JitRegistration>,
+    registrations: HashMap<Pubkey, HashMap<JitAsset, JitRegistration>>,
     registration_ips: HashMap<Pubkey, IpBucket>,
-    pending_registers: HashMap<Pubkey, JitRegistration>,
-    outbound_register_sent: Option<OutboundJitRegister>,
+    pending_registers: HashMap<Pubkey, HashMap<JitAsset, JitRegistration>>,
+    outbound_registers_sent: HashMap<JitAsset, OutboundJitRegister>,
     registered_lsp: Option<Pubkey>,
-    lsp_open_fee: Option<u128>,
-    lsp_min_amount: Option<u128>,
-    lsp_self_funded_reserve: bool,
-    lsp_receiver_pays_open_fee: bool,
+    lsp_terms: HashMap<JitAsset, LspAssetTerms>,
     opens: HashMap<Pubkey, InFlightOpen>,
     queued: HashMap<Pubkey, VecDeque<Hash256>>,
     routing_peer: HashMap<Hash256, Pubkey>,
@@ -217,12 +227,9 @@ impl JitSession {
             registrations: HashMap::new(),
             registration_ips: HashMap::new(),
             pending_registers: HashMap::new(),
-            outbound_register_sent: None,
+            outbound_registers_sent: HashMap::new(),
             registered_lsp: None,
-            lsp_open_fee: None,
-            lsp_min_amount: None,
-            lsp_self_funded_reserve: false,
-            lsp_receiver_pays_open_fee: false,
+            lsp_terms: HashMap::new(),
             opens: HashMap::new(),
             queued: HashMap::new(),
             routing_peer: HashMap::new(),
@@ -255,21 +262,26 @@ impl JitSession {
         self.config.service_enabled
     }
 
-    pub(crate) fn outbound_register(&self, self_funded_reserve: bool) -> JitChannelRegister {
+    pub(crate) fn outbound_register(
+        &self,
+        asset: &JitAsset,
+        self_funded_reserve: bool,
+    ) -> Option<JitChannelRegister> {
+        let max_amount = self.config.receiver_max_amount(asset)?;
         let mut flags = 0;
-        if self.config.udt_type_script.is_none() {
+        if asset.is_none() {
             flags |= JIT_REGISTER_FLAG_RECEIVER_PAYS_OPEN_FEE;
             if self_funded_reserve {
                 flags |= JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE;
             }
         }
-        JitChannelRegister {
-            funding_udt_type_script: self.config.udt_type_script.clone(),
-            max_amount: self.config.max_amount.unwrap_or(0),
+        Some(JitChannelRegister {
+            funding_udt_type_script: asset.clone(),
+            max_amount,
             open_fee: 0,
             min_amount: 0,
             flags,
-        }
+        })
     }
 
     pub(crate) fn quoted_open_fee(&self) -> Result<u128, &'static str> {
@@ -280,31 +292,45 @@ impl JitSession {
         }
     }
 
-    pub(crate) fn lsp_open_fee(&self) -> Option<u128> {
-        self.lsp_open_fee
+    pub(crate) fn lsp_terms(&self, asset: &JitAsset) -> Option<LspAssetTerms> {
+        self.lsp_terms.get(asset).copied()
     }
 
-    pub(crate) fn lsp_min_amount(&self) -> Option<u128> {
-        self.lsp_min_amount
+    pub(crate) fn lsp_open_fee(&self, asset: &JitAsset) -> Option<u128> {
+        self.lsp_terms.get(asset).map(|terms| terms.open_fee)
     }
 
-    pub(crate) fn lsp_self_funded_reserve(&self) -> bool {
-        self.lsp_self_funded_reserve
+    #[cfg(test)]
+    pub(crate) fn lsp_min_amount(&self, asset: &JitAsset) -> Option<u128> {
+        self.lsp_terms.get(asset).and_then(|terms| terms.min_amount)
     }
 
-    pub(crate) fn lsp_receiver_pays_open_fee(&self) -> bool {
-        self.lsp_receiver_pays_open_fee
+    #[cfg(test)]
+    pub(crate) fn lsp_self_funded_reserve(&self, asset: &JitAsset) -> bool {
+        self.lsp_terms
+            .get(asset)
+            .is_some_and(|terms| terms.self_funded_reserve)
+    }
+
+    pub(crate) fn lsp_receiver_pays_open_fee(&self, asset: &JitAsset) -> bool {
+        self.lsp_terms
+            .get(asset)
+            .is_some_and(|terms| terms.receiver_pays_open_fee)
     }
 
     pub(crate) fn record_outbound_register(
         &mut self,
+        asset: JitAsset,
         self_funded_reserve: bool,
         receiver_pays_open_fee: bool,
     ) {
-        self.outbound_register_sent = Some(OutboundJitRegister {
-            self_funded_reserve,
-            receiver_pays_open_fee,
-        });
+        self.outbound_registers_sent.insert(
+            asset,
+            OutboundJitRegister {
+                self_funded_reserve,
+                receiver_pays_open_fee,
+            },
+        );
     }
 
     pub(crate) fn queue_register(&mut self, peer: Pubkey, register: JitRegistration) -> bool {
@@ -314,12 +340,30 @@ impl JitSession {
         {
             return false;
         }
-        self.pending_registers.insert(peer, register);
+        let max_assets = 1usize.saturating_add(self.config.udts.len());
+        let peer_map = self.pending_registers.entry(peer).or_default();
+        if !peer_map.contains_key(&register.funding_udt_type_script) && peer_map.len() >= max_assets
+        {
+            return false;
+        }
+        peer_map.insert(register.funding_udt_type_script.clone(), register);
         true
     }
 
-    pub(crate) fn take_pending_register(&mut self, peer: &Pubkey) -> Option<JitRegistration> {
-        self.pending_registers.remove(peer)
+    pub(crate) fn take_pending_registers(&mut self, peer: &Pubkey) -> Vec<JitRegistration> {
+        let Some(map) = self.pending_registers.remove(peer) else {
+            return Vec::new();
+        };
+        let mut regs: Vec<_> = map.into_values().collect();
+        regs.sort_by(
+            |a, b| match (&a.funding_udt_type_script, &b.funding_udt_type_script) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (Some(sa), Some(sb)) => sa.as_slice().cmp(sb.as_slice()),
+            },
+        );
+        regs
     }
 
     pub(crate) fn accept_lsp(&mut self, peer: Pubkey, register: &JitChannelRegister) -> bool {
@@ -328,10 +372,11 @@ impl JitSession {
     }
 
     fn accept_lsp_registration(&mut self, peer: Pubkey, register: &JitRegistration) -> bool {
-        let Some(expected) = self.config.max_amount.filter(|&max| max > 0) else {
+        let asset = &register.funding_udt_type_script;
+        let Some(expected) = self.config.receiver_max_amount(asset) else {
             return false;
         };
-        let Some(outbound) = self.outbound_register_sent else {
+        let Some(outbound) = self.outbound_registers_sent.get(asset) else {
             return false;
         };
         // Reject any LSP acknowledgement whose flags exceed what we sent.
@@ -340,38 +385,36 @@ impl JitSession {
         {
             return false;
         }
-        // A UDT acknowledgement must echo the registered script and charge no open fee.
+        // A UDT acknowledgement must echo a configured script and charge no open fee.
         // The CKB fee is not a token amount and must not be quoted on a UDT invoice.
-        if register.funding_udt_type_script != self.config.udt_type_script
-            || register.max_amount != expected
-            || register.open_fee > self.config.max_open_fee.unwrap_or(0)
-            || (self.config.udt_type_script.is_some() && register.open_fee != 0)
-            || (self.config.udt_type_script.is_some() && register.self_funded_reserve)
-            || (self.config.udt_type_script.is_some() && register.receiver_pays_open_fee)
+        if register.max_amount != expected
+            || (asset.is_none() && register.open_fee > self.config.max_open_fee.unwrap_or(0))
+            || (asset.is_some() && register.open_fee != 0)
+            || (asset.is_some() && register.self_funded_reserve)
+            || (asset.is_some() && register.receiver_pays_open_fee)
         {
             return false;
         }
-        // The first acknowledgement sets the terms quoted on invoices and accepted on opens.
-        // A later message may only repeat those exact terms; flipping open_fee,
-        // receiver_pays_open_fee, or self_funded_reserve mid-session is rejected.
-        let receiver_pays_open_fee = register.receiver_pays_open_fee;
-        let expected_min = (register.min_amount > 0).then_some(register.min_amount);
+        // The first acknowledgement for each asset sets the terms quoted on invoices
+        // and accepted on opens. A later message may only repeat those exact terms;
+        // flipping open_fee, min_amount, receiver_pays_open_fee, or self_funded_reserve
+        // mid-session is rejected.
+        let new_terms = LspAssetTerms {
+            open_fee: register.open_fee,
+            min_amount: (register.min_amount > 0).then_some(register.min_amount),
+            self_funded_reserve: register.self_funded_reserve,
+            receiver_pays_open_fee: register.receiver_pays_open_fee,
+        };
         if let Some(registered) = self.registered_lsp {
-            if registered != peer
-                || self.lsp_open_fee != Some(register.open_fee)
-                || self.lsp_min_amount != expected_min
-                || self.lsp_receiver_pays_open_fee != receiver_pays_open_fee
-                || self.lsp_self_funded_reserve != register.self_funded_reserve
-            {
+            if registered != peer {
                 return false;
             }
-            return true;
+        }
+        if let Some(existing) = self.lsp_terms.get(asset) {
+            return existing == &new_terms;
         }
         self.registered_lsp = Some(peer);
-        self.lsp_open_fee = Some(register.open_fee);
-        self.lsp_min_amount = expected_min;
-        self.lsp_self_funded_reserve = register.self_funded_reserve;
-        self.lsp_receiver_pays_open_fee = receiver_pays_open_fee;
+        self.lsp_terms.insert(asset.clone(), new_terms);
         true
     }
 
@@ -386,7 +429,10 @@ impl JitSession {
         register: JitRegistration,
         bucket: IpBucket,
     ) {
-        self.registrations.insert(peer, register);
+        self.registrations
+            .entry(peer)
+            .or_default()
+            .insert(register.funding_udt_type_script.clone(), register);
         self.registration_ips.insert(peer, bucket);
     }
 
@@ -404,32 +450,37 @@ impl JitSession {
     pub(crate) fn peer_requests_self_funded_reserve(&self, peer: &Pubkey) -> bool {
         self.config.self_funded_reserve
             && self
-                .registrations
-                .get(peer)
-                .is_some_and(|reg| reg.funding_udt_type_script.is_none() && reg.self_funded_reserve)
+                .registration(peer, &None)
+                .is_some_and(|reg| reg.self_funded_reserve)
     }
 
     pub(crate) fn peer_receiver_pays_open_fee(&self, peer: &Pubkey) -> bool {
         self.config.service_enabled
             && self.config.self_funded_reserve
-            && self.registrations.get(peer).is_some_and(|reg| {
-                reg.funding_udt_type_script.is_none() && reg.receiver_pays_open_fee
-            })
+            && self
+                .registration(peer, &None)
+                .is_some_and(|reg| reg.receiver_pays_open_fee)
     }
 
     /// The peer registered for this asset. An empty script is CKB.
-    pub(crate) fn serves_asset(&self, peer: &Pubkey, asset: &Option<Script>) -> bool {
-        self.registrations
-            .get(peer)
-            .is_some_and(|register| &register.funding_udt_type_script == asset)
+    pub(crate) fn serves_asset(&self, peer: &Pubkey, asset: &JitAsset) -> bool {
+        self.registration(peer, asset).is_some()
     }
 
     pub(crate) fn has_registration(&self, peer: &Pubkey) -> bool {
-        self.registrations.contains_key(peer)
+        self.registrations
+            .get(peer)
+            .is_some_and(|map| !map.is_empty())
     }
 
-    pub(crate) fn registration(&self, peer: &Pubkey) -> Option<&JitRegistration> {
-        self.registrations.get(peer)
+    pub(crate) fn registration(
+        &self,
+        peer: &Pubkey,
+        asset: &JitAsset,
+    ) -> Option<&JitRegistration> {
+        self.registrations
+            .get(peer)
+            .and_then(|map| map.get(asset))
     }
 
     pub(crate) fn allows_zero_open_fee(&self, next: &Pubkey) -> bool {
@@ -438,9 +489,13 @@ impl JitSession {
             && self.serves_asset(next, &None)
     }
 
-    pub(crate) fn amount_exceeds_registration(&self, peer: &Pubkey, amount: u128) -> bool {
-        self.registrations
-            .get(peer)
+    pub(crate) fn amount_exceeds_registration(
+        &self,
+        peer: &Pubkey,
+        asset: &JitAsset,
+        amount: u128,
+    ) -> bool {
+        self.registration(peer, asset)
             .is_some_and(|register| amount > register.max_amount)
     }
 
@@ -448,12 +503,9 @@ impl JitSession {
     ///
     /// Callers must not add this to a UDT amount.
     pub(crate) fn inbound_cushion_within_registration(&self, peer: &Pubkey, payment: u128) -> u128 {
-        let Some(register) = self.registrations.get(peer) else {
+        let Some(register) = self.registration(peer, &None) else {
             return 0;
         };
-        if register.funding_udt_type_script.is_some() {
-            return 0;
-        }
         self.config
             .inbound_cushion
             .min(register.max_amount.saturating_sub(payment))
@@ -463,14 +515,11 @@ impl JitSession {
         self.pending_registers.remove(&peer);
         self.registration_ips.remove(&peer);
         if self.config.lsp_pubkey == Some(peer) || self.registered_lsp == Some(peer) {
-            self.outbound_register_sent = None;
+            self.outbound_registers_sent.clear();
         }
         if self.registered_lsp == Some(peer) {
             self.registered_lsp = None;
-            self.lsp_open_fee = None;
-            self.lsp_min_amount = None;
-            self.lsp_self_funded_reserve = false;
-            self.lsp_receiver_pays_open_fee = false;
+            self.lsp_terms.clear();
         }
         self.registrations.remove(&peer).is_some()
     }
@@ -491,10 +540,13 @@ impl JitSession {
             }
             return JitInboundOpen::Pass;
         }
-        // CKB registration (empty script) aborts a UDT open. A UDT registration
-        // aborts a CKB open and any other script.
-        if open_channel.funding_udt_type_script != self.config.udt_type_script
-            || open_channel.is_public()
+        let asset = &open_channel.funding_udt_type_script;
+        let Some(terms) = self.lsp_terms.get(asset) else {
+            return JitInboundOpen::Abort(
+                "JIT receiver only accepts a two-way private channel of the registered asset",
+            );
+        };
+        if open_channel.is_public()
             || open_channel.is_one_way()
             || open_channel.is_external_funding()
         {
@@ -503,7 +555,7 @@ impl JitSession {
             );
         }
         if open_channel.is_jit_reserve_carve_out()
-            && (!self.lsp_self_funded_reserve || self.config.udt_type_script.is_some())
+            && (!terms.self_funded_reserve || asset.is_some())
         {
             return JitInboundOpen::Abort(
                 "JIT receiver did not negotiate self-funded reserve carve-out",
@@ -519,7 +571,7 @@ impl JitSession {
                 "JIT channel open must allow at least one TLC with positive value",
             );
         }
-        let Some(max_amount) = self.config.max_amount else {
+        let Some(max_amount) = self.config.receiver_max_amount(asset) else {
             return JitInboundOpen::Abort("JIT receiver has no funding maximum");
         };
         if open_channel.funding_amount == 0 {

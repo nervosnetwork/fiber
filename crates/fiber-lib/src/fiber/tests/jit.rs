@@ -47,18 +47,21 @@ fn test_jit_config_defaults_do_not_advertise() {
     assert!(config.jit_max_amount().is_none());
     assert!(config.jit_max_open_fee().is_none());
     assert_eq!(config.jit_max_inflight_opens(), 8);
-    assert!(config.jit_udt_type_script().is_none());
-    assert_eq!(config.jit_udt_min_amount(), 0);
-    assert_eq!(config.jit_udt_max_funding(), 0);
-    assert_eq!(config.jit_udt_ckb_capacity(), 0);
+    assert!(config.jit_udts().is_empty());
     let funded = FiberConfig {
-        jit_service_enabled: Some(true),
-        jit_max_funding: Some(1),
+        jit: crate::fiber::config::JitConfig {
+            service_enabled: Some(true),
+            max_funding: Some(1),
+            ..Default::default()
+        },
         ..FiberConfig::default()
     };
     assert!(funded.jit_channel_config().open_fee_required());
     let priced = FiberConfig {
-        jit_open_fee: Some(0),
+        jit: crate::fiber::config::JitConfig {
+            open_fee: Some(0),
+            ..funded.jit.clone()
+        },
         ..funded
     };
     assert!(!priced.jit_channel_config().open_fee_required());
@@ -69,8 +72,9 @@ fn test_jit_config_defaults_do_not_advertise() {
 #[test]
 fn test_jit_config_receiver_pubkey_advertises_feature() {
     let (hex_pk, pubkey) = sample_pubkey_hex();
+    let yaml = format!("jit:\n  lsp_pubkey: {hex_pk}\n");
     let opt: <FiberConfig as ClapSerde>::Opt =
-        serde_yaml::from_str(&format!("jit_lsp_pubkey: {hex_pk}")).expect("parse fiber config");
+        serde_yaml::from_str(&yaml).expect("parse fiber config");
     let config = FiberConfig::from(opt);
     assert_eq!(config.jit_lsp_pubkey(), Some(pubkey));
     assert!(config.jit_channel_advertised());
@@ -82,14 +86,15 @@ fn test_jit_config_receiver_pubkey_advertises_feature() {
 #[test]
 fn test_jit_config_service_yaml() {
     let yaml = r#"
-jit_service_enabled: true
-jit_open_fee: 1000
-jit_min_amount: 50
-jit_max_funding: 25000000000
-jit_inbound_cushion: 900
-jit_max_amount: 500
-jit_max_open_fee: 40
-jit_max_inflight_opens: 3
+jit:
+  service_enabled: true
+  open_fee: 1000
+  min_amount: 50
+  max_funding: 25000000000
+  inbound_cushion: 900
+  max_amount: 500
+  max_open_fee: 40
+  max_inflight_opens: 3
 "#;
     let opt: <FiberConfig as ClapSerde>::Opt =
         serde_yaml::from_str(yaml).expect("parse fiber config");
@@ -109,8 +114,9 @@ jit_max_inflight_opens: 3
 #[test]
 fn test_jit_config_pubkey_accepts_0x_prefix() {
     let (hex_pk, pubkey) = sample_pubkey_hex();
+    let yaml = format!("jit:\n  lsp_pubkey: 0x{hex_pk}\n");
     let opt: <FiberConfig as ClapSerde>::Opt =
-        serde_yaml::from_str(&format!("jit_lsp_pubkey: 0x{hex_pk}")).expect("parse fiber config");
+        serde_yaml::from_str(&yaml).expect("parse fiber config");
     let config = FiberConfig::from(opt);
     assert_eq!(config.jit_lsp_pubkey(), Some(pubkey));
     assert!(config.validate().is_ok());
@@ -128,82 +134,229 @@ fn other_udt_script() -> ckb_types::packed::Script {
         .build()
 }
 
-fn jit_udt_script_json(script: &ckb_types::packed::Script) -> String {
-    let json: ckb_jsonrpc_types::Script = script.clone().into();
-    serde_json::to_string(&json).expect("script json")
+fn third_udt_script() -> ckb_types::packed::Script {
+    ckb_types::packed::Script::new_builder()
+        .args([7u8; 32].as_slice())
+        .build()
+}
+
+fn jit_udt_cfg(
+    name: &str,
+    min_amount: Option<u128>,
+    max_funding: Option<u128>,
+    ckb_capacity: Option<u64>,
+    max_amount: Option<u128>,
+) -> crate::fiber::config::JitUdtConfig {
+    crate::fiber::config::JitUdtConfig {
+        name: name.to_string(),
+        min_amount,
+        max_funding,
+        ckb_capacity,
+        max_amount,
+    }
 }
 
 #[test]
-fn test_jit_config_udt_script_yaml_and_invalid_script() {
-    let script = jit_udt_script();
-    let json = jit_udt_script_json(&script);
-    let yaml = format!(
-        "jit_udt_type_script: '{json}'\njit_udt_min_amount: 11\njit_udt_max_funding: 42\njit_udt_ckb_capacity: 99\n"
-    );
+fn test_jit_config_udts_yaml_and_whitelist_validation() {
+    let script_a = jit_udt_script();
+    let script_b = other_udt_script();
+    let yaml = r#"
+jit:
+  service_enabled: true
+  udts:
+    - name: JIT UDT A
+      min_amount: 11
+      max_funding: 42
+      ckb_capacity: 99
+      max_amount: 500
+    - name: JIT UDT B
+      min_amount: 22
+      max_funding: 84
+      ckb_capacity: 199
+      max_amount: 1000
+"#;
     let opt: <FiberConfig as ClapSerde>::Opt =
-        serde_yaml::from_str(&yaml).expect("parse fiber config");
+        serde_yaml::from_str(yaml).expect("parse fiber config");
     let config = FiberConfig::from(opt);
-    assert_eq!(config.jit_udt_type_script(), Some(script.clone()));
-    assert_eq!(config.jit_udt_min_amount(), 11);
-    assert_eq!(config.jit_udt_max_funding(), 42);
-    assert_eq!(config.jit_udt_ckb_capacity(), 99);
+    assert_eq!(config.jit_udts().len(), 2);
     assert!(config.validate().is_ok());
 
+    let services = [
+        crate::config::Service::FIBER,
+        crate::config::Service::CkbChain,
+    ];
+
+    // Missing whitelist must fail.
     let missing_whitelist = crate::ckb::CkbConfig::default();
-    let err = crate::config::validate_jit_udt_whitelist(
-        &config,
-        &missing_whitelist,
-        &[
-            crate::config::Service::FIBER,
-            crate::config::Service::CkbChain,
-        ],
-    )
-    .unwrap_err();
+    let err = crate::config::validate_jit_udt_whitelist(&config, &missing_whitelist, &services)
+        .unwrap_err();
     assert!(
         err.contains("udt_whitelist"),
         "expected whitelist error: {err}"
     );
 
+    let entry_a = fiber_types::UdtArgInfo {
+        name: "JIT UDT A".to_string(),
+        script: fiber_types::UdtScript {
+            code_hash: ckb_types::H256::default(),
+            hash_type: ckb_types::core::ScriptHashType::Data,
+            args: format!("0x{}", hex::encode([9u8; 32])),
+        },
+        auto_accept_amount: None,
+        cell_deps: vec![],
+    };
+    let entry_b = fiber_types::UdtArgInfo {
+        name: "JIT UDT B".to_string(),
+        script: fiber_types::UdtScript {
+            code_hash: ckb_types::H256::default(),
+            hash_type: ckb_types::core::ScriptHashType::Data,
+            args: format!("0x{}", hex::encode([8u8; 32])),
+        },
+        auto_accept_amount: None,
+        cell_deps: vec![],
+    };
+
     let matching_whitelist = crate::ckb::CkbConfig {
-        udt_whitelist: Some(fiber_types::UdtCfgInfos(vec![fiber_types::UdtArgInfo {
-            name: "JIT UDT".to_string(),
-            script: fiber_types::UdtScript::default(),
-            auto_accept_amount: None,
-            cell_deps: vec![],
-        }])),
+        udt_whitelist: Some(fiber_types::UdtCfgInfos(vec![
+            entry_a.clone(),
+            entry_b.clone(),
+        ])),
         ..Default::default()
     };
-    assert!(crate::config::validate_jit_udt_whitelist(
-        &config,
-        &matching_whitelist,
-        &[
-            crate::config::Service::FIBER,
-            crate::config::Service::CkbChain
-        ],
-    )
-    .is_ok());
+    assert!(
+        crate::config::validate_jit_udt_whitelist(&config, &matching_whitelist, &services).is_ok()
+    );
+    let resolved = config.jit_channel_config_with_whitelist(
+        matching_whitelist.udt_whitelist.as_ref().unwrap(),
+    );
+    let policy_a = resolved.udt_policy(&script_a).expect("UDT A policy");
+    assert_eq!(policy_a.min_amount, 11);
+    assert_eq!(policy_a.max_funding, 42);
+    assert_eq!(policy_a.ckb_capacity, 99);
+    assert_eq!(policy_a.max_amount, Some(500));
+    let policy_b = resolved.udt_policy(&script_b).expect("UDT B policy");
+    assert_eq!(policy_b.min_amount, 22);
+    assert_eq!(policy_b.max_funding, 84);
+    assert_eq!(policy_b.ckb_capacity, 199);
+    assert_eq!(policy_b.max_amount, Some(1000));
 
-    let bad = FiberConfig {
-        jit_udt_type_script: Some("not-json".to_string()),
+    // Unknown UDT name fails.
+    let unknown_cfg = FiberConfig {
+        jit: crate::fiber::config::JitConfig {
+            udts: vec![jit_udt_cfg("UNKNOWN", None, Some(1), Some(1), None)],
+            ..Default::default()
+        },
         ..FiberConfig::default()
     };
-    let err = bad.validate().unwrap_err();
+    let err = crate::config::validate_jit_udt_whitelist(&unknown_cfg, &matching_whitelist, &services)
+        .unwrap_err();
+    assert!(err.contains("UNKNOWN"), "unexpected error: {err}");
+
+    // Duplicate UDT name in fiber.jit.udts fails validate() and resolve_udts().
+    let dup_jit_cfg = FiberConfig {
+        jit: crate::fiber::config::JitConfig {
+            udts: vec![
+                jit_udt_cfg("JIT UDT A", None, Some(1), Some(1), None),
+                jit_udt_cfg("JIT UDT A", None, Some(2), Some(2), None),
+            ],
+            ..Default::default()
+        },
+        ..FiberConfig::default()
+    };
+    assert!(dup_jit_cfg.validate().unwrap_err().contains("duplicate"));
     assert!(
-        err.contains("fiber-jit-udt-type-script"),
-        "the error names the field: {err}"
+        crate::config::validate_jit_udt_whitelist(&dup_jit_cfg, &matching_whitelist, &services)
+            .unwrap_err()
+            .contains("duplicate")
     );
-    assert!(bad.jit_udt_type_script().is_none());
+
+    // Ambiguous duplicate UDT name in ckb.udt_whitelist fails.
+    let ambig_whitelist = crate::ckb::CkbConfig {
+        udt_whitelist: Some(fiber_types::UdtCfgInfos(vec![
+            entry_a.clone(),
+            entry_a.clone(),
+        ])),
+        ..Default::default()
+    };
+    let single_a_cfg = FiberConfig {
+        jit: crate::fiber::config::JitConfig {
+            udts: vec![jit_udt_cfg("JIT UDT A", None, Some(1), Some(1), None)],
+            ..Default::default()
+        },
+        ..FiberConfig::default()
+    };
+    assert!(
+        crate::config::validate_jit_udt_whitelist(&single_a_cfg, &ambig_whitelist, &services)
+            .unwrap_err()
+            .contains("ambiguous")
+    );
+
+    // Regex / non-concrete args in ckb.udt_whitelist fail.
+    for bad_args in ["", "0x.*", "0xabc", "0xzz"] {
+        let regex_whitelist = crate::ckb::CkbConfig {
+            udt_whitelist: Some(fiber_types::UdtCfgInfos(vec![fiber_types::UdtArgInfo {
+                name: "RegexUDT".to_string(),
+                script: fiber_types::UdtScript {
+                    code_hash: ckb_types::H256::default(),
+                    hash_type: ckb_types::core::ScriptHashType::Data,
+                    args: bad_args.to_string(),
+                },
+                auto_accept_amount: None,
+                cell_deps: vec![],
+            }])),
+            ..Default::default()
+        };
+        let regex_cfg = FiberConfig {
+            jit: crate::fiber::config::JitConfig {
+                udts: vec![jit_udt_cfg("RegexUDT", None, Some(1), Some(1), None)],
+                ..Default::default()
+            },
+            ..FiberConfig::default()
+        };
+        let err = crate::config::validate_jit_udt_whitelist(&regex_cfg, &regex_whitelist, &services)
+            .unwrap_err();
+        assert!(
+            err.contains("regex") || err.contains("concrete"),
+            "unexpected error for '{bad_args}': {err}"
+        );
+    }
+
+    // Two distinct whitelist names resolving to the exact same script fail.
+    let mut entry_a_alias = entry_a.clone();
+    entry_a_alias.name = "JIT UDT A ALIAS".to_string();
+    let alias_whitelist = crate::ckb::CkbConfig {
+        udt_whitelist: Some(fiber_types::UdtCfgInfos(vec![entry_a, entry_a_alias])),
+        ..Default::default()
+    };
+    let alias_cfg = FiberConfig {
+        jit: crate::fiber::config::JitConfig {
+            udts: vec![
+                jit_udt_cfg("JIT UDT A", None, Some(1), Some(1), None),
+                jit_udt_cfg("JIT UDT A ALIAS", None, Some(1), Some(1), None),
+            ],
+            ..Default::default()
+        },
+        ..FiberConfig::default()
+    };
+    assert!(
+        crate::config::validate_jit_udt_whitelist(&alias_cfg, &alias_whitelist, &services)
+            .unwrap_err()
+            .contains("duplicate UDT type script")
+    );
 }
 
 #[test]
 fn test_jit_config_rejects_invalid_lsp_pubkey() {
     let config = FiberConfig {
-        jit_lsp_pubkey: Some("not-a-key".to_string()),
+        jit: crate::fiber::config::JitConfig {
+            lsp_pubkey: Some("not-a-key".to_string()),
+            ..Default::default()
+        },
         ..FiberConfig::default()
     };
     let err = config.validate().unwrap_err();
     assert!(
-        err.contains("fiber-jit-lsp-pubkey"),
+        err.contains("fiber.jit.lsp_pubkey"),
         "the error names the field: {err}"
     );
     assert!(config.jit_lsp_pubkey().is_none());
@@ -218,9 +371,9 @@ async fn start_jit_lsp_with_fee(open_fee: u128) -> NetworkNode {
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-lsp".to_string()))
             .fiber_config_updater(move |config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
-                config.jit_open_fee = Some(open_fee);
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.open_fee = Some(open_fee);
                 // Above zero so a CKB JIT open must keep this minimum.
                 // UDT opens do not inherit it. Every CKB payment in these tests is larger.
                 config.tlc_min_value = Some(500);
@@ -251,9 +404,9 @@ async fn start_jit_receiver_with_cap(
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-receiver".to_string()))
             .fiber_config_updater(move |config| {
-                config.jit_lsp_pubkey = Some(hex_pk);
-                config.jit_max_amount = max_amount;
-                config.jit_max_open_fee = Some(u64::MAX as u128);
+                config.jit.lsp_pubkey = Some(hex_pk);
+                config.jit.max_amount = max_amount;
+                config.jit.max_open_fee = Some(u64::MAX as u128);
             })
             .build(),
     )
@@ -286,8 +439,8 @@ async fn test_jit_register_rejected_when_service_disabled() {
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-receiver".to_string()))
             .fiber_config_updater(move |config| {
-                config.jit_lsp_pubkey = Some(hex_pk);
-                config.jit_max_amount = Some(u128::MAX);
+                config.jit.lsp_pubkey = Some(hex_pk);
+                config.jit.max_amount = Some(u128::MAX);
                 // Valid opens also meet the normal auto-accept minimum.
                 config.auto_accept_channel_ckb_funding_amount = Some(0);
             })
@@ -708,9 +861,9 @@ async fn test_jit_invoice_quotes_lsp_open_fee() {
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-lsp-fee".to_string()))
             .fiber_config_updater(|config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
-                config.jit_open_fee = Some(2_500);
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.open_fee = Some(2_500);
             })
             .build(),
     )
@@ -792,8 +945,8 @@ async fn test_jit_funded_service_without_open_fee_rejects_registration() {
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-lsp-no-fee".to_string()))
             .fiber_config_updater(|config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
             })
             .build(),
     )
@@ -1515,9 +1668,9 @@ async fn test_jit_insufficient_open_fee_does_not_open_channel() {
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-lsp".to_string()))
             .fiber_config_updater(|config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_open_fee = Some(10_000);
-                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.service_enabled = Some(true);
+                config.jit.open_fee = Some(10_000);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
             })
             .build(),
     )
@@ -1568,7 +1721,7 @@ async fn test_jit_zero_max_funding_does_not_open_channel() {
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-lsp-uncapped".to_string()))
             .fiber_config_updater(|config| {
-                config.jit_service_enabled = Some(true);
+                config.jit.service_enabled = Some(true);
             })
             .build(),
     )
@@ -1691,16 +1844,19 @@ async fn test_jit_payment_above_receiver_max_does_not_open_channel() {
 }
 
 async fn start_udt_jit_lsp() -> NetworkNode {
-    let script_json = jit_udt_script_json(&jit_udt_script());
     NetworkNode::new_with_config(
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-udt-lsp".to_string()))
             .fiber_config_updater(move |config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_udt_type_script = Some(script_json.clone());
-                // Token units, not shannons. No CKB jit_max_funding, so the CKB fee stays unset.
-                config.jit_udt_max_funding = Some(HUGE_CKB_AMOUNT);
-                config.jit_udt_ckb_capacity = Some(u64::MAX);
+                config.jit.service_enabled = Some(true);
+                // Token units, not shannons. No CKB max_funding, so the CKB fee stays unset.
+                config.jit.udts = vec![jit_udt_cfg(
+                    "JIT UDT A",
+                    None,
+                    Some(HUGE_CKB_AMOUNT),
+                    Some(u64::MAX),
+                    None,
+                )];
             })
             .build(),
     )
@@ -1709,15 +1865,13 @@ async fn start_udt_jit_lsp() -> NetworkNode {
 
 async fn start_udt_jit_receiver(lsp_pubkey: crate::fiber::types::Pubkey) -> NetworkNode {
     let hex_pk = hex::encode(lsp_pubkey.serialize());
-    let script_json = jit_udt_script_json(&jit_udt_script());
     NetworkNode::new_with_config(
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-udt-receiver".to_string()))
             .fiber_config_updater(move |config| {
-                config.jit_lsp_pubkey = Some(hex_pk.clone());
-                config.jit_udt_type_script = Some(script_json.clone());
-                config.jit_max_amount = Some(u128::MAX);
-                config.jit_max_open_fee = Some(u64::MAX as u128);
+                config.jit.lsp_pubkey = Some(hex_pk.clone());
+                config.jit.udts = vec![jit_udt_cfg("JIT UDT A", None, None, None, Some(u128::MAX))];
+                config.jit.max_open_fee = Some(u64::MAX as u128);
             })
             .build(),
     )
@@ -1976,13 +2130,6 @@ async fn test_ckb_jit_registration_does_not_accept_udt_open() {
     assert!(channel_ids_with_peer(&receiver, lsp.pubkey).is_empty());
 }
 
-fn non_whitelisted_udt_script() -> ckb_types::packed::Script {
-    ckb_types::packed::Script::new_builder()
-        .code_hash([7u8; 32].pack())
-        .args([9u8; 32].as_slice())
-        .build()
-}
-
 #[tokio::test]
 async fn test_udt_jit_existing_channel_forwards_with_routing_fee_without_opening_second_channel() {
     init_tracing();
@@ -2081,15 +2228,13 @@ async fn test_udt_jit_registration_rejects_ckb_mismatch_unwhitelisted_and_unfund
         .await;
 
     // 2. UDT LSP rejects a receiver registering a different UDT script.
-    let other_json = jit_udt_script_json(&other_udt_script());
     let lsp_hex = hex::encode(udt_lsp.pubkey.serialize());
     let mut other_receiver = NetworkNode::new_with_config(
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-udt-other-receiver".to_string()))
             .fiber_config_updater(move |config| {
-                config.jit_lsp_pubkey = Some(lsp_hex.clone());
-                config.jit_udt_type_script = Some(other_json.clone());
-                config.jit_max_amount = Some(u128::MAX);
+                config.jit.lsp_pubkey = Some(lsp_hex.clone());
+                config.jit.udts = vec![jit_udt_cfg("JIT UDT B", None, None, None, Some(u128::MAX))];
             })
             .build(),
     )
@@ -2102,16 +2247,13 @@ async fn test_udt_jit_registration_rejects_ckb_mismatch_unwhitelisted_and_unfund
         .expect_debug_event("JitChannelRegisterRejected")
         .await;
 
-    // 3. UDT LSP with jit_udt_max_funding = 0 rejects UDT registration.
-    let script_json = jit_udt_script_json(&jit_udt_script());
+    // 3. UDT LSP with max_funding = 0 rejects UDT registration.
     let mut zero_cap_lsp = NetworkNode::new_with_config(
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-udt-zero-cap-lsp".to_string()))
             .fiber_config_updater(move |config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_udt_type_script = Some(script_json.clone());
-                config.jit_udt_max_funding = Some(0);
-                config.jit_udt_ckb_capacity = Some(u64::MAX);
+                config.jit.service_enabled = Some(true);
+                config.jit.udts = vec![jit_udt_cfg("JIT UDT A", None, Some(0), Some(u64::MAX), None)];
             })
             .build(),
     )
@@ -2123,16 +2265,19 @@ async fn test_udt_jit_registration_rejects_ckb_mismatch_unwhitelisted_and_unfund
         .expect_debug_event("JitChannelRegisterRejected")
         .await;
 
-    // 4. UDT LSP with jit_udt_ckb_capacity below reserved_capacity rejects UDT registration.
-    let script_json = jit_udt_script_json(&jit_udt_script());
+    // 4. UDT LSP with ckb_capacity below reserved_capacity rejects UDT registration.
     let mut low_ckb_lsp = NetworkNode::new_with_config(
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-udt-low-ckb-lsp".to_string()))
             .fiber_config_updater(move |config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_udt_type_script = Some(script_json.clone());
-                config.jit_udt_max_funding = Some(HUGE_CKB_AMOUNT);
-                config.jit_udt_ckb_capacity = Some(1);
+                config.jit.service_enabled = Some(true);
+                config.jit.udts = vec![jit_udt_cfg(
+                    "JIT UDT A",
+                    None,
+                    Some(HUGE_CKB_AMOUNT),
+                    Some(1),
+                    None,
+                )];
             })
             .build(),
     )
@@ -2144,16 +2289,20 @@ async fn test_udt_jit_registration_rejects_ckb_mismatch_unwhitelisted_and_unfund
         .expect_debug_event("JitChannelRegisterRejected")
         .await;
 
-    // 5. Unwhitelisted UDT script on receiver is skipped when sending JitChannelRegister.
-    let bad_json = jit_udt_script_json(&non_whitelisted_udt_script());
+    // 5. Unwhitelisted UDT entry on receiver is skipped when sending JitChannelRegister.
     let lsp_hex = hex::encode(udt_lsp.pubkey.serialize());
     let mut bad_receiver = NetworkNode::new_with_config(
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-udt-bad-script-receiver".to_string()))
             .fiber_config_updater(move |config| {
-                config.jit_lsp_pubkey = Some(lsp_hex.clone());
-                config.jit_udt_type_script = Some(bad_json.clone());
-                config.jit_max_amount = Some(u128::MAX);
+                config.jit.lsp_pubkey = Some(lsp_hex.clone());
+                config.jit.udts = vec![jit_udt_cfg(
+                    "NOT IN WHITELIST",
+                    None,
+                    None,
+                    None,
+                    Some(u128::MAX),
+                )];
             })
             .build(),
     )
@@ -2174,16 +2323,18 @@ async fn test_udt_jit_registration_rejects_ckb_mismatch_unwhitelisted_and_unfund
 async fn test_udt_jit_min_and_max_funding_limits_refuse_open() {
     init_tracing();
 
-    let script_json = jit_udt_script_json(&jit_udt_script());
     let mut lsp = NetworkNode::new_with_config(
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-udt-bounded-lsp".to_string()))
             .fiber_config_updater(move |config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_udt_type_script = Some(script_json.clone());
-                config.jit_udt_min_amount = Some(500);
-                config.jit_udt_max_funding = Some(2_000);
-                config.jit_udt_ckb_capacity = Some(u64::MAX);
+                config.jit.service_enabled = Some(true);
+                config.jit.udts = vec![jit_udt_cfg(
+                    "JIT UDT A",
+                    Some(500),
+                    Some(2_000),
+                    Some(u64::MAX),
+                    None,
+                )];
             })
             .build(),
     )
@@ -2274,20 +2425,23 @@ async fn test_udt_jit_min_and_max_funding_limits_refuse_open() {
 async fn test_dual_asset_lsp_isolates_ckb_settings_and_tlc_min_value_from_udt_jit() {
     init_tracing();
 
-    let script_json = jit_udt_script_json(&jit_udt_script());
     let mut lsp = NetworkNode::new_with_config(
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-dual-lsp".to_string()))
             .fiber_config_updater(move |config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_open_fee = Some(2_500);
-                config.jit_min_amount = Some(100_000_000);
-                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
-                config.jit_inbound_cushion = Some(50_000_000);
+                config.jit.service_enabled = Some(true);
+                config.jit.open_fee = Some(2_500);
+                config.jit.min_amount = Some(100_000_000);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.inbound_cushion = Some(50_000_000);
                 config.tlc_min_value = Some(100_000_000);
-                config.jit_udt_type_script = Some(script_json.clone());
-                config.jit_udt_max_funding = Some(HUGE_CKB_AMOUNT);
-                config.jit_udt_ckb_capacity = Some(u64::MAX);
+                config.jit.udts = vec![jit_udt_cfg(
+                    "JIT UDT A",
+                    None,
+                    Some(HUGE_CKB_AMOUNT),
+                    Some(u64::MAX),
+                    None,
+                )];
             })
             .build(),
     )
@@ -2396,7 +2550,7 @@ fn test_jit_config_sponsor_receiver_reserve_default_and_yaml() {
     assert!(!default_cfg.jit_sponsor_receiver_reserve());
     assert!(!default_cfg.jit_channel_config().sponsor_receiver_reserve);
 
-    let yaml = "jit_service_enabled: true\njit_sponsor_receiver_reserve: true\n";
+    let yaml = "jit:\n  service_enabled: true\n  sponsor_receiver_reserve: true\n";
     let opt: <FiberConfig as ClapSerde>::Opt = serde_yaml::from_str(yaml).expect("parse yaml");
     let parsed = FiberConfig::from(opt);
     assert!(parsed.jit_sponsor_receiver_reserve());
@@ -2418,9 +2572,9 @@ async fn test_jit_zero_ckb_receiver_succeeds_when_lsp_sponsors_reserve() {
                 .node_name(Some("jit-unsponsored-zero-receiver".to_string()))
                 .mock_chain_actor_middleware(Box::new(middleware))
                 .fiber_config_updater(move |config| {
-                    config.jit_lsp_pubkey = Some(hex_pk);
-                    config.jit_max_amount = Some(u128::MAX);
-                    config.jit_max_open_fee = Some(u64::MAX as u128);
+                    config.jit.lsp_pubkey = Some(hex_pk);
+                    config.jit.max_amount = Some(u128::MAX);
+                    config.jit.max_open_fee = Some(u64::MAX as u128);
                 })
                 .build(),
         )
@@ -2465,10 +2619,10 @@ async fn test_jit_zero_ckb_receiver_succeeds_when_lsp_sponsors_reserve() {
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-sponsored-lsp".to_string()))
             .fiber_config_updater(|config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
-                config.jit_open_fee = Some(0);
-                config.jit_sponsor_receiver_reserve = Some(true);
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.open_fee = Some(0);
+                config.jit.sponsor_receiver_reserve = Some(true);
                 config.tlc_min_value = Some(500);
             })
             .build(),
@@ -2482,9 +2636,9 @@ async fn test_jit_zero_ckb_receiver_succeeds_when_lsp_sponsors_reserve() {
             .node_name(Some("jit-sponsored-zero-receiver".to_string()))
             .mock_chain_actor_middleware(Box::new(middleware))
             .fiber_config_updater(move |config| {
-                config.jit_lsp_pubkey = Some(hex_pk);
-                config.jit_max_amount = Some(u128::MAX);
-                config.jit_max_open_fee = Some(u64::MAX as u128);
+                config.jit.lsp_pubkey = Some(hex_pk);
+                config.jit.max_amount = Some(u128::MAX);
+                config.jit.max_open_fee = Some(u64::MAX as u128);
             })
             .build(),
     )
@@ -2568,10 +2722,10 @@ async fn test_jit_sponsor_receiver_reserve_enforces_max_funding_budget() {
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-budget-lsp".to_string()))
             .fiber_config_updater(move |config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_max_funding = Some(max_funding);
-                config.jit_open_fee = Some(0);
-                config.jit_sponsor_receiver_reserve = Some(true);
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(max_funding);
+                config.jit.open_fee = Some(0);
+                config.jit.sponsor_receiver_reserve = Some(true);
                 config.tlc_min_value = Some(500);
             })
             .build(),
@@ -2585,9 +2739,9 @@ async fn test_jit_sponsor_receiver_reserve_enforces_max_funding_budget() {
             .node_name(Some("jit-budget-receiver".to_string()))
             .mock_chain_actor_middleware(Box::new(middleware))
             .fiber_config_updater(move |config| {
-                config.jit_lsp_pubkey = Some(hex_pk);
-                config.jit_max_amount = Some(u128::MAX);
-                config.jit_max_open_fee = Some(u64::MAX as u128);
+                config.jit.lsp_pubkey = Some(hex_pk);
+                config.jit.max_amount = Some(u128::MAX);
+                config.jit.max_open_fee = Some(u64::MAX as u128);
             })
             .build(),
     )
@@ -2758,16 +2912,19 @@ async fn test_jit_sponsor_receiver_reserve_rejects_oversized_shutdown_script() {
 async fn test_udt_jit_zero_ckb_receiver_succeeds_when_lsp_sponsors_reserve() {
     init_tracing();
 
-    let script_json = jit_udt_script_json(&jit_udt_script());
     let mut lsp = NetworkNode::new_with_config(
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-udt-sponsored-lsp".to_string()))
             .fiber_config_updater(move |config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_udt_type_script = Some(script_json.clone());
-                config.jit_udt_max_funding = Some(HUGE_CKB_AMOUNT);
-                config.jit_udt_ckb_capacity = Some(u64::MAX);
-                config.jit_sponsor_receiver_reserve = Some(true);
+                config.jit.service_enabled = Some(true);
+                config.jit.udts = vec![jit_udt_cfg(
+                    "JIT UDT A",
+                    None,
+                    Some(HUGE_CKB_AMOUNT),
+                    Some(u64::MAX),
+                    None,
+                )];
+                config.jit.sponsor_receiver_reserve = Some(true);
             })
             .build(),
     )
@@ -2775,16 +2932,14 @@ async fn test_udt_jit_zero_ckb_receiver_succeeds_when_lsp_sponsors_reserve() {
     let mut payer = NetworkNode::new_with_node_name("jit-udt-sponsored-payer").await;
     let (middleware, fund_calls) = ZeroBalanceWalletMiddleware::new();
     let hex_pk = hex::encode(lsp.pubkey.serialize());
-    let udt_json = jit_udt_script_json(&jit_udt_script());
     let mut receiver = NetworkNode::new_with_config(
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-udt-zero-receiver".to_string()))
             .mock_chain_actor_middleware(Box::new(middleware))
             .fiber_config_updater(move |config| {
-                config.jit_lsp_pubkey = Some(hex_pk);
-                config.jit_udt_type_script = Some(udt_json);
-                config.jit_max_amount = Some(u128::MAX);
-                config.jit_max_open_fee = Some(u64::MAX as u128);
+                config.jit.lsp_pubkey = Some(hex_pk);
+                config.jit.udts = vec![jit_udt_cfg("JIT UDT A", None, None, None, Some(u128::MAX))];
+                config.jit.max_open_fee = Some(u64::MAX as u128);
             })
             .build(),
     )
@@ -2843,9 +2998,12 @@ fn test_jit_config_mainnet_and_testnet_sponsor_requires_allowlist_and_budget() {
     for chain in ["mainnet", "testnet"] {
         let base = |allow: Option<Vec<String>>, cap: Option<u64>| FiberConfig {
             chain: chain.to_string(),
-            jit_sponsor_receiver_reserve: Some(true),
-            jit_sponsor_allowed_peers: allow,
-            jit_sponsor_max_total_ckb: cap,
+            jit: crate::fiber::config::JitConfig {
+                sponsor_receiver_reserve: Some(true),
+                sponsor_allowed_peers: allow,
+                sponsor_max_total_ckb: cap,
+                ..Default::default()
+            },
             ..Default::default()
         };
 
@@ -2853,7 +3011,7 @@ fn test_jit_config_mainnet_and_testnet_sponsor_requires_allowlist_and_budget() {
             .validate()
             .expect_err("sponsor without allowlist must fail");
         assert!(
-            err_no_allow.contains("jit_sponsor_allowed_peers"),
+            err_no_allow.contains("jit.sponsor_allowed_peers"),
             "unexpected error for {chain}: {err_no_allow}"
         );
 
@@ -2861,7 +3019,7 @@ fn test_jit_config_mainnet_and_testnet_sponsor_requires_allowlist_and_budget() {
             .validate()
             .expect_err("sponsor with empty allowlist must fail");
         assert!(
-            err_empty_allow.contains("jit_sponsor_allowed_peers"),
+            err_empty_allow.contains("jit.sponsor_allowed_peers"),
             "unexpected error for {chain}: {err_empty_allow}"
         );
 
@@ -2872,7 +3030,7 @@ fn test_jit_config_mainnet_and_testnet_sponsor_requires_allowlist_and_budget() {
         .validate()
         .expect_err("invalid pubkey in allowlist must fail");
         assert!(
-            err_bad_pk.contains("fiber-jit-sponsor-allowed-peers"),
+            err_bad_pk.contains("fiber.jit.sponsor_allowed_peers"),
             "unexpected error for {chain}: {err_bad_pk}"
         );
 
@@ -2880,7 +3038,7 @@ fn test_jit_config_mainnet_and_testnet_sponsor_requires_allowlist_and_budget() {
             .validate()
             .expect_err("sponsor without cap must fail");
         assert!(
-            err_no_cap.contains("jit_sponsor_max_total_ckb"),
+            err_no_cap.contains("jit.sponsor_max_total_ckb"),
             "unexpected error for {chain}: {err_no_cap}"
         );
 
@@ -2888,7 +3046,7 @@ fn test_jit_config_mainnet_and_testnet_sponsor_requires_allowlist_and_budget() {
             .validate()
             .expect_err("sponsor with zero cap must fail");
         assert!(
-            err_zero_cap.contains("jit_sponsor_max_total_ckb"),
+            err_zero_cap.contains("jit.sponsor_max_total_ckb"),
             "unexpected error for {chain}: {err_zero_cap}"
         );
 
@@ -2901,7 +3059,10 @@ fn test_jit_config_mainnet_and_testnet_sponsor_requires_allowlist_and_budget() {
 
     let devnet_open = FiberConfig {
         chain: "devnet".to_string(),
-        jit_sponsor_receiver_reserve: Some(true),
+        jit: crate::fiber::config::JitConfig {
+            sponsor_receiver_reserve: Some(true),
+            ..Default::default()
+        },
         ..Default::default()
     };
     devnet_open
@@ -2930,9 +3091,9 @@ async fn test_jit_sponsor_allowlist_one_time_per_peer_and_global_budget() {
                 .node_name(Some(name.to_string()))
                 .mock_chain_actor_middleware(Box::new(middleware))
                 .fiber_config_updater(move |config| {
-                    config.jit_lsp_pubkey = Some(lsp_pk);
-                    config.jit_max_amount = Some(max_amount);
-                    config.jit_max_open_fee = Some(u64::MAX as u128);
+                    config.jit.lsp_pubkey = Some(lsp_pk);
+                    config.jit.max_amount = Some(max_amount);
+                    config.jit.max_open_fee = Some(u64::MAX as u128);
                 })
                 .build(),
         )
@@ -2958,14 +3119,14 @@ async fn test_jit_sponsor_allowlist_one_time_per_peer_and_global_budget() {
             .base_dir(lsp_dir)
             .node_name(Some("jit-guards-lsp".to_string()))
             .fiber_config_updater(move |config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
-                config.jit_open_fee = Some(0);
-                config.jit_sponsor_receiver_reserve = Some(true);
-                config.jit_sponsor_allowed_peers = Some(allowed);
-                config.jit_open_failure_cooldown_seconds = Some(0);
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.open_fee = Some(0);
+                config.jit.sponsor_receiver_reserve = Some(true);
+                config.jit.sponsor_allowed_peers = Some(allowed);
+                config.jit.open_failure_cooldown_seconds = Some(0);
                 // Budget enough for strictly ONE sponsored channel.
-                config.jit_sponsor_max_total_ckb = Some(reserved);
+                config.jit.sponsor_max_total_ckb = Some(reserved);
                 config.tlc_min_value = Some(500);
             })
             .build(),
@@ -3053,7 +3214,6 @@ async fn test_udt_jit_registration_rejects_1x_ckb_capacity_when_sponsoring() {
     init_tracing();
 
     let udt_script = jit_udt_script();
-    let script_json = jit_udt_script_json(&udt_script);
     let one_x_reserved = crate::fiber::channel::reserved_capacity(
         &ckb_types::packed::Script::default(),
         &Some(udt_script),
@@ -3065,12 +3225,16 @@ async fn test_udt_jit_registration_rejects_1x_ckb_capacity_when_sponsoring() {
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-udt-1x-cap-lsp".to_string()))
             .fiber_config_updater(move |config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_udt_type_script = Some(script_json);
-                config.jit_udt_max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.service_enabled = Some(true);
                 // Covers 1x reserve, but below 2x required when sponsoring.
-                config.jit_udt_ckb_capacity = Some(one_x_reserved);
-                config.jit_sponsor_receiver_reserve = Some(true);
+                config.jit.udts = vec![jit_udt_cfg(
+                    "JIT UDT A",
+                    None,
+                    Some(HUGE_CKB_AMOUNT),
+                    Some(one_x_reserved),
+                    None,
+                )];
+                config.jit.sponsor_receiver_reserve = Some(true);
             })
             .build(),
     )
@@ -3144,10 +3308,10 @@ async fn test_jit_open_failure_triggers_per_peer_cooldown_and_caps_timeout() {
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-cooldown-lsp".to_string()))
             .fiber_config_updater(|config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
-                config.jit_open_fee = Some(0);
-                config.jit_open_failure_cooldown_seconds = Some(60);
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.open_fee = Some(0);
+                config.jit.open_failure_cooldown_seconds = Some(60);
                 config.tlc_min_value = Some(500);
             })
             .build(),
@@ -3163,9 +3327,9 @@ async fn test_jit_open_failure_triggers_per_peer_cooldown_and_caps_timeout() {
             .node_name(Some("jit-cooldown-receiver".to_string()))
             .mock_chain_actor_middleware(Box::new(middleware))
             .fiber_config_updater(move |config| {
-                config.jit_lsp_pubkey = Some(hex_pk);
-                config.jit_max_amount = Some(u128::MAX);
-                config.jit_max_open_fee = Some(u64::MAX as u128);
+                config.jit.lsp_pubkey = Some(hex_pk);
+                config.jit.max_amount = Some(u128::MAX);
+                config.jit.max_open_fee = Some(u64::MAX as u128);
             })
             .build(),
     )
@@ -3231,9 +3395,9 @@ async fn test_jit_receiver_aborts_cleanly_on_invalid_open_channel_params() {
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-invalid-accept-receiver".to_string()))
             .fiber_config_updater(move |config| {
-                config.jit_lsp_pubkey = Some(hex_pk);
-                config.jit_max_amount = Some(u128::MAX);
-                config.jit_max_open_fee = Some(u64::MAX as u128);
+                config.jit.lsp_pubkey = Some(hex_pk);
+                config.jit.max_amount = Some(u128::MAX);
+                config.jit.max_open_fee = Some(u64::MAX as u128);
                 // Larger than MIN_TLC_EXPIRY_DELTA (1.33s in debug) but smaller than
                 // 2/3 * 80 epochs (~106.6s in debug) so create_inbound_channel fails validation.
                 config.tlc_expiry_delta = Some(5_000);
@@ -3296,11 +3460,11 @@ async fn test_jit_restore_rehydrates_sponsor_cap_and_timeout() {
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-restore-sponsor-lsp".to_string()))
             .fiber_config_updater(|config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
-                config.jit_open_fee = Some(0);
-                config.jit_sponsor_receiver_reserve = Some(true);
-                config.jit_funding_timeout_seconds = Some(120);
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.open_fee = Some(0);
+                config.jit.sponsor_receiver_reserve = Some(true);
+                config.jit.funding_timeout_seconds = Some(120);
                 config.tlc_min_value = Some(500);
             })
             .build(),
@@ -3314,9 +3478,9 @@ async fn test_jit_restore_rehydrates_sponsor_cap_and_timeout() {
             .node_name(Some("jit-restore-sponsor-receiver".to_string()))
             .mock_chain_actor_middleware(Box::new(middleware))
             .fiber_config_updater(move |config| {
-                config.jit_lsp_pubkey = Some(hex_pk);
-                config.jit_max_amount = Some(u128::MAX);
-                config.jit_max_open_fee = Some(u64::MAX as u128);
+                config.jit.lsp_pubkey = Some(hex_pk);
+                config.jit.max_amount = Some(u128::MAX);
+                config.jit.max_open_fee = Some(u64::MAX as u128);
             })
             .build(),
     )
@@ -3545,9 +3709,9 @@ async fn test_jit_sponsor_global_budget_persists_across_lsp_restart() {
                 .node_name(Some(name.to_string()))
                 .mock_chain_actor_middleware(Box::new(middleware))
                 .fiber_config_updater(move |config| {
-                    config.jit_lsp_pubkey = Some(lsp_pk);
-                    config.jit_max_amount = Some(u128::MAX);
-                    config.jit_max_open_fee = Some(u64::MAX as u128);
+                    config.jit.lsp_pubkey = Some(lsp_pk);
+                    config.jit.max_amount = Some(u128::MAX);
+                    config.jit.max_open_fee = Some(u64::MAX as u128);
                 })
                 .build(),
         )
@@ -3566,12 +3730,12 @@ async fn test_jit_sponsor_global_budget_persists_across_lsp_restart() {
             .base_dir(lsp_dir)
             .node_name(Some("jit-sponsor-restart-budget-lsp".to_string()))
             .fiber_config_updater(move |config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
-                config.jit_open_fee = Some(0);
-                config.jit_sponsor_receiver_reserve = Some(true);
-                config.jit_sponsor_allowed_peers = Some(allowed);
-                config.jit_sponsor_max_total_ckb = Some(reserved);
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.open_fee = Some(0);
+                config.jit.sponsor_receiver_reserve = Some(true);
+                config.jit.sponsor_allowed_peers = Some(allowed);
+                config.jit.sponsor_max_total_ckb = Some(reserved);
                 config.tlc_min_value = Some(500);
             })
             .build(),
@@ -3644,10 +3808,10 @@ async fn test_jit_ckb_below_tlc_min_value_refuses_open() {
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-tlc-min-lsp".to_string()))
             .fiber_config_updater(|config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
-                config.jit_open_fee = Some(0);
-                config.jit_min_amount = Some(0);
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.open_fee = Some(0);
+                config.jit.min_amount = Some(0);
                 config.tlc_min_value = Some(10_000);
             })
             .build(),
@@ -3895,9 +4059,9 @@ async fn test_jit_queued_payment_drains_after_restart_when_orphan_open_becomes_r
             .node_name(Some("jit-orphan-drain-lsp".to_string()))
             .mock_chain_actor_middleware(Box::new(hold_middleware))
             .fiber_config_updater(|config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
-                config.jit_open_fee = Some(0);
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.open_fee = Some(0);
                 config.tlc_min_value = Some(500);
             })
             .build(),
@@ -4087,13 +4251,13 @@ async fn test_jit_self_funded_reserve_open_without_allowlist_and_exact_accountin
             .node_name(Some("jit-carve-out-lsp".to_string()))
             .mock_chain_actor_middleware(Box::new(tx_recorder))
             .fiber_config_updater(move |config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
-                config.jit_open_fee = Some(open_fee);
-                config.jit_min_amount = Some(min_amount);
-                config.jit_self_funded_reserve = Some(true);
-                config.jit_preimage_timeout_seconds = Some(15);
-                config.jit_max_inflight_opens_per_ip = Some(2);
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.open_fee = Some(open_fee);
+                config.jit.min_amount = Some(min_amount);
+                config.jit.self_funded_reserve = Some(true);
+                config.jit.preimage_timeout_seconds = Some(15);
+                config.jit.max_inflight_opens_per_ip = Some(2);
                 config.tlc_min_value = Some(500);
             })
             .build(),
@@ -4109,9 +4273,9 @@ async fn test_jit_self_funded_reserve_open_without_allowlist_and_exact_accountin
             .node_name(Some("jit-carve-out-receiver".to_string()))
             .mock_chain_actor_middleware(Box::new(middleware))
             .fiber_config_updater(move |config| {
-                config.jit_lsp_pubkey = Some(hex_pk);
-                config.jit_max_amount = Some(u128::MAX);
-                config.jit_max_open_fee = Some(u64::MAX as u128);
+                config.jit.lsp_pubkey = Some(hex_pk);
+                config.jit.max_amount = Some(u128::MAX);
+                config.jit.max_open_fee = Some(u64::MAX as u128);
             })
             .build(),
     )
@@ -4201,13 +4365,13 @@ async fn test_jit_self_funded_reserve_aborts_without_broadcast_on_preimage_refus
             .node_name(Some("jit-abort-lsp".to_string()))
             .mock_chain_actor_middleware(Box::new(tx_recorder))
             .fiber_config_updater(move |config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
-                config.jit_open_fee = Some(open_fee);
-                config.jit_min_amount = Some(min_amount);
-                config.jit_self_funded_reserve = Some(true);
-                config.jit_preimage_timeout_seconds = Some(15);
-                config.jit_open_failure_cooldown_seconds = Some(30);
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.open_fee = Some(open_fee);
+                config.jit.min_amount = Some(min_amount);
+                config.jit.self_funded_reserve = Some(true);
+                config.jit.preimage_timeout_seconds = Some(15);
+                config.jit.open_failure_cooldown_seconds = Some(30);
                 config.tlc_min_value = Some(500);
             })
             .build(),
@@ -4222,9 +4386,9 @@ async fn test_jit_self_funded_reserve_aborts_without_broadcast_on_preimage_refus
             .node_name(Some("jit-abort-receiver".to_string()))
             .mock_chain_actor_middleware(Box::new(middleware))
             .fiber_config_updater(move |config| {
-                config.jit_lsp_pubkey = Some(hex_pk);
-                config.jit_max_amount = Some(u128::MAX);
-                config.jit_max_open_fee = Some(u64::MAX as u128);
+                config.jit.lsp_pubkey = Some(hex_pk);
+                config.jit.max_amount = Some(u128::MAX);
+                config.jit.max_open_fee = Some(u64::MAX as u128);
             })
             .build(),
     )
@@ -4291,11 +4455,11 @@ async fn test_jit_self_funded_reserve_falls_back_to_unsponsored_when_receiver_ha
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-fallback-lsp".to_string()))
             .fiber_config_updater(move |config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
-                config.jit_open_fee = Some(open_fee);
-                config.jit_min_amount = Some(min_amount);
-                config.jit_self_funded_reserve = Some(true);
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.open_fee = Some(open_fee);
+                config.jit.min_amount = Some(min_amount);
+                config.jit.self_funded_reserve = Some(true);
                 config.tlc_min_value = Some(500);
             })
             .build(),
@@ -4355,11 +4519,11 @@ async fn test_jit_self_funded_reserve_rejects_below_min_amount_and_hold_invoices
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-invoice-rules-lsp".to_string()))
             .fiber_config_updater(move |config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
-                config.jit_open_fee = Some(open_fee);
-                config.jit_min_amount = Some(min_amount);
-                config.jit_self_funded_reserve = Some(true);
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.open_fee = Some(open_fee);
+                config.jit.min_amount = Some(min_amount);
+                config.jit.self_funded_reserve = Some(true);
                 config.tlc_min_value = Some(500);
             })
             .build(),
@@ -4372,9 +4536,9 @@ async fn test_jit_self_funded_reserve_rejects_below_min_amount_and_hold_invoices
             .node_name(Some("jit-invoice-rules-receiver".to_string()))
             .mock_chain_actor_middleware(Box::new(middleware))
             .fiber_config_updater(move |config| {
-                config.jit_lsp_pubkey = Some(hex_pk);
-                config.jit_max_amount = Some(u128::MAX);
-                config.jit_max_open_fee = Some(u64::MAX as u128);
+                config.jit.lsp_pubkey = Some(hex_pk);
+                config.jit.max_amount = Some(u128::MAX);
+                config.jit.max_open_fee = Some(u64::MAX as u128);
             })
             .build(),
     )
@@ -4522,11 +4686,11 @@ async fn test_jit_pre_broadcast_crash_recovery() {
             .node_name(Some("jit-crash-recovery-lsp".to_string()))
             .mock_chain_actor_middleware(Box::new(tx_recorder))
             .fiber_config_updater(|config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
-                config.jit_open_fee = Some(200_000_000);
-                config.jit_min_amount = Some(11_000_000_000);
-                config.jit_self_funded_reserve = Some(true);
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.open_fee = Some(200_000_000);
+                config.jit.min_amount = Some(11_000_000_000);
+                config.jit.self_funded_reserve = Some(true);
                 config.tlc_min_value = Some(500);
             })
             .build(),
@@ -4691,13 +4855,13 @@ async fn test_jit_self_funded_receiver_recovers_confirmation_after_restart_witho
         NetworkNodeConfigBuilder::new()
             .node_name(Some("jit-restart-lsp".to_string()))
             .fiber_config_updater(move |config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
-                config.jit_open_fee = Some(open_fee);
-                config.jit_min_amount = Some(min_amount);
-                config.jit_self_funded_reserve = Some(true);
-                config.jit_preimage_timeout_seconds = Some(15);
-                config.jit_max_inflight_opens_per_ip = Some(2);
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.open_fee = Some(open_fee);
+                config.jit.min_amount = Some(min_amount);
+                config.jit.self_funded_reserve = Some(true);
+                config.jit.preimage_timeout_seconds = Some(15);
+                config.jit.max_inflight_opens_per_ip = Some(2);
                 config.tlc_min_value = Some(500);
             })
             .build(),
@@ -4711,9 +4875,9 @@ async fn test_jit_self_funded_receiver_recovers_confirmation_after_restart_witho
             .node_name(Some("jit-restart-receiver".to_string()))
             .mock_chain_actor_middleware(Box::new(middleware))
             .fiber_config_updater(move |config| {
-                config.jit_lsp_pubkey = Some(hex_pk);
-                config.jit_max_amount = Some(u128::MAX);
-                config.jit_max_open_fee = Some(u64::MAX as u128);
+                config.jit.lsp_pubkey = Some(hex_pk);
+                config.jit.max_amount = Some(u128::MAX);
+                config.jit.max_open_fee = Some(u64::MAX as u128);
             })
             .build(),
     )
@@ -4851,41 +5015,44 @@ fn test_jit_register_rejects_unknown_flag_bits() {
 
 #[test]
 fn test_jit_config_validate_rejects_invalid_combinations() {
-    use crate::fiber::config::{FiberConfig, DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT};
+    use crate::fiber::config::{FiberConfig, JitConfig, DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT};
 
     let reserve = u128::from(DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT);
     let base = || FiberConfig {
         chain: "devnet".to_string(),
-        jit_service_enabled: Some(true),
-        jit_self_funded_reserve: Some(true),
-        jit_open_fee: Some(1_000),
-        jit_min_amount: Some(reserve + 2_000),
-        jit_max_funding: Some(reserve * 3),
-        jit_preimage_timeout_seconds: Some(15),
-        jit_max_inflight_opens_per_ip: Some(2),
+        jit: JitConfig {
+            service_enabled: Some(true),
+            self_funded_reserve: Some(true),
+            open_fee: Some(1_000),
+            min_amount: Some(reserve + 2_000),
+            max_funding: Some(reserve * 3),
+            preimage_timeout_seconds: Some(15),
+            max_inflight_opens_per_ip: Some(2),
+            ..Default::default()
+        },
         tlc_min_value: Some(500),
         ..Default::default()
     };
     assert!(base().validate().is_ok());
 
     let mut zero_max = base();
-    zero_max.jit_max_funding = Some(0);
+    zero_max.jit.max_funding = Some(0);
     assert!(zero_max.validate().is_err());
 
     let mut low_min = base();
-    low_min.jit_min_amount = Some(reserve + 1_499);
+    low_min.jit.min_amount = Some(reserve + 1_499);
     assert!(low_min.validate().is_err());
 
     let mut conflict = base();
-    conflict.jit_sponsor_receiver_reserve = Some(true);
+    conflict.jit.sponsor_receiver_reserve = Some(true);
     assert!(conflict.validate().is_err());
 
     let mut zero_ip = base();
-    zero_ip.jit_max_inflight_opens_per_ip = Some(0);
+    zero_ip.jit.max_inflight_opens_per_ip = Some(0);
     assert!(zero_ip.validate().is_err());
 
     let mut huge_fee = base();
-    huge_fee.jit_max_open_fee = Some(u128::from(u64::MAX) + 1);
+    huge_fee.jit.max_open_fee = Some(u128::from(u64::MAX) + 1);
     assert!(huge_fee.validate().is_err());
 }
 
@@ -4979,114 +5146,268 @@ fn test_jit_credit_rejected_when_invoice_amount_not_above_credit() {
 }
 
 #[test]
-fn test_jit_sponsor_allowed_peers_cli_parse() {
-    use crate::fiber::config::{ClapSerdeOptionalFiberConfig, FiberConfig};
-    use clap::Parser;
-
-    #[derive(Parser)]
-    struct TestCli {
-        #[command(flatten)]
-        fiber: ClapSerdeOptionalFiberConfig,
-    }
-
+fn test_jit_sponsor_allowed_peers_yaml_parse() {
     let pk1 = hex::encode(gen_rand_fiber_public_key().serialize());
     let pk2 = hex::encode(gen_rand_fiber_public_key().serialize());
-    let arg = format!("{pk1},{pk2}");
-    let mut parsed = TestCli::try_parse_from(["fnn", "--fiber-jit-sponsor-allowed-peers", &arg])
-        .expect("CLI parsing must not panic");
-    let config = FiberConfig::from(&mut parsed.fiber);
-    assert_eq!(config.jit_sponsor_allowed_peers, Some(vec![pk1, pk2]));
+    let yaml = format!("jit:\n  sponsor_allowed_peers:\n    - {pk1}\n    - {pk2}\n");
+    let opt: <FiberConfig as ClapSerde>::Opt =
+        serde_yaml::from_str(&yaml).expect("YAML parsing must not fail");
+    let config = FiberConfig::from(opt);
+    assert_eq!(config.jit.sponsor_allowed_peers, Some(vec![pk1, pk2]));
     assert!(config.validate().is_ok());
 }
 
 #[test]
 fn test_jit_config_validate_rejects_new_audit_gaps() {
-    use crate::fiber::config::{FiberConfig, DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT};
+    use crate::fiber::config::{FiberConfig, JitConfig, DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT};
 
     let reserve = u128::from(DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT);
     let base = || FiberConfig {
         chain: "devnet".to_string(),
-        jit_service_enabled: Some(true),
-        jit_self_funded_reserve: Some(true),
-        jit_open_fee: Some(1_000),
-        jit_min_amount: Some(reserve + 2_000),
-        jit_max_funding: Some(reserve * 3),
-        jit_preimage_timeout_seconds: Some(15),
-        jit_funding_timeout_seconds: Some(180),
-        jit_max_inflight_opens_per_ip: Some(2),
+        jit: JitConfig {
+            service_enabled: Some(true),
+            self_funded_reserve: Some(true),
+            open_fee: Some(1_000),
+            min_amount: Some(reserve + 2_000),
+            max_funding: Some(reserve * 3),
+            preimage_timeout_seconds: Some(15),
+            funding_timeout_seconds: Some(180),
+            max_inflight_opens_per_ip: Some(2),
+            ..Default::default()
+        },
         tlc_min_value: Some(500),
         ..Default::default()
     };
     assert!(base().validate().is_ok());
 
     let mut zero_funding_timeout = base();
-    zero_funding_timeout.jit_funding_timeout_seconds = Some(0);
+    zero_funding_timeout.jit.funding_timeout_seconds = Some(0);
     assert!(zero_funding_timeout.validate().is_err());
 
     let mut dead_self_funded = base();
-    dead_self_funded.jit_min_amount = Some(reserve + 1_000_000);
-    dead_self_funded.jit_max_funding = Some(reserve * 2 + 1);
+    dead_self_funded.jit.min_amount = Some(reserve + 1_000_000);
+    dead_self_funded.jit.max_funding = Some(reserve * 2 + 1);
     assert!(dead_self_funded.validate().is_err());
 
     let mut credit_overflow = base();
-    credit_overflow.jit_open_fee = Some(u128::from(u64::MAX));
-    credit_overflow.jit_min_amount = Some(u128::from(u64::MAX) + reserve + 1_000);
+    credit_overflow.jit.open_fee = Some(u128::from(u64::MAX));
+    credit_overflow.jit.min_amount = Some(u128::from(u64::MAX) + reserve + 1_000);
     assert!(credit_overflow.validate().is_err());
 
     let mut huge_ckb_max = base();
-    huge_ckb_max.jit_max_funding = Some(u128::from(u64::MAX) + 1);
+    huge_ckb_max.jit.max_funding = Some(u128::from(u64::MAX) + 1);
     assert!(huge_ckb_max.validate().is_err());
 }
 
 #[test]
 fn test_jit_hosted_tenant_config_clears_jit_fields() {
-    use crate::fiber::config::FiberConfig;
+    use crate::fiber::config::{FiberConfig, JitConfig};
 
     let host = FiberConfig {
-        jit_lsp_pubkey: Some(hex::encode(gen_rand_fiber_public_key().serialize())),
-        jit_service_enabled: Some(true),
-        jit_open_fee: Some(100),
-        jit_min_amount: Some(1_000),
-        jit_max_funding: Some(10_000),
-        jit_inbound_cushion: Some(500),
-        jit_udt_type_script: Some("{}".to_string()),
-        jit_udt_min_amount: Some(10),
-        jit_udt_max_funding: Some(100),
-        jit_udt_ckb_capacity: Some(1000),
-        jit_max_amount: Some(10_000),
-        jit_max_open_fee: Some(500),
-        jit_max_inflight_opens: Some(4),
-        jit_sponsor_receiver_reserve: Some(true),
-        jit_sponsor_allowed_peers: Some(vec!["deadbeef".to_string()]),
-        jit_sponsor_max_total_ckb: Some(5_000),
-        jit_funding_timeout_seconds: Some(60),
-        jit_open_failure_cooldown_seconds: Some(10),
-        jit_self_funded_reserve: Some(true),
-        jit_preimage_timeout_seconds: Some(15),
-        jit_max_inflight_opens_per_ip: Some(2),
+        jit: JitConfig {
+            lsp_pubkey: Some(hex::encode(gen_rand_fiber_public_key().serialize())),
+            service_enabled: Some(true),
+            open_fee: Some(100),
+            min_amount: Some(1_000),
+            max_funding: Some(10_000),
+            inbound_cushion: Some(500),
+            max_amount: Some(10_000),
+            max_open_fee: Some(500),
+            max_inflight_opens: Some(4),
+            sponsor_receiver_reserve: Some(true),
+            sponsor_allowed_peers: Some(vec!["deadbeef".to_string()]),
+            sponsor_max_total_ckb: Some(5_000),
+            funding_timeout_seconds: Some(60),
+            open_failure_cooldown_seconds: Some(10),
+            self_funded_reserve: Some(true),
+            preimage_timeout_seconds: Some(15),
+            max_inflight_opens_per_ip: Some(2),
+            udts: vec![jit_udt_cfg(
+                "JIT UDT A",
+                Some(10),
+                Some(100),
+                Some(1000),
+                Some(100),
+            )],
+        },
         ..Default::default()
     };
     let tenant = host.hosted_tenant_config(std::path::PathBuf::from("/tmp/tenant"));
-    assert!(tenant.jit_lsp_pubkey.is_none());
+    assert_eq!(tenant.jit, JitConfig::default());
     assert!(!tenant.jit_service_enabled());
-    assert!(tenant.jit_open_fee.is_none());
-    assert!(tenant.jit_min_amount.is_none());
-    assert!(tenant.jit_max_funding.is_none());
-    assert!(tenant.jit_inbound_cushion.is_none());
-    assert!(tenant.jit_udt_type_script.is_none());
-    assert!(tenant.jit_udt_min_amount.is_none());
-    assert!(tenant.jit_udt_max_funding.is_none());
-    assert!(tenant.jit_udt_ckb_capacity.is_none());
-    assert!(tenant.jit_max_amount.is_none());
-    assert!(tenant.jit_max_open_fee.is_none());
-    assert!(tenant.jit_max_inflight_opens.is_none());
-    assert!(tenant.jit_sponsor_receiver_reserve.is_none());
-    assert!(tenant.jit_sponsor_allowed_peers.is_none());
-    assert!(tenant.jit_sponsor_max_total_ckb.is_none());
-    assert!(tenant.jit_funding_timeout_seconds.is_none());
-    assert!(tenant.jit_open_failure_cooldown_seconds.is_none());
-    assert!(tenant.jit_self_funded_reserve.is_none());
-    assert!(tenant.jit_preimage_timeout_seconds.is_none());
-    assert!(tenant.jit_max_inflight_opens_per_ip.is_none());
     assert!(!tenant.gen_node_features().supports_jit_channel());
+}
+
+#[tokio::test]
+async fn test_multi_asset_jit_ckb_and_multiple_udts_in_one_session() {
+    init_tracing();
+
+    let open_fee = 2_500u128;
+    let mut lsp = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-multi-lsp".to_string()))
+            .fiber_config_updater(move |config| {
+                config.jit.service_enabled = Some(true);
+                config.jit.open_fee = Some(open_fee);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.tlc_min_value = Some(500);
+                config.jit.udts = vec![
+                    jit_udt_cfg("JIT UDT A", Some(100), Some(HUGE_CKB_AMOUNT), Some(u64::MAX), None),
+                    jit_udt_cfg("JIT UDT B", Some(200), Some(HUGE_CKB_AMOUNT), Some(u64::MAX), None),
+                ];
+            })
+            .build(),
+    )
+    .await;
+
+    let hex_pk = hex::encode(lsp.pubkey.serialize());
+    let mut receiver = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-multi-receiver".to_string()))
+            .fiber_config_updater(move |config| {
+                config.jit.lsp_pubkey = Some(hex_pk);
+                config.jit.max_amount = Some(u64::MAX as u128);
+                config.jit.max_open_fee = Some(u64::MAX as u128);
+                config.jit.udts = vec![
+                    jit_udt_cfg("JIT UDT A", None, None, None, Some(u128::MAX)),
+                    jit_udt_cfg("JIT UDT B", None, None, None, Some(u128::MAX)),
+                ];
+            })
+            .build(),
+    )
+    .await;
+
+    let mut payer = NetworkNode::new_with_node_name("jit-multi-payer").await;
+    payer.connect_to(&mut lsp).await;
+    // Public CKB channel between payer and LSP.
+    establish_channel_between_nodes(
+        &mut payer,
+        &mut lsp,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: HUGE_CKB_AMOUNT,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+    // Public UDT A channel between payer and LSP.
+    establish_channel_between_nodes(
+        &mut payer,
+        &mut lsp,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: HUGE_CKB_AMOUNT,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            funding_udt_type_script: Some(jit_udt_script()),
+            ..Default::default()
+        },
+    )
+    .await;
+    // Public UDT B channel between payer and LSP.
+    establish_channel_between_nodes(
+        &mut payer,
+        &mut lsp,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: HUGE_CKB_AMOUNT,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            funding_udt_type_script: Some(other_udt_script()),
+            ..Default::default()
+        },
+    )
+    .await;
+    wait_for_network_graph_update(&payer, 3).await;
+    wait_until_node_supports_trampoline_routing(&payer, &lsp).await;
+
+    receiver.connect_to(&mut lsp).await;
+    // Expect all 3 asset registrations (CKB, UDT A, UDT B) on the same session.
+    for _ in 0..3 {
+        wait_jit_registration(&mut receiver, &mut lsp).await;
+    }
+
+    // Invoice checks: CKB quotes open_fee, UDT A/B quote 0 and enforce their own min_amount, unconfigured UDT is non-JIT.
+    let ckb_invoice = new_receiver_invoice(&receiver, 10_000, None).await;
+    assert_eq!(
+        ckb_invoice.trampoline_route_hint().copied().map(Into::into),
+        Some(lsp.pubkey)
+    );
+    assert_eq!(ckb_invoice.jit_open_fee(), Some(open_fee));
+
+    let udt_a_invoice = new_receiver_invoice(&receiver, 1_000, Some(jit_udt_script())).await;
+    assert_eq!(
+        udt_a_invoice.trampoline_route_hint().copied().map(Into::into),
+        Some(lsp.pubkey)
+    );
+    assert_eq!(udt_a_invoice.jit_open_fee(), None);
+
+    let udt_b_invoice = new_receiver_invoice(&receiver, 1_200, Some(other_udt_script())).await;
+    assert_eq!(
+        udt_b_invoice.trampoline_route_hint().copied().map(Into::into),
+        Some(lsp.pubkey)
+    );
+    assert_eq!(udt_b_invoice.jit_open_fee(), None);
+
+    let unconfigured_invoice = new_receiver_invoice(&receiver, 500, Some(third_udt_script())).await;
+    assert!(unconfigured_invoice.trampoline_route_hint().is_none());
+    assert!(unconfigured_invoice.jit_open_fee().is_none());
+
+    // Per-asset min_amount enforcement at invoice creation.
+    let rpc = InvoiceRpcServerImpl::new(
+        receiver.store.clone(),
+        Some(receiver.network_actor.clone()),
+        Some(receiver.fiber_config.clone()),
+    );
+    assert!(rpc
+        .public_handler()
+        .new_invoice(NewInvoiceParams {
+            amount: 99,
+            description: Some("udt-a-too-small".to_string()),
+            currency: fiber_json_types::Currency::Fibd,
+            payment_preimage: Some(gen_rand_sha256_hash().into()),
+            payment_hash: None,
+            expiry: None,
+            fallback_address: None,
+            final_expiry_delta: None,
+            udt_type_script: Some(jit_udt_script().into()),
+            hash_algorithm: None,
+            allow_mpp: None,
+            allow_trampoline_routing: None,
+        })
+        .await
+        .is_err());
+    assert!(rpc
+        .public_handler()
+        .new_invoice(NewInvoiceParams {
+            amount: 199,
+            description: Some("udt-b-too-small".to_string()),
+            currency: fiber_json_types::Currency::Fibd,
+            payment_preimage: Some(gen_rand_sha256_hash().into()),
+            payment_hash: None,
+            expiry: None,
+            fallback_address: None,
+            final_expiry_delta: None,
+            udt_type_script: Some(other_udt_script().into()),
+            hash_algorithm: None,
+            allow_mpp: None,
+            allow_trampoline_routing: None,
+        })
+        .await
+        .is_err());
+
+    // Pay CKB, UDT A, and UDT B invoices sequentially through the same session.
+    for invoice in [&ckb_invoice, &udt_a_invoice, &udt_b_invoice] {
+        let res = payer
+            .send_payment(SendPaymentCommand {
+                invoice: Some(invoice.to_string()),
+                max_fee_amount: Some(10_000),
+                ..Default::default()
+            })
+            .await
+            .expect("send multi-asset JIT payment");
+        payer.wait_until_success(res.payment_hash).await;
+    }
+
+    assert_eq!(channel_ids_with_peer(&receiver, lsp.pubkey).len(), 3);
+    assert_eq!(channel_ids_with_peer(&lsp, receiver.pubkey).len(), 3);
 }
