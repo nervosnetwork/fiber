@@ -338,3 +338,33 @@ async fn a_peek_still_skips_a_cell_another_opening_holds() {
     assert!(locked(&[y], 0).is_empty(), "the peek holds nothing");
     hold_funding(other, vec![]);
 }
+
+#[cfg(feature = "watchtower")]
+#[test]
+fn watchtower_tx_hold_released_only_for_evicted_tx() {
+    let _serial = SERIAL.blocking_lock();
+    let tx_a = crate::fiber_types::Hash256::from([0x11; 32]);
+    let tx_b = crate::fiber_types::Hash256::from([0x22; 32]);
+    let (c1, c2, c3) = (cell(231), cell(232), cell(233));
+
+    hold_for_watchtower_tx(tx_a, [c1.clone(), c2.clone()], 1_000);
+    hold_for_watchtower_tx(tx_b, [c2.clone(), c3.clone()], 1_000);
+    let hashes = watchtower_held_tx_hashes(1_000);
+    assert!(hashes.contains(&tx_a) && hashes.contains(&tx_b));
+    assert_eq!(
+        locked(&[c1.clone(), c2.clone(), c3.clone()], 1_000),
+        vec![c1.clone(), c2.clone(), c3.clone()]
+    );
+
+    // Releasing tx_a frees c1 immediately, while c2 (re-held by tx_b) and c3 stay held.
+    release_for_watchtower_tx(tx_a);
+    assert_eq!(
+        locked(&[c1.clone(), c2.clone(), c3.clone()], 1_000),
+        vec![c2.clone(), c3.clone()]
+    );
+    assert!(!watchtower_held_tx_hashes(1_000).contains(&tx_a));
+    assert!(watchtower_held_tx_hashes(1_000).contains(&tx_b));
+
+    release_for_watchtower_tx(tx_b);
+    assert!(locked(&[c1, c2, c3], 1_000).is_empty());
+}

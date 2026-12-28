@@ -3058,6 +3058,9 @@ impl WatchtowerStore for Store {
                 self.numbered_settlements(&key, &node_id, &channel_data, &mut batch);
             snapshots.retain(|n, _| *n > revocation_data.commitment_number);
             batch.put(key, serialize_to_vec(&snapshots, "numbered settlements"));
+            if snapshots.is_empty() {
+                channel_data.pending_remote_settlement_data = remote_settlement_data.clone();
+            }
             channel_data.remote_settlement_data = remote_settlement_data;
             channel_data.revocation_data = Some(revocation_data);
             let kv = KeyValue::WatchtowerChannel(node_id, channel_id, channel_data);

@@ -31,12 +31,19 @@ pub(crate) const WATCHTOWER_PICK_HOLD_MS: u64 = 60 * 1000;
 /// How many times a collector is asked again for cells after some were refused.
 const TAKE_ROUNDS: usize = 8;
 
+#[derive(Clone, Copy, Debug)]
+struct WatchtowerHold {
+    until: u64,
+    #[cfg(feature = "watchtower")]
+    tx_hash: Option<crate::fiber_types::Hash256>,
+}
+
 #[derive(Default)]
 struct Held {
     /// The funding inputs of each chain actor, by holder.
     funding: HashMap<u64, Vec<OutPoint>>,
     /// The watchtower's cells, and when each is free again.
-    watchtower: HashMap<OutPoint, u64>,
+    watchtower: HashMap<OutPoint, WatchtowerHold>,
 }
 
 static HELD: LazyLock<Mutex<Held>> = LazyLock::new(Default::default);
@@ -60,13 +67,62 @@ pub(crate) fn hold_funding(holder: u64, cells: Vec<OutPoint>) {
 }
 
 /// The cells of a transaction the watchtower sent, held until `WATCHTOWER_HOLD_MS` after `now_ms`.
-#[cfg(feature = "watchtower")]
+#[cfg(all(test, feature = "watchtower"))]
 pub(crate) fn hold_for_watchtower(cells: impl IntoIterator<Item = OutPoint>, now_ms: u64) {
+    hold_for_watchtower_with_tx(None, cells, now_ms);
+}
+
+/// The cells of a specific transaction `tx_hash` the watchtower sent, held until
+/// `WATCHTOWER_HOLD_MS` after `now_ms` or until `tx_hash` disappears from chain and mempool.
+#[cfg(feature = "watchtower")]
+pub(crate) fn hold_for_watchtower_tx(
+    tx_hash: crate::fiber_types::Hash256,
+    cells: impl IntoIterator<Item = OutPoint>,
+    now_ms: u64,
+) {
+    hold_for_watchtower_with_tx(Some(tx_hash), cells, now_ms);
+}
+
+#[cfg(feature = "watchtower")]
+fn hold_for_watchtower_with_tx(
+    tx_hash: Option<crate::fiber_types::Hash256>,
+    cells: impl IntoIterator<Item = OutPoint>,
+    now_ms: u64,
+) {
     if let Ok(mut held) = HELD.lock() {
         let until = now_ms.saturating_add(WATCHTOWER_HOLD_MS);
         for cell in cells {
-            held.watchtower.insert(cell, until);
+            held.watchtower
+                .insert(cell, WatchtowerHold { until, tx_hash });
         }
+    }
+}
+
+/// Returns the sorted, deduplicated set of watchtower transaction hashes currently holding
+/// unexpired cells.
+#[cfg(feature = "watchtower")]
+pub(crate) fn watchtower_held_tx_hashes(now_ms: u64) -> Vec<crate::fiber_types::Hash256> {
+    let Ok(mut held) = HELD.lock() else {
+        return Vec::new();
+    };
+    held.watchtower.retain(|_, hold| hold.until > now_ms);
+    let mut hashes: Vec<_> = held
+        .watchtower
+        .values()
+        .filter_map(|hold| hold.tx_hash)
+        .collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    hashes
+}
+
+/// Releases all cells currently held on behalf of `tx_hash` (e.g. after a reorg or mempool
+/// eviction dropped `tx_hash`).
+#[cfg(feature = "watchtower")]
+pub(crate) fn release_for_watchtower_tx(tx_hash: crate::fiber_types::Hash256) {
+    if let Ok(mut held) = HELD.lock() {
+        held.watchtower
+            .retain(|_, hold| hold.tx_hash != Some(tx_hash));
     }
 }
 
@@ -103,7 +159,7 @@ pub(crate) fn take(
     let Ok(mut held) = HELD.lock() else {
         return (picked, vec![]);
     };
-    held.watchtower.retain(|_, until| *until > now_ms);
+    held.watchtower.retain(|_, hold| hold.until > now_ms);
     let busy: HashSet<OutPoint> = held
         .funding
         .values()
@@ -121,8 +177,13 @@ pub(crate) fn take(
             Taker::Funding(holder) => held.funding.entry(holder).or_default().push(cell.clone()),
             #[cfg(feature = "watchtower")]
             Taker::Watchtower => {
-                held.watchtower
-                    .insert(cell.clone(), now_ms.saturating_add(WATCHTOWER_PICK_HOLD_MS));
+                held.watchtower.insert(
+                    cell.clone(),
+                    WatchtowerHold {
+                        until: now_ms.saturating_add(WATCHTOWER_PICK_HOLD_MS),
+                        tx_hash: None,
+                    },
+                );
             }
         }
         taken.push(cell);
@@ -147,7 +208,7 @@ fn unavailable<'a>(
                 || held
                     .watchtower
                     .get(*cell)
-                    .is_some_and(|until| *until > now_ms)
+                    .is_some_and(|hold| hold.until > now_ms)
         })
         .cloned()
         .collect()
@@ -330,7 +391,7 @@ pub(crate) fn lock_held(
 ) -> Result<(), CellCollectorError> {
     let cells: Vec<OutPoint> = match HELD.lock() {
         Ok(mut held) => {
-            held.watchtower.retain(|_, until| *until > now_ms);
+            held.watchtower.retain(|_, hold| hold.until > now_ms);
             held.funding
                 .values()
                 .flatten()
