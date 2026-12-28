@@ -105,9 +105,10 @@ use crate::fiber::onchain_tlc_reconcile::{
     collect_onchain_confirmed_payer_tlcs, collect_onchain_excluded_fulfilled_tlcs,
     collect_onchain_excluded_tlcs, collect_onchain_fulfilled_tlcs, collect_onchain_payer_failures,
     collect_onchain_received_timeout_settled_tlcs, collect_onchain_timeout_settled_tlcs,
-    confirm_onchain_payer_fulfill, has_unresolved_onchain_tlcs, onchain_fulfilled_preimage,
-    parse_commitment_lock, recover_shutdown_settlement_data_with_superseded,
-    verify_and_select_settlement_data, OnChainConfirmedPayerTlc, OnChainTimeoutTlcRole,
+    confirm_onchain_payer_fulfill, has_unresolved_onchain_tlcs,
+    is_onchain_confirmed_fulfilled_received_tlc, parse_commitment_lock,
+    recover_shutdown_settlement_data_with_superseded, verify_and_select_settlement_data,
+    OnChainConfirmedPayerTlc, OnChainTimeoutTlcRole,
 };
 use crate::fiber::payment::{
     PaymentActor, PaymentActorArguments, PaymentActorMessage, PaymentSessionExt, PaymentStartError,
@@ -1520,6 +1521,8 @@ pub enum FiberActorEvent {
     RetryPendingPaymentsForChannel(OutPoint),
     /// A channel is going to be closed, waiting the closing transaction to be broadcasted and confirmed.
     ClosingTransactionPending(Hash256, Pubkey, TransactionView, bool),
+    /// A remote force-close commitment transaction was observed on chain and must reach confirmation depth.
+    RemoteClosingTransactionPending(Hash256, Pubkey, Byte32),
 
     /// Both parties are now able to broadcast a valid funding transaction.
     FundingTransactionPending(Transaction, OutPoint, Hash256),
@@ -2405,6 +2408,7 @@ where
             | FiberActorEvent::FundingTransactionConfirmed(..)
             | FiberActorEvent::FundingTransactionFailed { .. }
             | FiberActorEvent::ClosingTransactionPending(..)
+            | FiberActorEvent::RemoteClosingTransactionPending(..)
             | FiberActorEvent::ClosingTransactionConfirmed(..)
             | FiberActorEvent::ClosingTransactionPersisted(..)) => {
                 Box::pin(self.handle_funding_and_closing_event(state, event))
@@ -2863,6 +2867,22 @@ where
                     force,
                 ))
                 .await;
+            }
+            FiberActorEvent::RemoteClosingTransactionPending(channel_id, pubkey, tx_hash) => {
+                if let Err(err) = state
+                    .trace_tx(
+                        tx_hash.into(),
+                        InFlightCkbTxKind::RemoteForceClosing(pubkey, channel_id),
+                        vec![],
+                        false,
+                    )
+                    .await
+                {
+                    error!(
+                        "failed to trace remote force-close tx for channel {:?}: {}",
+                        channel_id, err
+                    );
+                }
             }
             FiberActorEvent::ClosingTransactionConfirmed(
                 pubkey,
@@ -4928,37 +4948,13 @@ where
         &self,
         actor_state: &ChannelActorState,
     ) -> HashSet<Hash256> {
-        let channel_id = actor_state.get_id();
         actor_state
             .tlc_state
             .received_tlcs
             .tlcs
             .iter()
             .filter_map(|tlc| {
-                let Some(RemoveTlcReason::RemoveTlcFulfill(fulfill)) = &tlc.removed_reason else {
-                    return None;
-                };
-                let confirmed_onchain = onchain_fulfilled_preimage(&channel_id, &self.store, tlc)
-                    .map(|preimage| {
-                        if preimage != fulfill.payment_preimage {
-                            warn!(
-                                "Skipping already-fulfilled TLC {:?} in channel {:?}: local preimage does not match on-chain preimage",
-                                tlc.tlc_id, channel_id
-                            );
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                let confirmed = match confirmed_onchain {
-                    Some(matched) => matched,
-                    None => {
-                        tlc.applied_flags.contains(AppliedFlags::REMOVE)
-                            && Hash256::from(tlc.hash_algorithm.hash(fulfill.payment_preimage))
-                                == tlc.payment_hash
-                    }
-                };
-                if !confirmed {
+                if !is_onchain_confirmed_fulfilled_received_tlc(actor_state, &self.store, tlc) {
                     return None;
                 }
                 if self.store.get_invoice_status(&tlc.payment_hash) == Some(CkbInvoiceStatus::Paid)
@@ -5719,28 +5715,30 @@ where
 
         let Some(tx) = tx_response
             .transaction
-            .filter(|_| matches!(tx_response.tx_status, TxStatus::Committed(..)))
+            .filter(|_| !matches!(tx_response.tx_status, TxStatus::Rejected(_)))
         else {
             debug!(
-                "Commitment tx {:?} is not committed ({:?}) when checking settlement; re-checking canonical funding spend",
+                "Commitment tx {:?} is not available ({:?}) when checking settlement; re-checking canonical funding spend",
                 tx_hash, tx_response.tx_status
             );
             // If the previously observed commitment tx was reorged out and replaced on chain by
             // a competing commitment (or cooperative close), re-query the funding cell spend so
             // `handle_remote_channel_shutdown` can switch to the canonical closing transaction.
-            match chain_client
-                .get_shutdown_tx(state.get_funding_lock_script())
-                .await
-            {
-                Ok(shutdown_tx) => {
-                    let _ = myself.send_message(FiberActorMessage::Command(
-                        FiberActorCommand::RemoteForceShutdownChannel(channel_id, shutdown_tx),
-                    ));
-                }
-                Err(err) => {
-                    tracing::error!(
-                        "Failed to re-check shutdown tx for channel {channel_id:?}: {err:?}"
-                    );
+            if state.remote_channel_public_keys.is_some() {
+                match chain_client
+                    .get_shutdown_tx(state.get_funding_lock_script())
+                    .await
+                {
+                    Ok(shutdown_tx) => {
+                        let _ = myself.send_message(FiberActorMessage::Command(
+                            FiberActorCommand::RemoteForceShutdownChannel(channel_id, shutdown_tx),
+                        ));
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            "Failed to re-check shutdown tx for channel {channel_id:?}: {err:?}"
+                        );
+                    }
                 }
             }
             return;
@@ -5991,11 +5989,13 @@ where
                                         .store_shutdown_settlement_record(&channel_id, &record);
                                 }
                             }
-                            tracing::debug!("channel {channel_id:?} is shutdown by remote");
+                            tracing::debug!(
+                                "channel {channel_id:?} remote force close tx {tx_hash:?} observed committed on chain; routing through confirmation tracer"
+                            );
                             myself
                                 .send_message(FiberActorMessage::Event(
-                                    FiberActorEvent::ClosingTransactionConfirmed(
-                                        pubkey, channel_id, tx_hash, true, false,
+                                    FiberActorEvent::RemoteClosingTransactionPending(
+                                        channel_id, pubkey, tx_hash,
                                     ),
                                 ))
                                 .expect(ASSUME_NETWORK_ACTOR_ALIVE);
@@ -9500,7 +9500,7 @@ where
             InFlightCkbTxKind::Funding(channel_id) => {
                 self.only_abort_funding_on_input_spent(channel_id)
             }
-            InFlightCkbTxKind::Closing(..) => false,
+            InFlightCkbTxKind::Closing(..) | InFlightCkbTxKind::RemoteForceClosing(..) => false,
         };
         if let Some(existing) = self.inflight_tracers.get(&tx_hash) {
             // A trace-only actor already exists for this tx_hash.
@@ -10458,18 +10458,26 @@ where
             // received a close transaction, so we just update channel actor state
             let mut should_publish_closed = false;
             if let Some(mut state) = self.store.get_channel_actor_state(channel_id) {
-                let was_closed = matches!(state.state, ChannelState::Closed(_));
-                if !force && was_closed && self.store.has_watch_channel(channel_id) {
+                let tx_hash_h256: H256 = tx_hash.unpack();
+                let already_same_coop_close = matches!(
+                    state.state,
+                    ChannelState::Closed(flags) if flags == CloseFlags::COOPERATIVE
+                ) && state.shutdown_transaction_hash.as_ref()
+                    == Some(&tx_hash_h256);
+                if !force && already_same_coop_close && self.store.has_watch_channel(channel_id) {
                     should_publish_closed = true;
                 } else {
                     // setup required field:
                     state.network = Some(self.network.clone());
                     state.private_key = Some(self.private_key.clone());
                     match state
-                        .update_close_transaction_confirmed(tx_hash.unpack(), force, close_by_us)
+                        .update_close_transaction_confirmed(tx_hash_h256, force, close_by_us)
                         .await
                     {
                         Ok(_) => {
+                            if !force {
+                                self.store.delete_shutdown_settlement_record(channel_id);
+                            }
                             let should_restore_onchain_settlement_actor =
                                 state.can_restore_offline_actor();
                             let signing_update = self.signing_events.prepare(&state);

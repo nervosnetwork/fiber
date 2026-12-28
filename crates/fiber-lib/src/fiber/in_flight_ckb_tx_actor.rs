@@ -40,6 +40,8 @@ pub enum InFlightCkbTxKind {
     Funding(Hash256),
     /// Closing(pubkey, channel_id, force_closing)
     Closing(Pubkey, Hash256, bool),
+    /// RemoteForceClosing(pubkey, channel_id): trace-only confirmation for a remote commitment spend
+    RemoteForceClosing(Pubkey, Hash256),
 }
 
 pub struct InFlightCkbTxActor<C> {
@@ -462,7 +464,27 @@ where
                     close_by_us,
                 )
             }
-            (InFlightCkbTxKind::Closing(pubkey, channel_id, _force_closing), status) => {
+            (
+                InFlightCkbTxKind::RemoteForceClosing(pubkey, channel_id),
+                TxStatus::Committed(..),
+            ) => {
+                tracing::info!(
+                    "Remote force-closing transaction {:?} confirmed",
+                    self.tx_hash
+                );
+                FiberActorEvent::ClosingTransactionConfirmed(
+                    pubkey,
+                    channel_id,
+                    self.tx_hash.into(),
+                    true,
+                    false,
+                )
+            }
+            (
+                InFlightCkbTxKind::Closing(pubkey, channel_id, _)
+                | InFlightCkbTxKind::RemoteForceClosing(pubkey, channel_id),
+                status,
+            ) => {
                 tracing::error!(
                     "Closing transaction {:?} failed to be confirmed with final status {:?}",
                     self.tx_hash,

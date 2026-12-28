@@ -39,7 +39,8 @@ use crate::fiber::network::{
     FiberActorCommand, FiberActorEvent, FiberActorMessage, FiberActorRef, NetworkActorMessage,
 };
 use crate::fiber::onchain_tlc_reconcile::{
-    can_reconcile_onchain_fulfillment, collect_onchain_fulfilled_tlcs,
+    can_reconcile_onchain_fulfillment, collect_onchain_excluded_fulfilled_tlcs,
+    collect_onchain_excluded_tlcs, collect_onchain_fulfilled_tlcs,
     collect_onchain_received_timeout_settled_tlcs, collect_onchain_timeout_settled_tlcs,
     has_unresolved_onchain_tlcs, has_unresolved_onchain_tlcs_for_snapshot, parse_commitment_lock,
     recover_shutdown_settlement_data_with_superseded, resolve_onchain_tlc,
@@ -5605,4 +5606,97 @@ fn collect_onchain_excluded_tlcs_includes_committed_tlc_missing_from_local_commi
                 } if forwarding_channel_id == upstream_channel_id
             )
     }));
+}
+
+#[cfg(feature = "watchtower")]
+#[tokio::test]
+async fn test_onchain_timeout_never_falls_back_to_applied_remove_and_pays_invoice() {
+    use crate::invoice::{CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore};
+    use std::time::Duration;
+
+    let mut node = NetworkNode::new().await;
+    let channel_id = gen_rand_sha256_hash();
+    let preimage = gen_rand_sha256_hash();
+    let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+
+    let invoice = InvoiceBuilder::new(Currency::Fibb)
+        .amount(Some(1_000))
+        .payment_hash(payment_hash)
+        .expiry_time(Duration::from_secs(3600))
+        .build()
+        .expect("build invoice");
+    node.store
+        .insert_invoice(invoice, Some(preimage))
+        .expect("insert invoice");
+    node.store
+        .update_invoice_status(&payment_hash, CkbInvoiceStatus::Received)
+        .expect("mark Received");
+
+    // Simulate a received TLC that had speculative `AppliedFlags::REMOVE` stamped from an
+    // earlier 0-conf close, then reorged to a commitment where the TLC actually timed out
+    // on-chain (`preimage: None` -> SettledWithoutPreimage).
+    let mut received = tlc_info(
+        TLCId::Received(0),
+        TlcStatus::Inbound(InboundTlcStatus::LocalRemoved),
+        payment_hash,
+        HashAlgorithm::CkbHash,
+    );
+    received.amount = 1_000;
+    received.applied_flags = AppliedFlags::ADD | AppliedFlags::REMOVE;
+    received.removed_reason = Some(RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
+        payment_preimage: preimage,
+    }));
+
+    let mut closed = empty_channel_state(channel_id);
+    closed.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_REMOTE
+            | CloseFlags::WAITING_ONCHAIN_SETTLEMENT
+            | CloseFlags::ONCHAIN_SETTLEMENT_CONFIRMED,
+    );
+    closed.shutdown_transaction_hash = Some(gen_rand_sha256_hash().into());
+    closed.tlc_state.add_received_tlc(received.clone());
+    node.store
+        .insert_channel_actor_state_for_test(closed.clone());
+    node.store.store_shutdown_settlement_record(
+        &channel_id,
+        &ShutdownSettlementRecord {
+            shutdown_tx_hash: closed.shutdown_transaction_hash.clone().unwrap(),
+            for_remote: true,
+            commitment_number: 2,
+            settlement_data: SettlementData {
+                local_amount: 100_000,
+                remote_amount: 100_000,
+                tlcs: vec![settlement_tlc_for(&received)],
+            },
+        },
+    );
+    node.store.insert_onchain_tlc_settlement(
+        &NodeId::local(),
+        &channel_id,
+        TLCId::Received(0),
+        OnChainTlcSettlement {
+            payment_hash,
+            hash_algorithm: HashAlgorithm::CkbHash,
+            tlc_index: 0,
+            preimage: None,
+            tx_hash: gen_rand_sha256_hash(),
+        },
+    );
+
+    for _ in 0..3 {
+        node.network_actor
+            .send_message(NetworkActorMessage::new_command(
+                FiberActorCommand::CheckChannels,
+            ))
+            .unwrap();
+        node.node_info().await;
+    }
+
+    assert_ne!(
+        node.store.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Paid),
+        "on-chain timeout settlement (SettledWithoutPreimage) must never fall back to AppliedFlags::REMOVE and mark invoice Paid"
+    );
+
+    node.stop().await;
 }

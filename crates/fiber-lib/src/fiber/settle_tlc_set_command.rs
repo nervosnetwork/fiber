@@ -4,16 +4,15 @@ use crate::{
     fiber::{
         channel::{ChannelActorState, ChannelActorStateStore, RemoveTlcCommand},
         onchain_tlc_reconcile::{
-            onchain_fulfilled_preimage, resolve_onchain_tlc, OnChainTlcResolution,
+            is_onchain_confirmed_fulfilled_received_tlc, resolve_onchain_tlc, OnChainTlcResolution,
         },
     },
     invoice::{CkbInvoice, CkbInvoiceStatus, InvoiceStore, PreimageStore},
     utils::payment::is_invoice_fulfilled,
 };
 use fiber_types::{
-    AppliedFlags, ChannelState, CloseFlags, Hash256, InboundTlcStatus, RemoveTlcFulfill,
-    RemoveTlcReason, ShuttingDownFlags, TLCId, TlcErr, TlcErrPacket, TlcErrorCode, TlcInfo,
-    TlcStatus,
+    ChannelState, CloseFlags, Hash256, InboundTlcStatus, RemoveTlcFulfill, RemoveTlcReason,
+    ShuttingDownFlags, TLCId, TlcErr, TlcErrPacket, TlcErrorCode, TlcInfo, TlcStatus,
 };
 
 pub struct SettleTlcSetCommand<'s, S> {
@@ -520,33 +519,23 @@ fn collect_onchain_fulfilled_received_tlcs(
         .into_iter()
         .filter_map(|(_, channel_id, _)| store.get_channel_actor_state(&channel_id))
         .flat_map(|state| {
-            let channel_id = state.get_id();
-            let waiting_forward_tlc_tasks = state.core.waiting_forward_tlc_tasks;
             state
                 .core
                 .tlc_state
                 .received_tlcs
                 .tlcs
-                .into_iter()
-                .filter(move |tlc| {
-                    tlc.forwarding_tlc.is_none()
-                        && !waiting_forward_tlc_tasks.contains_key(&tlc.tlc_id)
+                .iter()
+                .filter(|tlc| {
+                    tlc.payment_hash == payment_hash
+                        && tlc.forwarding_tlc.is_none()
+                        && !state
+                            .core
+                            .waiting_forward_tlc_tasks
+                            .contains_key(&tlc.tlc_id)
+                        && is_onchain_confirmed_fulfilled_received_tlc(&state, store, tlc)
                 })
-                .map(move |tlc| (channel_id, tlc))
-        })
-        .filter_map(|(channel_id, tlc)| {
-            if tlc.payment_hash != payment_hash {
-                return None;
-            }
-            let Some(RemoveTlcReason::RemoveTlcFulfill(fulfill)) = &tlc.removed_reason else {
-                return None;
-            };
-            let confirmed_onchain = onchain_fulfilled_preimage(&channel_id, store, &tlc)
-                .is_some_and(|preimage| preimage == fulfill.payment_preimage);
-            let confirmed_excluded = tlc.applied_flags.contains(AppliedFlags::REMOVE)
-                && Hash256::from(tlc.hash_algorithm.hash(fulfill.payment_preimage))
-                    == tlc.payment_hash;
-            (confirmed_onchain || confirmed_excluded).then_some(tlc)
+                .cloned()
+                .collect::<Vec<_>>()
         })
         .collect()
 }

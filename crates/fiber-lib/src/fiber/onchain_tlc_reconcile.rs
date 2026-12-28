@@ -435,6 +435,51 @@ pub(crate) fn onchain_fulfilled_preimage(
     }
 }
 
+/// Returns whether a received TLC with a local `RemoveTlcFulfill` is durably confirmed
+/// fulfilled on-chain: either via an exact on-chain preimage proof, or (only when on-chain
+/// resolution is `Unknown`) via `AppliedFlags::REMOVE` backed by a canonical confirmed
+/// `ShutdownSettlementRecord` that excludes the TLC. Explicitly rejects
+/// `SettledWithoutPreimage`, `SettledWithInvalidPreimage`, and mismatched on-chain preimages.
+pub(crate) fn is_onchain_confirmed_fulfilled_received_tlc(
+    state: &ChannelActorState,
+    store: &impl ChannelActorStateStore,
+    tlc: &TlcInfo,
+) -> bool {
+    let Some(RemoveTlcReason::RemoveTlcFulfill(fulfill)) = &tlc.removed_reason else {
+        return false;
+    };
+    let channel_id = state.get_id();
+    match resolve_onchain_tlc(
+        &channel_id,
+        store,
+        tlc.tlc_id,
+        tlc.payment_hash,
+        tlc.hash_algorithm,
+    ) {
+        OnChainTlcResolution::Fulfilled(preimage) => {
+            if preimage != fulfill.payment_preimage {
+                warn!(
+                    "Skipping already-fulfilled TLC {:?} in channel {:?}: local preimage does not match on-chain preimage",
+                    tlc.tlc_id, channel_id
+                );
+                false
+            } else {
+                true
+            }
+        }
+        OnChainTlcResolution::SettledWithoutPreimage
+        | OnChainTlcResolution::SettledWithInvalidPreimage => false,
+        OnChainTlcResolution::Unknown => {
+            tlc.applied_flags.contains(AppliedFlags::REMOVE)
+                && Hash256::from(tlc.hash_algorithm.hash(fulfill.payment_preimage))
+                    == tlc.payment_hash
+                && state
+                    .load_shutdown_settlement_record(store)
+                    .is_some_and(|record| !settlement_record_includes_tlc(&record, tlc.tlc_id))
+        }
+    }
+}
+
 pub(crate) fn collect_onchain_fulfilled_tlcs(
     state: &ChannelActorState,
     store: &impl ChannelActorStateStore,

@@ -25,7 +25,8 @@ use crate::fiber::onchain_tlc_reconcile::{
     collect_onchain_confirmed_payer_tlcs, collect_onchain_excluded_fulfilled_tlcs,
     collect_onchain_excluded_tlcs, collect_onchain_fulfilled_tlcs, collect_onchain_payer_failures,
     collect_onchain_received_timeout_settled_tlcs, collect_onchain_timeout_settled_tlcs,
-    confirm_onchain_payer_fulfill, has_unresolved_onchain_tlcs, onchain_fulfilled_preimage,
+    confirm_onchain_payer_fulfill, has_unresolved_onchain_tlcs,
+    is_onchain_confirmed_fulfilled_received_tlc, onchain_fulfilled_preimage,
     OnChainConfirmedPayerTlc, OnChainTimeoutTlcRole, OnChainTlcSettlement,
 };
 use crate::fiber::session::{allocate_nonce, bind_context, guarded_sign, new_session};
@@ -3867,18 +3868,7 @@ where
             .received_tlcs
             .tlcs
             .iter()
-            .filter(|tlc| {
-                self.onchain_confirmed_fulfill_reason(&channel_id, tlc)
-                    .is_some()
-                    || (tlc.applied_flags.contains(AppliedFlags::REMOVE)
-                        && matches!(
-                            &tlc.removed_reason,
-                            Some(RemoveTlcReason::RemoveTlcFulfill(fulfill))
-                                if Hash256::from(
-                                    tlc.hash_algorithm.hash(fulfill.payment_preimage)
-                                ) == tlc.payment_hash
-                        ))
-            })
+            .filter(|tlc| is_onchain_confirmed_fulfilled_received_tlc(state, &self.store, tlc))
             .map(|tlc| tlc.payment_hash)
             .filter(|payment_hash| {
                 self.store.get_invoice_status(payment_hash) != Some(CkbInvoiceStatus::Paid)
@@ -3903,17 +3893,25 @@ where
         let mut persisted_any = false;
         for tlc in collect_onchain_received_timeout_settled_tlcs(state, &self.store) {
             let tlc_id = TLCId::Received(tlc.tlc_id);
+            let timeout_reason = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+                TlcErr::new(TlcErrorCode::ExpiryTooSoon),
+                &NO_SHARED_SECRET,
+            ));
             let payment_hash = if state
                 .tlc_state
                 .get(&tlc_id)
                 .is_some_and(|existing| existing.removed_reason.is_none())
             {
-                let reason = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
-                    TlcErr::new(TlcErrorCode::ExpiryTooSoon),
-                    &NO_SHARED_SECRET,
-                ));
-                state.tlc_state.set_received_tlc_removed(tlc.tlc_id, reason)
-            } else if let Some(existing) = state.tlc_state.get(&tlc_id) {
+                state
+                    .tlc_state
+                    .set_received_tlc_removed(tlc.tlc_id, timeout_reason)
+            } else if let Some(existing) = state.tlc_state.get_mut(&tlc_id) {
+                if matches!(
+                    existing.removed_reason,
+                    Some(RemoveTlcReason::RemoveTlcFulfill(_))
+                ) {
+                    existing.removed_reason = Some(timeout_reason);
+                }
                 existing.payment_hash
             } else {
                 continue;
@@ -4535,7 +4533,11 @@ where
             }
             ChannelEvent::ClosingTransactionConfirmed(tx_hash, force, close_by_us) => {
                 if !force
-                    && matches!(state.state, ChannelState::Closed(_))
+                    && matches!(
+                        state.state,
+                        ChannelState::Closed(flags) if flags == CloseFlags::COOPERATIVE
+                    )
+                    && state.shutdown_transaction_hash.as_ref() == Some(&tx_hash)
                     && self.store.has_watch_channel(&state.get_id())
                 {
                     self.network
@@ -4552,6 +4554,10 @@ where
                 state
                     .update_close_transaction_confirmed(tx_hash.clone(), force, close_by_us)
                     .await?;
+                if !force {
+                    self.store
+                        .delete_shutdown_settlement_record(&state.get_id());
+                }
                 let signing_update = self.signing_events.prepare(state);
                 self.store.insert_channel_actor_state(state.clone());
                 signing_update.publish();
@@ -10886,6 +10892,19 @@ impl ChannelActorState {
         self.pending_messages = Default::default();
         self.deferred_peer_tlc_updates.clear();
         self.clear_reestablish_and_wait_state();
+        if self
+            .shutdown_transaction_hash
+            .as_ref()
+            .is_some_and(|prev| prev != &tx_hash)
+        {
+            // A conflicting reorg switched the canonical closing tx; clear any speculative
+            // `AppliedFlags::REMOVE` stamped on unconfirmed received TLCs under the evicted tx.
+            for tlc in &mut self.tlc_state.received_tlcs.tlcs {
+                if tlc.removed_confirmed_at.is_none() {
+                    tlc.applied_flags.remove(AppliedFlags::REMOVE);
+                }
+            }
+        }
         self.update_state(closed_state);
         self.shutdown_transaction_hash.replace(tx_hash);
         // Mark the closed channel down in the local routing graph immediately rather than waiting

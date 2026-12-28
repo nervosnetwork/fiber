@@ -54,6 +54,26 @@ impl Actor for NoticeChannelMailbox {
     }
 }
 
+struct NoopFiberActor;
+
+#[async_trait::async_trait]
+impl Actor for NoopFiberActor {
+    type Msg = FiberActorMessage;
+    type State = ();
+    type Arguments = ();
+    async fn pre_start(&self, _: ActorRef<Self::Msg>, _: ()) -> Result<(), ActorProcessingErr> {
+        Ok(())
+    }
+    async fn handle(
+        &self,
+        _: ActorRef<Self::Msg>,
+        _: Self::Msg,
+        _: &mut (),
+    ) -> Result<(), ActorProcessingErr> {
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn test_review_queued_add_owner_release_notifies_once() {
     for closed in [false, true] {
@@ -1166,7 +1186,35 @@ async fn test_conflicting_reorg_replaces_waiting_onchain_settlement_commitment()
         .is_err());
 
     // A competing remote commitment confirmed after a conflicting reorg must replace the
-    // orphaned local commitment hash and flip CloseFlags to UNCOOPERATIVE_REMOTE.
+    // orphaned local commitment hash, flip CloseFlags to UNCOOPERATIVE_REMOTE, and clear
+    // speculative AppliedFlags::REMOVE on unconfirmed received TLCs.
+    state.tlc_state.received_tlcs.tlcs.push(TlcInfo {
+        status: TlcStatus::Inbound(InboundTlcStatus::LocalRemoved),
+        tlc_id: TLCId::Received(0),
+        amount: 100,
+        payment_hash: Hash256::from([0xaa; 32]),
+        total_amount: None,
+        payment_secret: None,
+        attempt_id: None,
+        expiry: 1_000,
+        hash_algorithm: HashAlgorithm::CkbHash,
+        onion_packet: None,
+        shared_secret: [0; 32],
+        is_trampoline_hop: false,
+        created_at: fiber_types::CommitmentNumbers {
+            local: 0,
+            remote: 0,
+        },
+        removed_reason: Some(RemoveTlcReason::RemoveTlcFulfill(
+            fiber_types::RemoveTlcFulfill {
+                payment_preimage: Hash256::from([0xbb; 32]),
+            },
+        )),
+        forwarding_tlc: None,
+        removed_confirmed_at: None,
+        upstream_tlc_key: None,
+        applied_flags: AppliedFlags::ADD | AppliedFlags::REMOVE,
+    });
     state
         .update_close_transaction_confirmed(competing_tx.clone(), true, false)
         .await
@@ -1177,13 +1225,62 @@ async fn test_conflicting_reorg_replaces_waiting_onchain_settlement_commitment()
             CloseFlags::UNCOOPERATIVE_REMOTE | CloseFlags::WAITING_ONCHAIN_SETTLEMENT
         )
     );
-    assert_eq!(state.shutdown_transaction_hash, Some(competing_tx));
+    assert_eq!(state.shutdown_transaction_hash, Some(competing_tx.clone()));
+    assert!(
+        !state
+            .tlc_state
+            .get(&TLCId::Received(0))
+            .unwrap()
+            .applied_flags
+            .contains(AppliedFlags::REMOVE),
+        "conflicting reorg switching shutdown_transaction_hash must clear speculative AppliedFlags::REMOVE"
+    );
 
     // A cooperative close replacing a reorged force-close while WAITING_ONCHAIN_SETTLEMENT
-    // must still transition to Closed(COOPERATIVE) rather than short-circuiting on watch_channel.
+    // must still transition to Closed(COOPERATIVE) even when the watchtower still holds the
+    // channel, and must delete any stale ShutdownSettlementRecord.
     let coop_tx = H256::from([0x33; 32]);
     let (store, _dir) = crate::tests::test_utils::generate_store();
     store.insert_channel_actor_state_for_test(state.clone());
+    store.store_shutdown_settlement_record(
+        &state.id,
+        &ShutdownSettlementRecord {
+            shutdown_tx_hash: competing_tx,
+            for_remote: true,
+            commitment_number: 1,
+            settlement_data: SettlementData {
+                local_amount: 100,
+                remote_amount: 100,
+                tlcs: vec![],
+            },
+        },
+    );
+    #[cfg(feature = "watchtower")]
+    {
+        use crate::watchtower::WatchtowerStore;
+        let settlement_key = fiber_types::Privkey::from(&[7u8; 32]);
+        let remote_settlement_key = fiber_types::Privkey::from(&[8u8; 32]).pubkey();
+        let local_funding_pubkey = fiber_types::Privkey::from(&[9u8; 32]).pubkey();
+        let remote_funding_pubkey = fiber_types::Privkey::from(&[10u8; 32]).pubkey();
+        store.insert_watch_channel(
+            fiber_types::NodeId::local(),
+            state.id,
+            None,
+            fiber_types::WatchChannelKeys {
+                local_settlement: fiber_types::SettlementKey::Local(settlement_key),
+                remote_settlement: remote_settlement_key,
+                local_funding: local_funding_pubkey,
+                remote_funding: remote_funding_pubkey,
+            },
+            SettlementData {
+                local_amount: 100,
+                remote_amount: 100,
+                tlcs: vec![],
+            },
+            ChannelFeatures::V2,
+        );
+        assert!(store.has_watch_channel(&state.id));
+    }
     let (myself, channel_task) = Actor::spawn(None, NoticeChannelMailbox, ()).await.unwrap();
     let actor = ChannelActor::new(
         state.local_pubkey,
@@ -1202,6 +1299,10 @@ async fn test_conflicting_reorg_replaces_waiting_onchain_settlement_commitment()
         .expect("cooperative close replacing reorged force close must succeed");
     assert_eq!(state.state, ChannelState::Closed(CloseFlags::COOPERATIVE));
     assert_eq!(state.shutdown_transaction_hash, Some(coop_tx));
+    assert!(
+        store.get_shutdown_settlement_record(&state.id).is_none(),
+        "switching to cooperative close must delete stale ShutdownSettlementRecord"
+    );
     myself.stop(None);
     channel_task.await.unwrap();
 
@@ -1276,13 +1377,14 @@ async fn test_local_force_close_confirmed_from_pre_force_close_states() {
 async fn test_closing_transaction_persisted_emitted_only_after_store_persist() {
     use std::sync::{Arc, Mutex};
 
+    type ObservedChannelStates = Arc<Mutex<Vec<(Hash256, Option<ChannelState>)>>>;
+
     let (store, _dir) = crate::tests::test_utils::generate_store();
-    let observed_persisted_state: Arc<Mutex<Vec<(Hash256, Option<ChannelState>)>>> =
-        Arc::new(Mutex::new(Vec::new()));
+    let observed_persisted_state: ObservedChannelStates = Arc::new(Mutex::new(Vec::new()));
 
     struct PersistedObserver {
         store: crate::store::Store,
-        observed: Arc<Mutex<Vec<(Hash256, Option<ChannelState>)>>>,
+        observed: ObservedChannelStates,
     }
     #[async_trait::async_trait]
     impl Actor for PersistedObserver {
