@@ -200,12 +200,12 @@ pub struct FiberConfig {
     )]
     pub auto_accept_channel_ckb_funding_amount: Option<u64>,
 
-    /// The expiry delta to forward a tlc, in milliseconds. [default: 86400000 (1 day)]
+    /// The expiry delta to forward a tlc, in milliseconds. [default: 14400000 (4 hours)]
     #[arg(
         name = "FIBER_TLC_EXPIRY_DELTA",
         long = "fiber-tlc-expiry-delta",
         env,
-        help = "The expiry delta to forward a tlc, in milliseconds. [default: 86400000 (1 day)]"
+        help = "The expiry delta to forward a tlc, in milliseconds. [default: 14400000 (4 hours)]"
     )]
     pub tlc_expiry_delta: Option<u64>,
 
