@@ -338,15 +338,12 @@ impl GossipBanTracker {
         false
     }
 
-    pub(crate) fn is_banned(&mut self, peer: &Pubkey, now_ms: u64) -> bool {
-        if self.config.is_disabled() {
-            return false;
-        }
-        self.maybe_expire(peer, now_ms);
-        self.peers
-            .get(peer)
-            .and_then(|entry| entry.banned_until_ms)
-            .is_some_and(|until_ms| now_ms < until_ms)
+    pub(crate) fn is_banned(&self, peer: &Pubkey, now_ms: u64) -> bool {
+        !self.config.is_disabled()
+            && self
+                .peers
+                .get(peer)
+                .is_some_and(|entry| entry.is_currently_banned(now_ms))
     }
 
     pub(crate) fn score(&mut self, peer: &Pubkey, now_ms: u64) -> u32 {
@@ -718,7 +715,7 @@ impl GossipPolicyState {
         self.ban_tracker.record_violation(peer, violation, now_ms)
     }
 
-    pub(crate) fn is_banned(&mut self, peer: &Pubkey, now_ms: u64) -> bool {
+    pub(crate) fn is_banned(&self, peer: &Pubkey, now_ms: u64) -> bool {
         self.ban_tracker.is_banned(peer, now_ms)
     }
 

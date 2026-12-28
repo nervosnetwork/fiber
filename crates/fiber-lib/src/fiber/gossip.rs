@@ -985,7 +985,12 @@ where
                 };
                 peer_state.filter_processor = Some(filter_processor);
                 // Also start passive syncer to peer so that we have less silos.
-                if peer_state.sync_status.can_start_passive_syncing() {
+                // The peer may have been banned while this filter update was waiting for a retry.
+                if peer_state.sync_status.can_start_passive_syncing()
+                    && !state
+                        .policy
+                        .is_banned(pubkey, now_timestamp_as_millis_u64())
+                {
                     state.start_passive_syncer(pubkey).await;
                 }
             }
@@ -3590,7 +3595,10 @@ where
             Some(num) => self
                 .peer_states
                 .iter()
-                .filter(|(_, state)| state.sync_status.can_start_active_syncing(now_ms))
+                .filter(|(pubkey, state)| {
+                    state.sync_status.can_start_active_syncing(now_ms)
+                        && !self.policy.is_banned(pubkey, now_ms)
+                })
                 .take(num)
                 .map(|(pubkey, _)| pubkey)
                 .cloned()
@@ -3602,6 +3610,7 @@ where
         if !self.is_ready_for_passive_syncing() {
             return vec![];
         }
+        let now_ms = now_timestamp_as_millis_u64();
         match self
             .num_targeted_outbound_passive_syncing_peers
             .checked_sub(self.num_of_outbound_passive_syncing_peers())
@@ -3610,9 +3619,10 @@ where
             Some(num) => self
                 .peer_states
                 .iter()
-                .filter(|(_, state)| {
+                .filter(|(pubkey, state)| {
                     state.session_type.is_outbound()
                         && state.sync_status.can_start_passive_syncing()
+                        && !self.policy.is_banned(pubkey, now_ms)
                 })
                 .take(num)
                 .map(|(pubkey, _)| pubkey)
@@ -3634,12 +3644,15 @@ where
         if !self.is_ready_for_passive_syncing() {
             return vec![];
         }
+        let now_ms = now_timestamp_as_millis_u64();
         self.peer_states
             .iter()
-            .filter(|(_, state)| {
+            .filter(|(pubkey, state)| {
                 // A peer that has subscribed to us is a good candidate for passive syncing.
                 // By mutual subscription, we can ensure that both us and the peer have the same set of messages.
-                state.filter_processor.is_some() && state.sync_status.can_start_passive_syncing()
+                state.filter_processor.is_some()
+                    && state.sync_status.can_start_passive_syncing()
+                    && !self.policy.is_banned(pubkey, now_ms)
             })
             .map(|(pubkey, _)| *pubkey)
             .collect::<Vec<_>>()
@@ -3880,7 +3893,32 @@ where
         let now_ms = now_timestamp_as_millis_u64();
         let banned = self.policy.record_violation(peer, violation, now_ms);
         if banned || self.policy.is_banned(peer, now_ms) {
+            self.stop_syncing_with_banned_peer(peer);
             self.disconnect_banned_peer_if_needed(peer).await;
+        }
+    }
+
+    // A banned peer with channels stays connected, but all its gossip messages are dropped.
+    // Free the sync slot it holds, so that another peer can take it. The peer can be selected
+    // again once the ban expires.
+    fn stop_syncing_with_banned_peer(&mut self, peer: &Pubkey) {
+        let Some(peer_state) = self.peer_states.get_mut(peer) else {
+            return;
+        };
+        match &peer_state.sync_status {
+            PeerSyncStatus::ActiveGet(session) => {
+                session.actor.stop(Some("peer banned".to_string()));
+            }
+            PeerSyncStatus::PassiveFilter(_) => {}
+            PeerSyncStatus::NotSyncing()
+            | PeerSyncStatus::FinishedActiveSyncing(_)
+            | PeerSyncStatus::FailedActiveSyncing(_) => return,
+        }
+        peer_state.change_sync_status(PeerSyncStatus::NotSyncing());
+        if self.control.is_some() {
+            let _ = self
+                .myself
+                .send_message(GossipActorMessage::TickNetworkMaintenance);
         }
     }
 
