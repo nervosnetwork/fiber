@@ -1,0 +1,28 @@
+[workspace]
+
+[package]
+name = "fiber-fuzz"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "High-throughput deterministic stateful component micro-fuzzers for Fiber Network Node"
+publish = false
+
+[profile.release]
+overflow-checks = true
+
+[dependencies]
+anyhow = "1"
+bincode = "1"
+ckb-hash = "1"
+ckb-sdk = "5"
+ckb-types = "1"
+fiber-store = { path = "../../crates/fiber-store", features = ["sqlite", "simulation"] }
+fiber-types = { path = "../../crates/fiber-types", features = ["simulation"] }
+fnn = { path = "../../crates/fiber-lib", default-features = false, features = ["simulation", "sqlite", "watchtower", "lsp"] }
+hex = "0.4"
+musig2 = "0.2"
+rusqlite = { version = "0.34", features = ["bundled"] }
+secp256k1 = { version = "0.30", features = ["global-context", "recovery"] }
+serde_json = "1"
+tempfile = "3"

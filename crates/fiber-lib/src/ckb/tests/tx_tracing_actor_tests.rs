@@ -352,6 +352,11 @@ async fn watched_input_spent_by_committed_tx_reports_rejected_after_confirmation
                             .and_then(|p| p.get(0))
                             .and_then(|h| h.as_str())
                             .unwrap_or("");
+                        let only_committed = json
+                            .get("params")
+                            .and_then(|p| p.get(2))
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
                         if hash.eq_ignore_ascii_case(&parent_hex) {
                             serde_json::json!({
                                 "transaction": null,
@@ -363,7 +368,8 @@ async fn watched_input_spent_by_committed_tx_reports_rejected_after_confirmation
                                     "tx_index": "0x0"
                                 }
                             })
-                        } else if hash.eq_ignore_ascii_case(&funding_hex)
+                        } else if !only_committed
+                            && hash.eq_ignore_ascii_case(&funding_hex)
                             && funding_committed_srv.load(Ordering::SeqCst)
                         {
                             serde_json::json!({
@@ -603,6 +609,11 @@ async fn evicted_rejected_funding_tx_waits_for_committed_input_spend_when_watchi
                             .and_then(|p| p.get(0))
                             .and_then(|h| h.as_str())
                             .unwrap_or("");
+                        let only_committed = json
+                            .get("params")
+                            .and_then(|p| p.get(2))
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
                         if hash.eq_ignore_ascii_case(&parent_hex) {
                             serde_json::json!({
                                 "transaction": null,
@@ -612,6 +623,16 @@ async fn evicted_rejected_funding_tx_waits_for_committed_input_spend_when_watchi
                                     "block_number": "0x50",
                                     "block_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
                                     "tx_index": "0x0"
+                                }
+                            })
+                        } else if only_committed {
+                            // Real CKB nodes skip the tx pool when `only_committed = true` and
+                            // return `unknown` for non-committed (`pending`/`proposed`/`rejected`) txs.
+                            serde_json::json!({
+                                "transaction": null,
+                                "cycles": null,
+                                "tx_status": {
+                                    "status": "unknown"
                                 }
                             })
                         } else {

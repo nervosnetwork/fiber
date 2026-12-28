@@ -22,7 +22,7 @@ pub(crate) const DEFAULT_GOSSIP_CHANNEL_UPDATE_MAX_TRACKED_KEYS: usize = 50_000;
 pub(crate) const DEFAULT_GOSSIP_CHANNEL_UPDATE_MAX_TRACKED_KEYS_PER_PEER: usize = 2_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct GossipPolicyConfig {
+pub struct GossipPolicyConfig {
     pub ban: GossipBanConfig,
     pub outbound_global: ByteRateLimitConfig,
     pub outbound_peer: ByteRateLimitConfig,
@@ -129,7 +129,7 @@ impl<'de> Deserialize<'de> for GossipPolicyConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct GossipBanConfig {
+pub struct GossipBanConfig {
     pub threshold: u32,
     pub duration_ms: u64,
 }
@@ -158,7 +158,7 @@ impl GossipBanConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ByteRateLimitConfig {
+pub struct ByteRateLimitConfig {
     pub rate_bytes_per_sec: u64,
     pub burst_bytes: u64,
 }
@@ -171,7 +171,7 @@ impl ByteRateLimitConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct ChannelUpdateRateLimitConfig {
+pub struct ChannelUpdateRateLimitConfig {
     pub interval_ms: u64,
     pub burst: u32,
 }
@@ -210,7 +210,7 @@ fn default_peer_outbound_config() -> ByteRateLimitConfig {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum GossipViolation {
+pub enum GossipViolation {
     InvalidSyncResponse,
     InvalidBroadcastMessage,
     PolicyRejectedMessage,
@@ -249,7 +249,7 @@ impl GossipBanEntry {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct GossipBanTracker {
+pub struct GossipBanTracker {
     config: GossipBanConfig,
     max_entries: usize,
     peers: HashMap<Pubkey, GossipBanEntry>,
@@ -360,7 +360,7 @@ impl GossipBanTracker {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ByteTokenBucket {
+pub struct ByteTokenBucket {
     config: ByteRateLimitConfig,
     available_bytes: i128,
     last_refill_ms: u64,
@@ -549,7 +549,7 @@ struct ChannelUpdateLimiterEntry {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ChannelUpdateLimiter {
+pub struct ChannelUpdateLimiter {
     config: ChannelUpdateRateLimitConfig,
     max_entries: usize,
     max_entries_per_peer: usize,
@@ -558,7 +558,7 @@ pub(crate) struct ChannelUpdateLimiter {
 }
 
 impl ChannelUpdateLimiter {
-    pub(crate) fn new(config: ChannelUpdateRateLimitConfig) -> Self {
+    pub fn new(config: ChannelUpdateRateLimitConfig) -> Self {
         Self::with_limits(
             config,
             DEFAULT_GOSSIP_CHANNEL_UPDATE_MAX_TRACKED_KEYS,
@@ -588,7 +588,7 @@ impl ChannelUpdateLimiter {
         }
     }
 
-    pub(crate) fn try_acquire(&mut self, key: &ChannelUpdateLimiterKey, now_ms: u64) -> bool {
+    pub fn try_acquire(&mut self, key: &ChannelUpdateLimiterKey, now_ms: u64) -> bool {
         matches!(
             self.try_acquire_decision(key, now_ms),
             ChannelUpdateLimitDecision::Allowed
@@ -672,14 +672,14 @@ impl ChannelUpdateLimiter {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct ChannelUpdateLimiterKey {
+pub struct ChannelUpdateLimiterKey {
     pub peer: Pubkey,
     pub channel_outpoint: OutPoint,
     pub is_node1: bool,
 }
 
 impl ChannelUpdateLimiterKey {
-    pub(crate) fn new(peer: Pubkey, channel_outpoint: OutPoint, is_node1: bool) -> Self {
+    pub fn new(peer: Pubkey, channel_outpoint: OutPoint, is_node1: bool) -> Self {
         Self {
             peer,
             channel_outpoint,
@@ -690,7 +690,7 @@ impl ChannelUpdateLimiterKey {
 
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
-pub(crate) struct GossipPolicyState {
+pub struct GossipPolicyState {
     pub ban_tracker: GossipBanTracker,
     pub global_outbound: ByteTokenBucket,
     pub peer_outbound: HashMap<Pubkey, ByteTokenBucket>,
@@ -699,7 +699,7 @@ pub(crate) struct GossipPolicyState {
 }
 
 impl GossipPolicyState {
-    pub(crate) fn new(config: GossipPolicyConfig) -> Self {
+    pub fn new(config: GossipPolicyConfig) -> Self {
         Self {
             ban_tracker: config.ban.build_tracker(),
             global_outbound: ByteTokenBucket::new(config.outbound_global.clone()),
@@ -709,7 +709,7 @@ impl GossipPolicyState {
         }
     }
 
-    pub(crate) fn record_violation(
+    pub fn record_violation(
         &mut self,
         peer: &Pubkey,
         violation: GossipViolation,
@@ -718,7 +718,7 @@ impl GossipPolicyState {
         self.ban_tracker.record_violation(peer, violation, now_ms)
     }
 
-    pub(crate) fn is_banned(&mut self, peer: &Pubkey, now_ms: u64) -> bool {
+    pub fn is_banned(&mut self, peer: &Pubkey, now_ms: u64) -> bool {
         self.ban_tracker.is_banned(peer, now_ms)
     }
 
@@ -726,12 +726,7 @@ impl GossipPolicyState {
         self.ban_tracker.prune_expired(now_ms);
     }
 
-    pub(crate) fn allow_outbound_message(
-        &mut self,
-        peer: &Pubkey,
-        bytes: u64,
-        now_ms: u64,
-    ) -> bool {
+    pub fn allow_outbound_message(&mut self, peer: &Pubkey, bytes: u64, now_ms: u64) -> bool {
         let mut global_bucket = self.global_outbound.clone();
         if !global_bucket.try_consume(bytes, now_ms) {
             return false;

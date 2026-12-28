@@ -523,9 +523,8 @@ impl SendPaymentCommand {
                 return Err("keysend payment should not have payment_hash".to_string());
             }
             // generate a random preimage for keysend payment
-            let mut rng = rand::rng();
             let mut result = [0u8; 32];
-            rng.fill(&mut result[..]);
+            crate::with_random(|rng| rng.fill(&mut result));
             let preimage: Hash256 = result.into();
             // use the default payment hash algorithm here for keysend payment
             let payment_hash: Hash256 = blake2b_256(preimage).into();
@@ -1042,6 +1041,8 @@ pub struct PaymentActorState {
     // result arrives, the channel's persisted state may not own the attempt yet.
     // On restart those mailboxes disappear and durable channel ownership wins.
     pending_add_results: HashSet<u64>,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    _sim_lifecycle_guard: Option<crate::simulation::PaymentActorLifecycleGuard>,
 }
 
 impl PaymentActorState {
@@ -1059,6 +1060,8 @@ impl PaymentActorState {
             processed_closed_adds: HashSet::new(),
             attempts_with_retry_work: HashSet::new(),
             pending_add_results: HashSet::new(),
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            _sim_lifecycle_guard: None,
         }
     }
 }
@@ -1095,10 +1098,21 @@ where
 
     async fn pre_start(
         &self,
-        _myself: ActorRef<Self::Msg>,
+        myself: ActorRef<Self::Msg>,
         args: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
-        let state = PaymentActorState::new(args);
+        #[allow(unused_mut)]
+        let mut state = PaymentActorState::new(args);
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        {
+            state._sim_lifecycle_guard =
+                Some(crate::simulation::PaymentActorLifecycleGuard::start(
+                    myself.get_id(),
+                    state.session_key,
+                ));
+        }
+        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+        let _ = myself;
         Ok(state)
     }
 
@@ -1113,7 +1127,7 @@ where
         });
 
         // Recover fulfillment proof before an old failure or retry is consumed.
-        self.observe_tlc_preimages(state.session_key);
+        self.observe_tlc_preimages(state.session_key).await;
         let init_msg = state
             .init_command
             .take()
@@ -1126,6 +1140,8 @@ where
         myself: ActorRef<Self::Msg>,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::record_payment_actor_stopped(myself.get_id());
         debug!("Payment actor is stopped {:?}", myself.get_name());
         self.network
             .send_message(FiberActorMessage::Event(
@@ -1144,6 +1160,8 @@ where
         message: Self::Msg,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::before_actor_message(myself.get_id()).await;
         #[cfg(feature = "metrics")]
         let start = crate::now_timestamp_as_millis_u64();
         #[cfg(feature = "metrics")]
@@ -1207,6 +1225,11 @@ where
         max_fee_amount: Option<u128>,
         request: SendPaymentState,
     ) -> Result<Vec<PaymentHopData>, PathFindError> {
+        #[cfg(feature = "simulation")]
+        if crate::simulation::is_running() {
+            let graph = self.network_graph.read().await;
+            return graph.build_route(amount, amount_low_bound, max_fee_amount, &request);
+        }
         let network_graph = self.network_graph.clone();
         tokio::task::spawn_blocking(move || {
             let graph = network_graph.blocking_read();
@@ -1245,7 +1268,7 @@ where
             .store
             .get_payment_session(state.session_key)
             .map(|session| session.effective_status(&self.store));
-        self.observe_tlc_preimages(state.session_key);
+        self.observe_tlc_preimages(state.session_key).await;
         self.advance_payment_result(state);
         match command {
             PaymentActorMessage::TlcUpdated => {
@@ -1387,7 +1410,7 @@ where
             #[cfg(test)]
             PaymentActorMessage::TestPanic => panic!("test payment actor failure"),
         };
-        self.observe_tlc_preimages(state.session_key);
+        self.observe_tlc_preimages(state.session_key).await;
         self.advance_payment_result(state);
         if previous_result == Some(PaymentStatus::Inflight) {
             if let Some(session) = self.store.get_payment_session(state.session_key) {
@@ -1453,7 +1476,7 @@ where
     }
 
     /// Learn early fulfillment without completing the attempt's TLC lifecycle.
-    fn observe_tlc_preimages(&self, session_key: PaymentSessionKey) {
+    async fn observe_tlc_preimages(&self, session_key: PaymentSessionKey) {
         let payment_hash = session_key.payment_hash;
         let Some(mut session) = self.store.get_payment_session(session_key) else {
             return;
@@ -1500,6 +1523,12 @@ where
                 if Hash256::from(session.request.hash_algorithm().hash(preimage)) == payment_hash {
                     attempt.preimage = Some(preimage);
                     self.store.insert_attempt(attempt.clone());
+                    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                    crate::simulation::after_attempt_preimage_persisted(
+                        channel.get_local_pubkey(),
+                        channel.get_id(),
+                    )
+                    .await;
                     session.update_with_attempt(attempt);
                     break;
                 }
@@ -1608,6 +1637,7 @@ where
         attempt: &mut Attempt,
     ) -> Result<(), Error> {
         assert!(attempt.is_retrying());
+        crate::sim_mark!("payment:attempt_failed_retry");
 
         if attempt.last_error.as_ref().is_some_and(|e| !e.is_empty()) {
             let amount = session.retry_amount(attempt).ok_or_else(|| {
@@ -1864,6 +1894,9 @@ where
             return Err(Error::SendPaymentError(error));
         }
 
+        if result.len() > 1 {
+            crate::sim_mark!("payment:mpp_split_planned");
+        }
         for attempt in &result {
             session.append_attempt(attempt.clone());
         }
@@ -1934,8 +1967,24 @@ where
 
         assert_ne!(attempt.route_hops[0].funding_tx_hash, Hash256::default());
 
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let deterministic_key = crate::simulation::is_running().then(|| {
+            let context = [
+                attempt.payment_hash.as_ref(),
+                &attempt.id.to_le_bytes(),
+                &attempt.tried_times.to_le_bytes(),
+            ]
+            .concat();
+            crate::simulation::keyed_random(b"payment-onion", &context)
+        });
         let peeled_onion_packet = match PeeledPaymentOnionPacket::create_with_session_key_fn(
-            || Privkey::from_slice(KeyPair::generate_random_key().as_ref()),
+            || {
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                if let Some(key) = deterministic_key {
+                    return Privkey::from_slice(&key);
+                }
+                Privkey::from_slice(KeyPair::generate_random_key().as_ref())
+            },
             attempt.route_hops.clone(),
             Some(attempt.hash.as_ref().to_vec()),
             &Secp256k1::signing_only(),
@@ -2484,6 +2533,7 @@ where
         if !already_processed {
             match reason {
                 RemoveTlcReason::RemoveTlcFulfill(fulfill) => {
+                    crate::sim_mark!("payment:attempt_succeeded");
                     self.network_graph
                         .write()
                         .await
@@ -2503,6 +2553,7 @@ where
                     }
                 }
                 RemoveTlcReason::RemoveTlcFail(reason) => {
+                    crate::sim_mark!("payment:attempt_removed_fail");
                     let (tlc_error, route_index) = if let Some(local_error) = local_error {
                         (local_error.clone(), None)
                     } else {

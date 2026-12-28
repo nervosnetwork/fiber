@@ -37,6 +37,8 @@ impl Actor for TestCkbChainActor {
             ckb_tx_tracing_actor,
             live_cells_exclusion_map: Default::default(),
             local_funded_inputs_by_tx: Default::default(),
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            simulated_backend: None,
         })
     }
 

@@ -68,6 +68,15 @@ pub(super) fn prepare_browser_websocket(headers: &mut HeaderMap) -> Result<bool>
 }
 
 /// Server-derived credentials, also retained by handlers that must recheck access.
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+#[derive(Clone)]
+pub struct RpcAuthorization {
+    pub auth: Arc<BiscuitAuth>,
+    pub token: Option<String>,
+}
+
+/// Server-derived credentials, also retained by handlers that must recheck access.
+#[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
 #[derive(Clone)]
 pub(crate) struct RpcAuthorization {
     pub(crate) auth: Arc<BiscuitAuth>,

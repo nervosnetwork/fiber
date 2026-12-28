@@ -88,11 +88,10 @@ impl ActionExecutor for SettleLightningIncomingInvoiceExecutor {
             self.payment_hash
         );
 
-        let mut client = self.lnd_connection.create_invoices_client().await?;
+        let client = self.lnd_connection.create_invoices_client().await?;
         // TODO: set a fee
         match client.settle_invoice(req).await {
-            Ok(resp) => {
-                let _resp = resp.into_inner();
+            Ok(_resp) => {
                 tracing::debug!(
                     "SettleLightningIncomingInvoiceExecutor response payment_hash={:x} settled=true",
                     self.payment_hash

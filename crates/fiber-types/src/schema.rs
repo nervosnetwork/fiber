@@ -96,3 +96,74 @@ pub fn payment_hash_channel_id_key(
 pub fn channel_payment_hashes_key(channel_id: &crate::Hash256) -> Vec<u8> {
     [&[CHANNEL_PAYMENT_HASHES_PREFIX][..], channel_id.as_ref()].concat()
 }
+
+// TigerStyle compile-time invariant: every persisted key prefix in `schema.rs` must be unique.
+const _: () = {
+    const BASE_PREFIXES: &[u8] = &[
+        CHANNEL_ACTOR_STATE_PREFIX,
+        CHANNEL_IMMUTABLE_STATE_PREFIX,
+        PUBLIC_KEY_NETWORK_ACTOR_STATE_PREFIX,
+        CKB_INVOICE_PREFIX,
+        PREIMAGE_PREFIX,
+        CKB_INVOICE_STATUS_PREFIX,
+        INVOICE_PREIMAGE_PREFIX,
+        CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX,
+        PUBKEY_CHANNEL_ID_PREFIX,
+        CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX,
+        PAYMENT_HASH_CHANNEL_ID_PREFIX,
+        CHANNEL_PAYMENT_HASHES_PREFIX,
+        BROADCAST_MESSAGE_PREFIX,
+        BROADCAST_MESSAGE_TIMESTAMP_PREFIX,
+        PAYMENT_SESSION_PREFIX,
+        PAYMENT_HISTORY_TIMED_RESULT_PREFIX,
+        PAYMENT_CUSTOM_RECORD_PREFIX,
+        ATTEMPT_PREFIX,
+        ATTEMPT_CHANNEL_INDEX_PREFIX,
+        HOLD_TLC_PREFIX,
+        WATCHTOWER_TLC_SETTLED_PREFIX,
+        CHANNEL_OPEN_RECORD_PREFIX,
+        TENANT_CHANNEL_OPENING_PREFIX,
+        ARCHIVED_V1_PREFIX,
+    ];
+    let mut seen = [false; 256];
+    let mut i = 0;
+    while i < BASE_PREFIXES.len() {
+        let p = BASE_PREFIXES[i] as usize;
+        assert!(!seen[p], "duplicate base schema key prefix");
+        seen[p] = true;
+        i += 1;
+    }
+    #[cfg(feature = "watchtower")]
+    {
+        const WT_PREFIXES: &[u8] = &[
+            WATCHTOWER_CHANNEL_PREFIX,
+            WATCHTOWER_PREIMAGE_PREFIX,
+            WATCHTOWER_NODE_PAYMENTHASH_PREFIX,
+            WATCHTOWER_SUPERSEDED_SETTLEMENT_PREFIX,
+            WATCHTOWER_SIGNER_PREFIX,
+            WATCHTOWER_NUMBERED_SETTLEMENT_PREFIX,
+        ];
+        let mut j = 0;
+        while j < WT_PREFIXES.len() {
+            let p = WT_PREFIXES[j] as usize;
+            assert!(!seen[p], "duplicate watchtower schema key prefix");
+            seen[p] = true;
+            j += 1;
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        const CCH_PREFIXES: &[u8] = &[
+            CCH_ORDER_PREFIX,
+            CCH_RECEIVE_BTC_ORDER_CREATION_PREFIX,
+            CCH_SEND_BTC_ORDER_CREATION_PREFIX,
+        ];
+        let mut k = 0;
+        while k < CCH_PREFIXES.len() {
+            let p = CCH_PREFIXES[k] as usize;
+            assert!(!seen[p], "duplicate CCH schema key prefix");
+            seen[p] = true;
+            k += 1;
+        }
+    }
+};

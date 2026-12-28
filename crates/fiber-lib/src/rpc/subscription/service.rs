@@ -68,6 +68,10 @@ impl SubscriptionService {
         topic: SubscriptionTopic,
         options: SubscriptionOptions,
     ) -> Result<EventStream> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if crate::simulation::is_running() {
+            return self.subscribe(source, topic, options);
+        }
         tokio::task::spawn_blocking(move || self.subscribe(source, topic, options)).await?
     }
 

@@ -52,13 +52,40 @@ pub async fn cancel_tasks_and_wait_for_completion() {
 }
 
 /// Spawn a task on non-wasm32 platform
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "simulation")))]
 pub fn spawn<F>(fut: F)
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
     TOKIO_TASK_TRACKER_WITH_CANCELLATION.tracker.spawn(fut);
+}
+
+/// Spawn a task under simulation: unwind-guard ONLY simulated SQLite VFS / poisoned-lock faults
+/// so Turmoil's `UnhandledPanic::ShutdownRuntime` (`--cfg tokio_unstable`) does not abort the
+/// shared single-thread simulator on an expected simulated storage crash, while still propagating
+/// every real logic panic immediately.
+#[cfg(all(not(target_arch = "wasm32"), feature = "simulation"))]
+pub fn spawn<F>(fut: F)
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    use futures::FutureExt;
+    TOKIO_TASK_TRACKER_WITH_CANCELLATION
+        .tracker
+        .spawn(async move {
+            if let Err(payload) = std::panic::AssertUnwindSafe(fut).catch_unwind().await {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("");
+                if !msg.contains("SqliteFailure") && !msg.contains("lock poisoned") {
+                    std::panic::resume_unwind(payload);
+                }
+            }
+        });
 }
 
 /// Spawn a task on wasm32

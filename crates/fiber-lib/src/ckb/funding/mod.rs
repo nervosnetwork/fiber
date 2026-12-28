@@ -11,9 +11,11 @@ pub(crate) use limits::{
 
 #[cfg(test)]
 pub(crate) use funding_tx::map_tx_builder_error;
-pub(crate) use funding_tx::{
-    is_secp_sighash_placeholder_witness, FundingContext, LiveCellsExclusionMap,
-};
+#[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+pub(crate) use funding_tx::LiveCellsExclusionMap;
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+pub use funding_tx::LiveCellsExclusionMap;
+pub(crate) use funding_tx::{is_secp_sighash_placeholder_witness, FundingContext};
 #[cfg(test)]
 pub(crate) use funding_tx::{
     secp_sighash_placeholder_witness, verify_peer_funding_contribution, FundingTxBuilder,

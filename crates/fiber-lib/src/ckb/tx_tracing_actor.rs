@@ -1,14 +1,13 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use bitmask_enum::bitmask;
 use ckb_sdk::RpcError;
 use ckb_types::{core::tx_pool::TxStatus, packed::OutPoint, prelude::*};
 use ractor::{concurrency::Duration, Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
 
-use crate::ckb::config::new_ckb_rpc_async_client;
+use crate::ckb::client::{CkbChainClient, CkbRpcClient};
 use fiber_types::Hash256;
-
-use super::jsonrpc_types_convert::tx_status_from_json;
 
 const SYNTHETIC_REJECT_REASON: &str = "Transaction rejected when submitting";
 const FUNDING_INPUT_SPENT_REJECT_REASON: &str =
@@ -69,11 +68,27 @@ impl CkbTxTracingResult {
     }
 }
 
-pub struct CkbTxTracingActor {}
+pub struct CkbTxTracingActor {
+    client: Option<Arc<dyn CkbChainClient>>,
+}
+
+impl Default for CkbTxTracingActor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl CkbTxTracingActor {
     pub fn new() -> Self {
-        Self {}
+        Self { client: None }
+    }
+
+    /// Construct a `CkbTxTracingActor` using a custom `CkbChainClient` implementation.
+    #[allow(dead_code)]
+    pub fn with_client(client: Arc<dyn CkbChainClient>) -> Self {
+        Self {
+            client: Some(client),
+        }
     }
 }
 
@@ -138,10 +153,9 @@ impl Default for CkbTxTracersForTheSameTx {
     }
 }
 
-#[derive(Debug)]
 pub struct CkbTxTracingState {
-    rpc_url: String,
-    tracers: HashMap<Hash256, CkbTxTracersForTheSameTx>,
+    client: Arc<dyn CkbChainClient>,
+    tracers: BTreeMap<Hash256, CkbTxTracersForTheSameTx>,
 }
 
 #[derive(Debug)]
@@ -184,8 +198,12 @@ impl Actor for CkbTxTracingActor {
         arguments: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
         myself.send_interval(arguments.polling_interval, CkbTxTracingMessage::run_tracers);
+        let client = self
+            .client
+            .clone()
+            .unwrap_or_else(|| Arc::new(CkbRpcClient::from_rpc_url(arguments.rpc_url)));
         Ok(Self::State {
-            rpc_url: arguments.rpc_url,
+            client,
             tracers: Default::default(),
         })
     }
@@ -195,6 +213,8 @@ impl Actor for CkbTxTracingActor {
         message: Self::Msg,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::before_actor_message(myself.get_id()).await;
         use CkbTxTracingMessage::{CreateTracer, Internal, RemoveTracers, ReportSendTxError};
 
         match message {
@@ -211,7 +231,7 @@ impl Actor for CkbTxTracingActor {
 
 struct TracingTask {
     actor: ActorRef<CkbTxTracingMessage>,
-    rpc_url: String,
+    client: Arc<dyn CkbChainClient>,
     targets: Vec<(Hash256, Vec<OutPoint>)>,
 }
 
@@ -269,7 +289,7 @@ impl CkbTxTracingState {
         if !targets.is_empty() {
             let task = TracingTask {
                 actor: myself,
-                rpc_url: self.rpc_url.clone(),
+                client: self.client.clone(),
                 targets,
             };
             task.spawn();
@@ -406,26 +426,18 @@ impl TracingTask {
     }
 
     async fn run_inner(self) -> Result<(), Box<dyn std::error::Error>> {
-        let ckb_client = new_ckb_rpc_async_client(&self.rpc_url);
-        let tip_block_number: u64 = ckb_client.get_tip_block_number().await?.into();
+        let tip_block_number = self.client.get_tip_block_number().await?;
 
         for (tx_hash, watched_inputs) in self.targets {
-            match ckb_client.get_transaction(tx_hash.into()).await {
-                Ok(response_opt) => {
-                    let mut result = response_opt
-                        .map(|response| {
-                            CkbTxTracingResult::new(
-                                tx_hash,
-                                tx_status_from_json(response.tx_status),
-                            )
-                        })
-                        .unwrap_or_else(|| CkbTxTracingResult::unknown(tx_hash));
+            match self.client.get_transaction_status(tx_hash.into()).await {
+                Ok(response) => {
+                    let mut result = CkbTxTracingResult::new(tx_hash, response.tx_status);
 
                     if matches!(result.tx_status, TxStatus::Unknown | TxStatus::Rejected(_))
                         && !watched_inputs.is_empty()
                     {
                         match Self::check_watched_inputs_spent_by_other_tx(
-                            &ckb_client,
+                            self.client.as_ref(),
                             tx_hash,
                             &watched_inputs,
                         )
@@ -463,14 +475,14 @@ impl TracingTask {
     }
 
     async fn check_watched_inputs_spent_by_other_tx(
-        ckb_client: &ckb_sdk::CkbRpcAsyncClient,
+        ckb_client: &dyn CkbChainClient,
         tx_hash: Hash256,
         watched_inputs: &[OutPoint],
-    ) -> Result<WatchedInputStatus, RpcError> {
-        let mut transient_err: Option<RpcError> = None;
+    ) -> Result<WatchedInputStatus, anyhow::Error> {
+        let mut transient_err: Option<anyhow::Error> = None;
         for input in watched_inputs {
-            let live_cell = match ckb_client.get_live_cell(input.clone().into(), false).await {
-                Ok(cell) => cell,
+            let is_live = match ckb_client.get_live_cell(input.clone(), false).await {
+                Ok(cell) => cell.status == "live",
                 Err(err) => {
                     tracing::warn!(
                         "Failed to query live cell {:?} for traced tx {}: {:?}",
@@ -482,7 +494,7 @@ impl TracingTask {
                     continue;
                 }
             };
-            if live_cell.cell.is_some() || live_cell.status == "live" {
+            if is_live {
                 continue;
             }
 
@@ -491,13 +503,7 @@ impl TracingTask {
             // cell proves it was consumed by a committed transaction.
             let prev_tx_hash: ckb_types::H256 = input.tx_hash().unpack();
             let prev_committed = match ckb_client.get_transaction(prev_tx_hash).await {
-                Ok(Some(prev_tx)) => {
-                    matches!(
-                        tx_status_from_json(prev_tx.tx_status),
-                        TxStatus::Committed(..)
-                    )
-                }
-                Ok(None) => false,
+                Ok(prev_tx) => matches!(prev_tx.tx_status, TxStatus::Committed(..)),
                 Err(err) => {
                     tracing::warn!(
                         "Failed to query input parent tx {:x} for traced tx {}: {:?}",
@@ -513,16 +519,15 @@ impl TracingTask {
                 continue;
             }
 
-            // Re-check the traced transaction itself to avoid racing with the funding
-            // transaction being the very transaction that just consumed `input`.
-            match ckb_client.get_transaction(tx_hash.into()).await {
-                Ok(Some(response)) => {
-                    let rechecked_status = tx_status_from_json(response.tx_status);
+            // Re-check the traced transaction itself (pool-aware) to avoid racing with the
+            // funding transaction being the very transaction that just consumed `input`.
+            match ckb_client.get_transaction_status(tx_hash.into()).await {
+                Ok(response) => {
+                    let rechecked_status = response.tx_status;
                     if !matches!(rechecked_status, TxStatus::Unknown | TxStatus::Rejected(_)) {
                         return Ok(WatchedInputStatus::TracedTxStatusChanged(rechecked_status));
                     }
                 }
-                Ok(None) => {}
                 Err(err) => {
                     tracing::warn!(
                         "Failed to re-verify traced tx {} after observing spent input {:?}: {:?}",

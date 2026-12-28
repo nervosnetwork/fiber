@@ -13,8 +13,10 @@ pub mod info;
 pub mod invoice;
 #[cfg(all(not(target_arch = "wasm32"), feature = "lsp"))]
 pub mod lsp;
-#[cfg(not(target_arch = "wasm32"))]
-mod middleware;
+#[cfg(all(not(target_arch = "wasm32"), feature = "simulation"))]
+pub mod middleware;
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "simulation")))]
+pub(crate) mod middleware;
 pub mod payment;
 pub mod peer;
 #[cfg(all(feature = "pprof", not(target_arch = "wasm32")))]
@@ -147,6 +149,22 @@ pub mod server {
         ws_only: bool,
         cors_enabled: bool,
         cors_allowed_origins: Vec<String>,
+    }
+
+    pub fn build_rpc_server_config(ws_only: bool) -> jsonrpsee::server::ServerConfig {
+        const MAX_BATCH_REQUESTS: u32 = 32;
+
+        let mut server_config = jsonrpsee::server::ServerConfig::builder()
+            .max_subscriptions_per_connection(32)
+            .set_message_buffer_capacity(64)
+            .set_batch_request_config(jsonrpsee::server::BatchRequestConfig::Limit(
+                MAX_BATCH_REQUESTS,
+            ))
+            .enable_ws_ping(jsonrpsee::server::PingConfig::default());
+        if ws_only {
+            server_config = server_config.ws_only();
+        }
+        server_config.build()
     }
 
     fn spawn_listener(

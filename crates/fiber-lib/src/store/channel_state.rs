@@ -93,7 +93,11 @@ impl<'a> ChannelStates<'a> {
             .expect("two keys were requested");
         match (mutable, immutable) {
             (Some(mutable), Some(immutable)) => {
-                Some(deserialize_channel_state_parts(id, &mutable, &immutable))
+                crate::sim_mark!("store:channel_disk_load");
+                let state = deserialize_channel_state_parts(id, &mutable, &immutable);
+                #[cfg(all(any(debug_assertions, feature = "simulation"), not(test)))]
+                state.assert_storage_invariants();
+                Some(state)
             }
             (None, None) => None,
             (Some(_), None) => panic!(
@@ -136,6 +140,8 @@ impl<'a> ChannelStates<'a> {
 
     /// Write the channel records without touching the cache.
     fn write(&self, state: ChannelActorState, write_immutable: bool) {
+        #[cfg(all(any(debug_assertions, feature = "simulation"), not(test)))]
+        state.assert_storage_invariants();
         let _index_guard = CHANNEL_INDEX_LOCKS.lock(&state.id);
         let mut batch = self.store.batch();
         self.stage_payment_hash_index(&mut batch, &state.id, &state.pending_payment_hashes());
@@ -174,10 +180,11 @@ impl<'a> ChannelStates<'a> {
         // after a concurrent write invalidated the entry, resurrecting a state that no longer
         // matches the record.
         let key = self.cache_key(id);
-        self.cache
-            .and_then(|cache| cache.peek(&key))
-            .map(|hit| (*hit).clone())
-            .or_else(|| self.load(id))
+        if let Some(hit) = self.cache.and_then(|cache| cache.peek(&key)) {
+            crate::sim_mark!("store:channel_cache_hit");
+            return Some((*hit).clone());
+        }
+        self.load(id)
     }
 
     /// Persist a channel state.
@@ -280,6 +287,8 @@ impl<'a> ChannelStates<'a> {
         old_state: Option<&ChannelActorState>,
         state: ChannelActorState,
     ) {
+        #[cfg(all(any(debug_assertions, feature = "simulation"), not(test)))]
+        state.assert_storage_invariants();
         let _index_guards = CHANNEL_INDEX_LOCKS.lock_pair(old_id, &state.id);
         let mut batch = self.store.batch();
         self.stage_payment_hash_index(&mut batch, old_id, &BTreeSet::new());
@@ -344,6 +353,15 @@ impl<'a> ChannelStates<'a> {
             self.remove(id, existing.as_deref());
         }
         cache.discard_if_empty(&key);
+    }
+
+    /// The cached snapshot only, without falling back to the record.
+    #[cfg(all(feature = "simulation", not(test), not(target_arch = "wasm32")))]
+    pub(super) fn cache_peek(&self, id: &Hash256) -> Option<ChannelActorState> {
+        let key = self.cache_key(id);
+        self.cache
+            .and_then(|cache| cache.peek(&key))
+            .map(|hit| (*hit).clone())
     }
 }
 

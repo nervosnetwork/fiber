@@ -682,6 +682,784 @@ pub(crate) fn validate_stored_channel_record(
     }
 }
 
+/// Both durable records read from a single database snapshot.
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+#[derive(PartialEq, Eq)]
+pub struct ChannelRecords {
+    id: Hash256,
+    mutable: Vec<u8>,
+    immutable: Vec<u8>,
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+impl ChannelRecords {
+    /// Decode the captured records without consulting Fiber's cache.
+    pub fn decode(&self) -> ChannelActorState {
+        deserialize_channel_state_parts(&self.id, &self.mutable, &self.immutable)
+    }
+
+    /// Bytes of the record that must stay fixed once the channel is established.
+    pub fn immutable(&self) -> &[u8] {
+        &self.immutable
+    }
+
+    fn from_rows(id: Hash256, [mutable, immutable]: [Option<Vec<u8>>; 2]) -> Option<Self> {
+        match (mutable, immutable) {
+            (Some(mutable), Some(immutable)) => Some(Self {
+                id,
+                mutable,
+                immutable,
+            }),
+            (None, None) => None,
+            (Some(_), None) => panic!("DST channel {id}: missing immutable record"),
+            (None, Some(_)) => panic!("DST channel {id}: missing mutable record"),
+        }
+    }
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+impl Store {
+    pub(crate) fn simulation_all_stored_preimages(&self) -> Vec<(Hash256, Hash256)> {
+        use std::collections::BTreeSet;
+
+        let mut seen: BTreeSet<(Hash256, Hash256)> = BTreeSet::new();
+        for kv in self.collect_by_prefix(&[PREIMAGE_PREFIX]) {
+            if kv.key.len() == 33 {
+                let hash = Hash256::from(
+                    <[u8; 32]>::try_from(&kv.key[1..33]).expect("32-byte payment hash"),
+                );
+                let preimage: Hash256 = deserialize_from(&kv.value, "Hash256");
+                seen.insert((hash, preimage));
+            }
+        }
+        #[cfg(feature = "watchtower")]
+        for kv in self.collect_by_prefix(&[WATCHTOWER_PREIMAGE_PREFIX]) {
+            if kv.key.len() >= 33 {
+                let hash = Hash256::from(
+                    <[u8; 32]>::try_from(&kv.key[1..33]).expect("32-byte payment hash"),
+                );
+                let preimage: Hash256 = deserialize_from(&kv.value, "Hash256");
+                seen.insert((hash, preimage));
+            }
+        }
+        for session in self.get_all_payment_sessions() {
+            if let Some(preimage) = session.payment_preimage() {
+                seen.insert((session.payment_hash(), preimage));
+            }
+        }
+        seen.into_iter().collect()
+    }
+
+    pub(crate) fn simulation_all_attempt_channel_index_entries(
+        &self,
+    ) -> Vec<(PaymentSessionKey, u64)> {
+        let mut out = Vec::new();
+        for kv in self.collect_by_prefix(&[ATTEMPT_CHANNEL_INDEX_PREFIX]) {
+            if !matches!(kv.key.len(), 77 | 117) {
+                continue;
+            }
+            let session_end = kv.key.len() - 8;
+            let session_key = PaymentSessionKey {
+                payment_hash: Hash256::from(
+                    <[u8; 32]>::try_from(&kv.key[37..69]).expect("32-byte payment hash"),
+                ),
+                upstream_tlc_key: (session_end == 109).then(|| UpstreamTlcKey {
+                    incoming_channel_id: Hash256::from(
+                        <[u8; 32]>::try_from(&kv.key[69..101]).expect("32-byte upstream channel"),
+                    ),
+                    incoming_tlc_id: u64::from_le_bytes(
+                        kv.key[101..109].try_into().expect("8-byte upstream TLC"),
+                    ),
+                }),
+            };
+            let attempt_id =
+                u64::from_le_bytes(kv.key[session_end..].try_into().expect("8-byte attempt id"));
+            out.push((session_key, attempt_id));
+        }
+        out
+    }
+
+    pub(crate) fn simulation_channel_records(&self, id: &Hash256) -> Option<ChannelRecords> {
+        let rows = self.multi_get(&[channel_mutable_key(id), channel_immutable_key(id)]);
+        ChannelRecords::from_rows(*id, rows.try_into().expect("two keys requested"))
+    }
+
+    pub(crate) fn simulation_cached_channel_matches_disk(&self, id: &Hash256) -> Option<bool> {
+        let cached = self.channel_states().cache_peek(id)?;
+        let (immutable, mutable) = cached.core.into_parts();
+        Some(self.simulation_channel_records(id).is_some_and(|records| {
+            serialize_to_vec(&immutable, "ChannelImmutableState") == records.immutable
+                && serialize_to_vec(&mutable, "ChannelMutableState") == records.mutable
+        }))
+    }
+
+    pub(crate) fn simulation_indexed_funding_outpoints(&self, id: &Hash256) -> Vec<OutPoint> {
+        self.collect_by_prefix(&[CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX])
+            .into_iter()
+            .filter(|kv| deserialize_from::<Hash256>(&kv.value, "ChannelId") == *id)
+            .map(|kv| OutPoint::from_slice(&kv.key[1..]).expect("decode indexed funding outpoint"))
+            .collect()
+    }
+
+    pub(crate) fn simulation_all_invoice_statuses(&self) -> Vec<(Hash256, CkbInvoiceStatus)> {
+        let mut out: Vec<(Hash256, CkbInvoiceStatus)> = self
+            .collect_by_prefix(&[CKB_INVOICE_STATUS_PREFIX])
+            .into_iter()
+            .filter_map(|kv| {
+                let raw: [u8; 32] = kv.key.get(1..)?.try_into().ok()?;
+                let status: CkbInvoiceStatus = deserialize_from(&kv.value, "CkbInvoiceStatus");
+                Some((Hash256::from(raw), status))
+            })
+            .collect();
+        out.sort_by_key(|(hash, _)| *hash);
+        out
+    }
+
+    pub(crate) fn simulation_unpaid_invoice_preimages(&self) -> Vec<(Hash256, Hash256)> {
+        let mut out = Vec::new();
+        for (hash, status) in self.simulation_all_invoice_statuses() {
+            if status != CkbInvoiceStatus::Paid {
+                if let Some(preimage) = self.get_preimage(&hash) {
+                    out.push((hash, preimage));
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn simulation_verify_payment_hash_index(&self) -> Result<(), String> {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let mut expected_by_channel: BTreeMap<Hash256, BTreeSet<Hash256>> = BTreeMap::new();
+        let mut expected_pairs: BTreeSet<(Hash256, Hash256)> = BTreeSet::new();
+        for kv in self.collect_by_prefix(&[CHANNEL_ACTOR_STATE_PREFIX]) {
+            let channel_id: [u8; 32] = kv
+                .key
+                .get(1..)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| format!("malformed channel key len={}", kv.key.len()))?;
+            let channel_id = Hash256::from(channel_id);
+            let Some(records) = self.simulation_channel_records(&channel_id) else {
+                continue;
+            };
+            let state = records.decode();
+            let hashes = state.pending_payment_hashes();
+            if !hashes.is_empty() {
+                for &hash in &hashes {
+                    expected_pairs.insert((hash, channel_id));
+                }
+                expected_by_channel.insert(channel_id, hashes);
+            }
+        }
+
+        let mut actual_by_channel: BTreeMap<Hash256, BTreeSet<Hash256>> = BTreeMap::new();
+        for kv in self.collect_by_prefix(&[CHANNEL_PAYMENT_HASHES_PREFIX]) {
+            let channel_id: [u8; 32] = kv
+                .key
+                .get(1..)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| {
+                    format!("malformed channel-payment-hashes key len={}", kv.key.len())
+                })?;
+            let channel_id = Hash256::from(channel_id);
+            let hashes: Vec<Hash256> = deserialize_from(kv.value.as_ref(), "ChannelPaymentHashes");
+            if hashes.is_empty() {
+                return Err(format!(
+                    "empty CHANNEL_PAYMENT_HASHES_PREFIX row for channel {channel_id}"
+                ));
+            }
+            if !hashes.windows(2).all(|pair| pair[0] < pair[1]) {
+                return Err(format!(
+                    "unsorted or duplicate CHANNEL_PAYMENT_HASHES_PREFIX row for channel {channel_id}"
+                ));
+            }
+            actual_by_channel.insert(channel_id, hashes.into_iter().collect());
+        }
+        if actual_by_channel != expected_by_channel {
+            return Err(format!(
+                "CHANNEL_PAYMENT_HASHES_PREFIX mismatch: actual={actual_by_channel:?}, expected={expected_by_channel:?}"
+            ));
+        }
+
+        let mut actual_pairs: BTreeSet<(Hash256, Hash256)> = BTreeSet::new();
+        for kv in self.collect_by_prefix(&[PAYMENT_HASH_CHANNEL_ID_PREFIX]) {
+            if kv.key.len() != 65 || !kv.value.is_empty() {
+                return Err(format!(
+                    "malformed PAYMENT_HASH_CHANNEL_ID_PREFIX row: key_len={}, val_len={}",
+                    kv.key.len(),
+                    kv.value.len()
+                ));
+            }
+            let payment_hash =
+                Hash256::from(<[u8; 32]>::try_from(&kv.key[1..33]).expect("32-byte payment hash"));
+            let channel_id =
+                Hash256::from(<[u8; 32]>::try_from(&kv.key[33..65]).expect("32-byte channel id"));
+            actual_pairs.insert((payment_hash, channel_id));
+        }
+        if actual_pairs != expected_pairs {
+            return Err(format!(
+                "PAYMENT_HASH_CHANNEL_ID_PREFIX mismatch: actual={actual_pairs:?}, expected={expected_pairs:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub(crate) fn simulation_verify_store_index_bijections(&self) -> Result<(), String> {
+        use std::collections::BTreeSet;
+
+        let mut actor_channel_ids: BTreeSet<Hash256> = BTreeSet::new();
+        for kv in self.collect_by_prefix(&[CHANNEL_ACTOR_STATE_PREFIX]) {
+            if kv.key.len() == 33 {
+                actor_channel_ids.insert(Hash256::from(
+                    <[u8; 32]>::try_from(&kv.key[1..33]).expect("32-byte channel id"),
+                ));
+            }
+        }
+        // Prefix 1 (CHANNEL_IMMUTABLE_STATE_PREFIX) must never outlive prefix 0.
+        for kv in self.collect_by_prefix(&[CHANNEL_IMMUTABLE_STATE_PREFIX]) {
+            if kv.key.len() != 33 {
+                return Err(format!(
+                    "malformed CHANNEL_IMMUTABLE_STATE_PREFIX key len={}",
+                    kv.key.len()
+                ));
+            }
+            let cid =
+                Hash256::from(<[u8; 32]>::try_from(&kv.key[1..33]).expect("32-byte channel id"));
+            if !actor_channel_ids.contains(&cid) {
+                return Err(format!(
+                    "orphan CHANNEL_IMMUTABLE_STATE_PREFIX row for missing channel {cid}"
+                ));
+            }
+        }
+        // Prefix 64 (PUBKEY_CHANNEL_ID_PREFIX) must only reference existing channels.
+        for kv in self.collect_by_prefix(&[PUBKEY_CHANNEL_ID_PREFIX]) {
+            if kv.key.len() != 66 {
+                return Err(format!(
+                    "malformed PUBKEY_CHANNEL_ID_PREFIX key len={}",
+                    kv.key.len()
+                ));
+            }
+            let cid =
+                Hash256::from(<[u8; 32]>::try_from(&kv.key[34..66]).expect("32-byte channel id"));
+            if !actor_channel_ids.contains(&cid) {
+                return Err(format!(
+                    "orphan PUBKEY_CHANNEL_ID_PREFIX row for missing channel {cid}"
+                ));
+            }
+        }
+        // Prefix 65 (CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX) must only reference existing channels.
+        for kv in self.collect_by_prefix(&[CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX]) {
+            let cid: Hash256 = deserialize_from(kv.value.as_ref(), "ChannelId");
+            if !actor_channel_ids.contains(&cid) {
+                return Err(format!(
+                    "orphan CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX row for missing channel {cid}"
+                ));
+            }
+        }
+        // Watchtower preimage primary (225: [225, payment_hash(32), node_id(..)]) and reverse
+        // index (226: [226, node_id(..), payment_hash(32)]) must be in exact bijection.
+        #[cfg(feature = "watchtower")]
+        {
+            let mut primary_pairs: BTreeSet<(Vec<u8>, Hash256)> = BTreeSet::new();
+            for kv in self.collect_by_prefix(&[WATCHTOWER_PREIMAGE_PREFIX]) {
+                if kv.key.len() < 33 {
+                    return Err(format!(
+                        "malformed WATCHTOWER_PREIMAGE_PREFIX key len={}",
+                        kv.key.len()
+                    ));
+                }
+                let hash = Hash256::from(
+                    <[u8; 32]>::try_from(&kv.key[1..33]).expect("32-byte payment hash"),
+                );
+                let node_id = kv.key[33..].to_vec();
+                primary_pairs.insert((node_id, hash));
+            }
+            let mut reverse_pairs: BTreeSet<(Vec<u8>, Hash256)> = BTreeSet::new();
+            for kv in self.collect_by_prefix(&[WATCHTOWER_NODE_PAYMENTHASH_PREFIX]) {
+                if kv.key.len() < 33 {
+                    return Err(format!(
+                        "malformed WATCHTOWER_NODE_PAYMENTHASH_PREFIX key len={}",
+                        kv.key.len()
+                    ));
+                }
+                let split = kv.key.len() - 32;
+                let node_id = kv.key[1..split].to_vec();
+                let hash = Hash256::from(
+                    <[u8; 32]>::try_from(&kv.key[split..]).expect("32-byte payment hash"),
+                );
+                reverse_pairs.insert((node_id, hash));
+            }
+            if primary_pairs != reverse_pairs {
+                return Err(format!(
+                    "WATCHTOWER_PREIMAGE_PREFIX / WATCHTOWER_NODE_PAYMENTHASH_PREFIX mismatch: primary={} reverse={}",
+                    primary_pairs.len(),
+                    reverse_pairs.len()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub(crate) fn simulation_verify_attempt_channel_index(&self) -> Result<(), String> {
+        use fiber_types::PaymentSessionKey;
+
+        for kv in self.collect_by_prefix(&[ATTEMPT_CHANNEL_INDEX_PREFIX]) {
+            if !matches!(kv.key.len(), 77 | 117) || !kv.value.is_empty() {
+                return Err(format!(
+                    "malformed ATTEMPT_CHANNEL_INDEX_PREFIX row: key_len={}, val_len={}",
+                    kv.key.len(),
+                    kv.value.len()
+                ));
+            }
+            let session_end = kv.key.len() - 8;
+            let session_key = PaymentSessionKey {
+                payment_hash: Hash256::from(
+                    <[u8; 32]>::try_from(&kv.key[37..69]).expect("32-byte payment hash"),
+                ),
+                upstream_tlc_key: (session_end == 109).then(|| UpstreamTlcKey {
+                    incoming_channel_id: Hash256::from(
+                        <[u8; 32]>::try_from(&kv.key[69..101]).expect("32-byte upstream channel"),
+                    ),
+                    incoming_tlc_id: u64::from_le_bytes(
+                        kv.key[101..109].try_into().expect("8-byte upstream TLC"),
+                    ),
+                }),
+            };
+            let attempt_id =
+                u64::from_le_bytes(kv.key[session_end..].try_into().expect("8-byte attempt id"));
+            let Some(attempt) = self.get_attempt(session_key, attempt_id) else {
+                return Err(format!(
+                    "orphan ATTEMPT_CHANNEL_INDEX_PREFIX row for missing attempt ({session_key:?}, {attempt_id})"
+                ));
+            };
+            let indexed_outpoint = OutPoint::from_slice(&kv.key[1..37]).map_err(|err| {
+                format!("malformed OutPoint in ATTEMPT_CHANNEL_INDEX_PREFIX key: {err}")
+            })?;
+            if attempt.first_hop_channel_outpoint() != Some(&indexed_outpoint) {
+                return Err(format!(
+                    "stale ATTEMPT_CHANNEL_INDEX_PREFIX outpoint {indexed_outpoint:?} != attempt.first_hop {:?} for ({session_key:?}, {attempt_id})",
+                    attempt.first_hop_channel_outpoint()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Comprehensive cross-prefix storage invariant audit covering all 28 persisted prefixes in
+    /// `fiber_types::schema`: bidirectional index checks, parent existence, invoice/preimage
+    /// cryptographic consistency, gossip timestamp coherence, CCH creation/order mutual exclusion,
+    /// and watchtower companion-row ownership.
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub(crate) fn simulation_verify_all_store_invariants(&self) -> Result<(), String> {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        // 1. Exact bijection between prefix 0 (mutable) and prefix 1 (immutable) channel rows.
+        //    Must run BEFORE `simulation_verify_payment_hash_index`, which decodes (0, 1) pairs.
+        let mut actor_channel_ids: BTreeSet<Hash256> = BTreeSet::new();
+        for kv in self.collect_by_prefix(&[CHANNEL_ACTOR_STATE_PREFIX]) {
+            if kv.key.len() != 33 {
+                return Err(format!(
+                    "malformed CHANNEL_ACTOR_STATE_PREFIX key len={}",
+                    kv.key.len()
+                ));
+            }
+            let cid =
+                Hash256::from(<[u8; 32]>::try_from(&kv.key[1..33]).expect("32-byte channel id"));
+            actor_channel_ids.insert(cid);
+        }
+        let mut immutable_channel_ids: BTreeSet<Hash256> = BTreeSet::new();
+        for kv in self.collect_by_prefix(&[CHANNEL_IMMUTABLE_STATE_PREFIX]) {
+            if kv.key.len() != 33 {
+                return Err(format!(
+                    "malformed CHANNEL_IMMUTABLE_STATE_PREFIX key len={}",
+                    kv.key.len()
+                ));
+            }
+            let cid =
+                Hash256::from(<[u8; 32]>::try_from(&kv.key[1..33]).expect("32-byte channel id"));
+            immutable_channel_ids.insert(cid);
+        }
+        if actor_channel_ids != immutable_channel_ids {
+            return Err(format!(
+                "CHANNEL_ACTOR_STATE_PREFIX (0) / CHANNEL_IMMUTABLE_STATE_PREFIX (1) mismatch: mutable={} immutable={}",
+                actor_channel_ids.len(),
+                immutable_channel_ids.len()
+            ));
+        }
+
+        self.simulation_verify_payment_hash_index()?;
+        self.simulation_verify_store_index_bijections()?;
+        self.simulation_verify_attempt_channel_index()?;
+
+        // 2. Prefix 49 (CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX) must reference existing channel 0.
+        for kv in self.collect_by_prefix(&[CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX]) {
+            if kv.key.len() != 33 {
+                return Err(format!(
+                    "malformed CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX key len={}",
+                    kv.key.len()
+                ));
+            }
+            let cid =
+                Hash256::from(<[u8; 32]>::try_from(&kv.key[1..33]).expect("32-byte channel id"));
+            if !actor_channel_ids.contains(&cid) {
+                return Err(format!(
+                    "orphan CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX (49) row for missing channel {cid}"
+                ));
+            }
+        }
+
+        // 3. Prefix 32 (CKB_INVOICE_PREFIX) <-> 34 (CKB_INVOICE_STATUS_PREFIX) exact bijection,
+        //    and 35 (INVOICE_PREIMAGE_PREFIX) -> 32 & 33, plus hash(preimage) == key.
+        let mut invoices: BTreeMap<Hash256, CkbInvoice> = BTreeMap::new();
+        for kv in self.collect_by_prefix(&[CKB_INVOICE_PREFIX]) {
+            if kv.key.len() != 33 {
+                return Err(format!(
+                    "malformed CKB_INVOICE_PREFIX key len={}",
+                    kv.key.len()
+                ));
+            }
+            let hash =
+                Hash256::from(<[u8; 32]>::try_from(&kv.key[1..33]).expect("32-byte payment hash"));
+            let invoice: CkbInvoice = deserialize_from(&kv.value, "CkbInvoice");
+            if *invoice.payment_hash() != hash {
+                return Err(format!(
+                    "CKB_INVOICE_PREFIX (32) key {hash} != invoice.payment_hash {}",
+                    invoice.payment_hash()
+                ));
+            }
+            invoices.insert(hash, invoice);
+        }
+        let mut status_hashes: BTreeSet<Hash256> = BTreeSet::new();
+        for kv in self.collect_by_prefix(&[CKB_INVOICE_STATUS_PREFIX]) {
+            if kv.key.len() != 33 {
+                return Err(format!(
+                    "malformed CKB_INVOICE_STATUS_PREFIX key len={}",
+                    kv.key.len()
+                ));
+            }
+            let hash =
+                Hash256::from(<[u8; 32]>::try_from(&kv.key[1..33]).expect("32-byte payment hash"));
+            status_hashes.insert(hash);
+        }
+        let invoice_hashes: BTreeSet<Hash256> = invoices.keys().copied().collect();
+        if invoice_hashes != status_hashes {
+            return Err(format!(
+                "CKB_INVOICE_PREFIX (32) / CKB_INVOICE_STATUS_PREFIX (34) mismatch: invoices={} statuses={}",
+                invoice_hashes.len(),
+                status_hashes.len()
+            ));
+        }
+        let mut preimages: BTreeMap<Hash256, Hash256> = BTreeMap::new();
+        for kv in self.collect_by_prefix(&[PREIMAGE_PREFIX]) {
+            if kv.key.len() != 33 {
+                return Err(format!(
+                    "malformed PREIMAGE_PREFIX key len={}",
+                    kv.key.len()
+                ));
+            }
+            let hash =
+                Hash256::from(<[u8; 32]>::try_from(&kv.key[1..33]).expect("32-byte payment hash"));
+            let preimage: Hash256 = deserialize_from(&kv.value, "Preimage");
+            if let Some(invoice) = invoices.get(&hash) {
+                let expected = Hash256::from(
+                    invoice
+                        .hash_algorithm()
+                        .copied()
+                        .unwrap_or_default()
+                        .hash(preimage),
+                );
+                if expected != hash {
+                    return Err(format!(
+                        "PREIMAGE_PREFIX (33) hash mismatch for invoice {hash}: computed {expected}"
+                    ));
+                }
+            }
+            preimages.insert(hash, preimage);
+        }
+        for kv in self.collect_by_prefix(&[INVOICE_PREIMAGE_PREFIX]) {
+            if kv.key.len() != 33 {
+                return Err(format!(
+                    "malformed INVOICE_PREIMAGE_PREFIX key len={}",
+                    kv.key.len()
+                ));
+            }
+            let hash =
+                Hash256::from(<[u8; 32]>::try_from(&kv.key[1..33]).expect("32-byte payment hash"));
+            if !invoices.contains_key(&hash) {
+                return Err(format!(
+                    "orphan INVOICE_PREIMAGE_PREFIX (35) marker for missing invoice {hash}"
+                ));
+            }
+            if !preimages.contains_key(&hash) {
+                return Err(format!(
+                    "dangling INVOICE_PREIMAGE_PREFIX (35) marker without PREIMAGE_PREFIX (33) for {hash}"
+                ));
+            }
+        }
+
+        // 4. Prefix 195 (ATTEMPT_PREFIX) -> 192 (PAYMENT_SESSION_PREFIX) parent check AND
+        //    bidirectional 195 <-> 196 (ATTEMPT_CHANNEL_INDEX_PREFIX) for active sessions'
+        //    non-final attempts (`clear_attempts_channel_index` intentionally retires 196 once
+        //    `session.status.is_final() && !session.has_pending_payment_work(self)`).
+        let sessions: BTreeMap<PaymentSessionKey, PaymentSession> = self
+            .get_all_payment_sessions()
+            .into_iter()
+            .map(|s| (s.session_key(), s))
+            .collect();
+        let indexed_attempt_keys: BTreeSet<Vec<u8>> = self
+            .collect_by_prefix(&[ATTEMPT_CHANNEL_INDEX_PREFIX])
+            .into_iter()
+            .map(|kv| kv.key.to_vec())
+            .collect();
+        for kv in self.collect_by_prefix(&[ATTEMPT_PREFIX]) {
+            let attempt: Attempt = deserialize_from(&kv.value, "Attempt");
+            let skey = attempt.session_key();
+            let Some(session) = sessions.get(&skey) else {
+                return Err(format!(
+                    "orphan ATTEMPT_PREFIX (195) row ({skey:?}, {}) without PAYMENT_SESSION_PREFIX (192)",
+                    attempt.id
+                ));
+            };
+            let session_cleared =
+                session.status.is_final() && !session.has_pending_payment_work(self);
+            if !attempt.status.is_final() && !session_cleared {
+                if let Some(outpoint) = attempt.first_hop_channel_outpoint() {
+                    let expected_key =
+                        KeyValue::AttemptChannelIndex((outpoint.clone(), skey, attempt.id)).key();
+                    if !indexed_attempt_keys.contains(&expected_key) {
+                        return Err(format!(
+                            "missing ATTEMPT_CHANNEL_INDEX_PREFIX (196) row for live attempt ({skey:?}, {})",
+                            attempt.id
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 5. Prefix 97 (BROADCAST_MESSAGE_TIMESTAMP_PREFIX) -> 96 (BROADCAST_MESSAGE_PREFIX)
+        //    covering ChannelAnnouncement, ChannelUpdate, and NodeAnnouncement timestamps.
+        for (outpoint, timestamps) in self.get_channel_timestamps_iter() {
+            if timestamps[0] != 0
+                && self
+                    .get_broadcast_message_with_cursor(&Cursor::new(
+                        timestamps[0],
+                        BroadcastMessageID::ChannelAnnouncement(outpoint.clone()),
+                    ))
+                    .is_none()
+            {
+                return Err(format!(
+                    "dangling BROADCAST_MESSAGE_TIMESTAMP_PREFIX (97) CA timestamp {} for {outpoint:?} missing in prefix 96",
+                    timestamps[0]
+                ));
+            }
+            for &cu_ts in &timestamps[1..] {
+                if cu_ts != 0
+                    && self
+                        .get_broadcast_message_with_cursor(&Cursor::new(
+                            cu_ts,
+                            BroadcastMessageID::ChannelUpdate(outpoint.clone()),
+                        ))
+                        .is_none()
+                {
+                    return Err(format!(
+                        "dangling BROADCAST_MESSAGE_TIMESTAMP_PREFIX (97) CU timestamp {cu_ts} for {outpoint:?} missing in prefix 96"
+                    ));
+                }
+            }
+        }
+        for kv in self.collect_by_prefix(&[BROADCAST_MESSAGE_TIMESTAMP_PREFIX, 2]) {
+            if kv.key.len() != 38 || kv.value.len() != 8 {
+                return Err(format!(
+                    "malformed BROADCAST_MESSAGE_TIMESTAMP_PREFIX (97) NodeAnnouncement row: key_len={} val_len={}",
+                    kv.key.len(),
+                    kv.value.len()
+                ));
+            }
+            let message_id = BroadcastMessageID::from_bytes(&kv.key[1..]).map_err(|err| {
+                format!("malformed NodeAnnouncement BroadcastMessageID in prefix 97: {err}")
+            })?;
+            let BroadcastMessageID::NodeAnnouncement(pk) = message_id else {
+                return Err(format!(
+                    "unexpected BroadcastMessageID variant in prefix [97, 2]: {message_id:?}"
+                ));
+            };
+            let ts = u64::from_be_bytes(kv.value[..8].try_into().expect("8-byte timestamp"));
+            if ts != 0
+                && self
+                    .get_broadcast_message_with_cursor(&Cursor::new(
+                        ts,
+                        BroadcastMessageID::NodeAnnouncement(pk),
+                    ))
+                    .is_none()
+            {
+                return Err(format!(
+                    "dangling BROADCAST_MESSAGE_TIMESTAMP_PREFIX (97) NodeAnnouncement timestamp {ts} for {pk:?} missing in prefix 96"
+                ));
+            }
+        }
+
+        // 6. Prefix 233/234 (CCH order creations) must not coexist with completed 232 (CCH_ORDER_PREFIX).
+        let cch_orders: BTreeSet<Hash256> = self.get_cch_order_keys_iter().into_iter().collect();
+        for hash in self.get_receive_btc_order_creation_keys_iter() {
+            if cch_orders.contains(&hash) {
+                return Err(format!(
+                    "CCH_RECEIVE_BTC_ORDER_CREATION_PREFIX (233) coexists with CCH_ORDER_PREFIX (232) for {hash}"
+                ));
+            }
+        }
+        for hash in self.get_send_btc_order_creation_keys_iter() {
+            if cch_orders.contains(&hash) {
+                return Err(format!(
+                    "CCH_SEND_BTC_ORDER_CREATION_PREFIX (234) coexists with CCH_ORDER_PREFIX (232) for {hash}"
+                ));
+            }
+        }
+
+        // 7. Watchtower companion prefixes (227, 228, 229) must reference an existing watched channel (224).
+        #[cfg(feature = "watchtower")]
+        {
+            let watched_keys: BTreeSet<Vec<u8>> = self
+                .collect_by_prefix(&[WATCHTOWER_CHANNEL_PREFIX])
+                .into_iter()
+                .map(|kv| kv.key[1..].to_vec())
+                .collect();
+            for (prefix, name) in [
+                (
+                    WATCHTOWER_SUPERSEDED_SETTLEMENT_PREFIX,
+                    "WATCHTOWER_SUPERSEDED_SETTLEMENT_PREFIX (227)",
+                ),
+                (WATCHTOWER_SIGNER_PREFIX, "WATCHTOWER_SIGNER_PREFIX (228)"),
+                (
+                    WATCHTOWER_NUMBERED_SETTLEMENT_PREFIX,
+                    "WATCHTOWER_NUMBERED_SETTLEMENT_PREFIX (229)",
+                ),
+            ] {
+                for kv in self.collect_by_prefix(&[prefix]) {
+                    if kv.key.len() < 33 {
+                        return Err(format!("malformed {name} key len={}", kv.key.len()));
+                    }
+                    let owner_and_cid = &kv.key[1..];
+                    if !watched_keys.contains(owner_and_cid) {
+                        return Err(format!(
+                            "orphan {name} row without WATCHTOWER_CHANNEL_PREFIX (224)"
+                        ));
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Return a canonical, cross-process deterministic blake2b digest of all `(key, value)` pairs
+    /// strictly within `self`'s namespace.
+    ///
+    /// Persisted structs that contain `std::collections::HashMap` fields (prefixes `0`, `16`,
+    /// `192`, `194`, `195`) are canonicalized into sorted key order before hashing so OS SipHash
+    /// `RandomState` bucket ordering never causes cross-process digest drift.
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub(crate) fn simulation_canonical_kv_digest(&self) -> String {
+        use std::collections::BTreeMap;
+
+        let is_root = self.namespace().is_none();
+        let mut buf = Vec::new();
+        for (key, value) in self.prefix_iterator(Vec::new()) {
+            // Root store scans the raw backend; skip namespaced rows (prefixed with 0xFF) so root
+            // digest stays strictly scoped to the root namespace.
+            if is_root && key.first() == Some(&0xFF) {
+                continue;
+            }
+            buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+            buf.extend_from_slice(&key);
+            let canonical_value: Vec<u8> = match key.first().copied() {
+                Some(CHANNEL_ACTOR_STATE_PREFIX) => {
+                    let mut data: ChannelMutableData =
+                        deserialize_from(&value, "ChannelMutableData");
+                    let sorted_forwards: BTreeMap<_, _> =
+                        data.waiting_forward_tlc_tasks.drain().collect();
+                    let mut v = serialize_to_vec(&data, "ChannelMutableData");
+                    v.extend_from_slice(&serialize_to_vec(
+                        &sorted_forwards,
+                        "CanonicalWaitingForwards",
+                    ));
+                    v
+                }
+                Some(PUBLIC_KEY_NETWORK_ACTOR_STATE_PREFIX) => {
+                    let data: PersistentNetworkActorState =
+                        deserialize_from(&value, "PersistentNetworkActorState");
+                    let sorted_addrs: BTreeMap<_, _> = data
+                        .sample_n_peers_to_connect(usize::MAX)
+                        .into_iter()
+                        .collect();
+                    serialize_to_vec(&sorted_addrs, "CanonicalSavedPeerAddresses")
+                }
+                Some(PAYMENT_CUSTOM_RECORD_PREFIX) => {
+                    let records: PaymentCustomRecords =
+                        deserialize_from(&value, "PaymentCustomRecords");
+                    let sorted: BTreeMap<u32, Vec<u8>> = records.data.into_iter().collect();
+                    serialize_to_vec(&sorted, "CanonicalPaymentCustomRecords")
+                }
+                Some(PAYMENT_SESSION_PREFIX) => {
+                    let mut sess: PaymentSession = deserialize_from(&value, "PaymentSession");
+                    let sorted_custom: Option<BTreeMap<u32, Vec<u8>>> = sess
+                        .request
+                        .custom_records
+                        .take()
+                        .map(|cr| cr.data.into_iter().collect());
+                    let mut v = serialize_to_vec(&sess, "PaymentSession");
+                    v.extend_from_slice(&serialize_to_vec(
+                        &sorted_custom,
+                        "CanonicalSessionCustomRecords",
+                    ));
+                    v
+                }
+                Some(ATTEMPT_PREFIX) => {
+                    let mut attempt: Attempt = deserialize_from(&value, "Attempt");
+                    let mut sorted_hop_records: Vec<Option<BTreeMap<u32, Vec<u8>>>> =
+                        Vec::with_capacity(attempt.route_hops.len());
+                    for hop in &mut attempt.route_hops {
+                        sorted_hop_records.push(
+                            hop.custom_records
+                                .take()
+                                .map(|cr| cr.data.into_iter().collect()),
+                        );
+                    }
+                    let mut v = serialize_to_vec(&attempt, "Attempt");
+                    v.extend_from_slice(&serialize_to_vec(
+                        &sorted_hop_records,
+                        "CanonicalAttemptHopCustomRecords",
+                    ));
+                    v
+                }
+                _ => value.to_vec(),
+            };
+            buf.extend_from_slice(&(canonical_value.len() as u64).to_le_bytes());
+            buf.extend_from_slice(&canonical_value);
+        }
+        hex::encode(ckb_hash::blake2b_256(&buf))
+    }
+
+    /// Return a fast same-process byte-exact blake2b digest over all `(key, value)` pairs in the
+    /// store (covering all 28 prefixes and hosted-tenant namespaces without serde decoding overhead)
+    /// for crash-recovery equivalence checks.
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub(crate) fn simulation_store_logical_digest(&self) -> String {
+        let mut hasher = ckb_hash::new_blake2b();
+        hasher.update(b"fiber-dst-recovery-kv-v1");
+        for (key, value) in self.prefix_iterator(Vec::new()) {
+            hasher.update(&(key.len() as u64).to_le_bytes());
+            hasher.update(&key);
+            hasher.update(&(value.len() as u64).to_le_bytes());
+            hasher.update(&value);
+        }
+        let mut out = [0u8; 32];
+        hasher.finalize(&mut out);
+        hex::encode(out)
+    }
+}
+
 /// Open a store at `path`, running auto-migration with auto-confirm.
 /// Use this when no user interaction is needed (e.g. tests, simple setups).
 pub fn open_store<P: AsRef<Path>>(path: P) -> Result<Store, String> {
@@ -1727,11 +2505,28 @@ impl ChannelActorStateStore for Store {
     }
 
     fn get_channel_actor_state(&self, id: &Hash256) -> Option<ChannelActorState> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if crate::simulation::is_running() && !crate::simulation::is_marks_suppressed() {
+            crate::simulation::record_store_channel_read();
+        }
         self.channel_states().get(id)
     }
 
     fn insert_channel_actor_state(&self, state: ChannelActorState) {
-        self.channel_states().insert(state)
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let settlements = if crate::simulation::is_running() {
+            Some(crate::simulation::diff_tlc_settlements(
+                self.channel_states().get(&state.id).as_ref(),
+                &state,
+            ))
+        } else {
+            None
+        };
+        self.channel_states().insert(state);
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(settlements) = settlements {
+            crate::simulation::publish_tlc_settlements(settlements);
+        }
     }
 
     fn move_channel_actor_state(&self, old_id: &Hash256, state: ChannelActorState) {
@@ -1757,6 +2552,13 @@ impl ChannelActorStateStore for Store {
     }
 
     fn get_channel_states(&self, pubkey: Option<Pubkey>) -> Vec<(Pubkey, Hash256, ChannelState)> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if pubkey.is_none()
+            && crate::simulation::is_running()
+            && !crate::simulation::is_marks_suppressed()
+        {
+            crate::simulation::record_store_channel_scan();
+        }
         let prefix = match pubkey {
             Some(pubkey) => {
                 let pubkey_bytes = pubkey.serialize();

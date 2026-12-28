@@ -838,6 +838,8 @@ impl Actor for LspService {
         message: Self::Msg,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::before_actor_message(myself.get_id()).await;
         match message {
             LspServiceMessage::GetTenantSubscriptionContext(tenant_id, reply) => {
                 let result = state.registry.get(&tenant_id).and_then(|record| {
@@ -1602,6 +1604,8 @@ impl LspService {
         }
 
         delivery = state.delivery_manager.begin_dispatch(&key, now)?;
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::after_lsp_dispatching(state.public_node_id, delivery.payment_hash).await;
         let dispatch_result = match ractor::call_t!(
             state.public_network_actor,
             |reply| NetworkActorMessage::new_command(
@@ -1619,6 +1623,12 @@ impl LspService {
         };
         match dispatch_result {
             Ok(()) => {
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                crate::simulation::after_lsp_dispatch_before_inflight(
+                    state.public_node_id,
+                    delivery.payment_hash,
+                )
+                .await;
                 state.delivery_manager.transition(
                     &key,
                     LspPaymentDeliveryStatus::InFlight,

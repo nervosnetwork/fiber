@@ -512,3 +512,43 @@ jobs:
           path: |
             /tmp/criterion-baseline
             /tmp/criterion-current
+
+  dst-pr:
+    name: DST PR Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dsherret/rust-toolchain-file@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: dst-pr-${{ runner.os }}
+          workspaces: |
+            tests/fiber-dst -> target
+            tests/fiber-fuzz -> target
+      - name: Clippy & unit tests (fiber-dst)
+        working-directory: tests/fiber-dst
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test --lib -- --test-threads=1
+      - name: Clippy, unit tests & smoke gate (fiber-fuzz)
+        working-directory: tests/fiber-fuzz
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test --lib
+          cargo run --release -- smoke "${{ github.sha }}"
+      - name: Build release fiber-dst
+        working-directory: tests/fiber-dst
+        run: cargo build --release --bin fiber-dst
+      - name: Run regression corpus gate
+        working-directory: tests/fiber-dst
+        run: ./target/release/fiber-dst corpus --fixtures-only --skip-pending --assert-coverage --trace digest
+      - name: Run commit-SHA seeded random chaos check
+        working-directory: tests/fiber-dst
+        run: ./target/release/fiber-dst random "${{ github.sha }}" --trace digest --report-json /tmp/dst-pr-report.json
+      - name: Upload DST PR report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dst-pr-report
+          path: /tmp/dst-pr-report.json

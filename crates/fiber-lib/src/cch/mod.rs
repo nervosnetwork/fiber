@@ -1,5 +1,11 @@
 mod actor;
 pub use actor::{CchActor, CchArgs, CchMessage, ReceiveBTC, SendBTC};
+#[cfg(feature = "simulation")]
+pub use trackers::map_lnd_payment_changed_event;
+pub use trackers::{
+    CchTrackingEvent, InvoiceSource, LndInvoiceStream, LndInvoicesRpcClient, LndPaymentStream,
+    LndRouterRpcClient,
+};
 
 mod cch_fiber_agent;
 pub use cch_fiber_agent::{
@@ -10,13 +16,13 @@ pub use cch_fiber_agent::{
 mod error;
 pub use error::{CchError, CchResult, CchStoreError};
 
-mod trackers;
+pub(crate) mod trackers;
 
 mod config;
 pub use config::CchConfig;
 
 mod order;
-pub use order::state_machine::CchOrderStateMachine;
+pub use order::state_machine::{CchOrderEvent, CchOrderStateMachine};
 pub use order::CchOrderStore;
 
 mod actions;
