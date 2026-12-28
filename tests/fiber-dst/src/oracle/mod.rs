@@ -1,11 +1,13 @@
 //! Strict simulation oracles and deterministic coverage accounting for `fiber-dst`.
 
+mod contracts;
 mod error;
 #[cfg(test)]
 mod log_tests;
 mod shadow;
 mod work_budget;
 
+pub(crate) use contracts::CrossModuleContractOracle;
 pub(crate) use error::with_error_oracle;
 #[cfg(test)]
 use error::{decode_64_hex, LogSecrets};

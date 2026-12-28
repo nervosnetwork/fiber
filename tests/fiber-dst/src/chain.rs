@@ -586,6 +586,67 @@ impl SimulatedChain {
         self.confirmed_spend(&OutPoint::new(funding_tx.into(), 0))
     }
 
+    /// Return `true` iff `tx_hash` is confirmed on chain and none of its outputs uses
+    /// `CommitmentLock` (distinguishing a cooperative close from a force-close commitment tx).
+    pub fn is_cooperative_close_tx(&self, tx_hash: Hash256) -> bool {
+        let Some(tx) = self.confirmed_transaction(tx_hash) else {
+            return false;
+        };
+        let commit_code_hash = get_script_by_contract(Contract::CommitmentLock, &[]).code_hash();
+        !tx.outputs()
+            .into_iter()
+            .any(|out| out.lock().code_hash() == commit_code_hash)
+    }
+
+    /// Collect all confirmed transactions spending a confirmed `CommitmentLock` cell at any
+    /// input index, returning `(tx_hash, input_index, prev_output, prev_output_data, tx)`
+    /// ordered deterministically by `(tx_hash, input_index)`.
+    pub fn confirmed_commitment_settlement_spends(
+        &self,
+    ) -> Vec<(Hash256, usize, CellOutput, Vec<u8>, TransactionView)> {
+        let state = self.state.read().unwrap();
+        let commit_code_hash = get_script_by_contract(Contract::CommitmentLock, &[]).code_hash();
+        let mut ordered: BTreeMap<(Hash256, usize), (CellOutput, Vec<u8>, TransactionView)> =
+            BTreeMap::new();
+        for (&tx_hash, record) in &state.txs {
+            if !matches!(record.tx_status, TxStatus::Committed(..)) {
+                continue;
+            }
+            let Some(tx) = record.transaction.as_ref() else {
+                continue;
+            };
+            for (input_idx, input) in tx.inputs().into_iter().enumerate() {
+                let prev_op = input.previous_output();
+                let prev_hash: Hash256 = prev_op.tx_hash().into();
+                let prev_idx: u32 = prev_op.index().unpack();
+                let Some(prev_tx) = state
+                    .txs
+                    .get(&prev_hash)
+                    .filter(|r| matches!(r.tx_status, TxStatus::Committed(..)))
+                    .and_then(|r| r.transaction.as_ref())
+                else {
+                    continue;
+                };
+                let Some(prev_out) = prev_tx.outputs().get(prev_idx as usize) else {
+                    continue;
+                };
+                if prev_out.lock().code_hash() != commit_code_hash {
+                    continue;
+                }
+                let prev_data = prev_tx
+                    .outputs_data()
+                    .get(prev_idx as usize)
+                    .map(|d| d.raw_data().to_vec())
+                    .unwrap_or_default();
+                ordered.insert((tx_hash, input_idx), (prev_out, prev_data, tx.clone()));
+            }
+        }
+        ordered
+            .into_iter()
+            .map(|((h, idx), (o, d, tx))| (h, idx, o, d, tx))
+            .collect()
+    }
+
     /// List confirmed settlements that consumed this commitment or its successor cells.
     pub fn commitment_settlements(&self, commitment: Hash256) -> BTreeSet<Hash256> {
         let state = self.state.read().unwrap();

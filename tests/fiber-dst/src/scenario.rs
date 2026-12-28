@@ -946,6 +946,10 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     &driver.runtime,
                     &driver.coverage,
                 )?;
+                crate::oracle::CrossModuleContractOracle::audit(
+                    &driver.runtime,
+                    &driver.coverage,
+                )?;
                 if !matches!(
                     scenario,
                     Scenario::ProtocolStateMachineFuzz | Scenario::HardeningProbe(_)

@@ -550,6 +550,52 @@ pub fn peak_hot_path_channel_work() -> BTreeMap<&'static str, (u64, u64)> {
     })
 }
 
+/// Classification of a confirmed `CommitmentLock` settlement spend for simulation oracles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimSettlementTransition {
+    /// Terminal balance sweep or final HTLC settlement leaving no successor `CommitmentLock`.
+    Terminal,
+    /// Valid non-terminal settlement advancing the `CommitmentLock` to `outputs[0]`.
+    Successor,
+    /// Revocation penalty spend.
+    Revocation,
+    /// Witness or successor layout violates `commitment-lock` rules.
+    Invalid(&'static str),
+}
+
+/// Classify a `CommitmentLock` spend using production `classify_settlement_transition`.
+pub fn classify_settlement_transition(
+    input_output: &ckb_types::packed::CellOutput,
+    input_output_data: &[u8],
+    tx: &ckb_types::packed::Transaction,
+    witness_index: usize,
+) -> SimSettlementTransition {
+    match crate::ckb::settlement::classify_settlement_transition(
+        input_output,
+        input_output_data,
+        tx,
+        witness_index,
+    ) {
+        crate::ckb::settlement::SettlementTransition::Terminal { .. } => {
+            SimSettlementTransition::Terminal
+        }
+        crate::ckb::settlement::SettlementTransition::Successor { .. } => {
+            SimSettlementTransition::Successor
+        }
+        crate::ckb::settlement::SettlementTransition::Revocation => {
+            SimSettlementTransition::Revocation
+        }
+        crate::ckb::settlement::SettlementTransition::Invalid(reason) => {
+            SimSettlementTransition::Invalid(reason)
+        }
+    }
+}
+
+/// Compute the production `2/3 * commitment_delay_epoch` TLC expiry safety delay in milliseconds.
+pub fn tlc_expiry_delay(delay_epoch: &ckb_types::core::EpochNumberWithFraction) -> u64 {
+    crate::fiber::channel::tlc_expiry_delay(delay_epoch)
+}
+
 /// Collect all persisted preimages in `store` (`PREIMAGE_PREFIX`, `WATCHTOWER_PREIMAGE_PREFIX`,
 /// and `PaymentSession.payment_preimage()`).
 pub fn all_stored_preimages(store: &Store) -> Vec<(Hash256, Hash256)> {
