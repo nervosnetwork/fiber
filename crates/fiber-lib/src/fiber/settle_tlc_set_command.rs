@@ -540,6 +540,70 @@ fn collect_onchain_fulfilled_received_tlcs(
         .collect()
 }
 
+/// Advance a `Received` invoice to `Expired` after an on-chain received TLC timeout when no
+/// live, held, or fulfilled received TLC remains anywhere in the store that could still pay it.
+pub(crate) fn expire_unfulfillable_received_invoice(
+    store: &(impl ChannelActorStateStore + InvoiceStore),
+    payment_hash: &Hash256,
+) -> bool {
+    if store.get_invoice_status(payment_hash) != Some(CkbInvoiceStatus::Received) {
+        return false;
+    }
+    if !store.get_payment_hold_tlcs(*payment_hash).is_empty() {
+        return false;
+    }
+    let still_fulfillable = store
+        .get_channel_states(None)
+        .into_iter()
+        .filter_map(|(_, channel_id, _)| store.get_channel_actor_state(&channel_id))
+        .any(|state| {
+            let channel_id = state.get_id();
+            let awaiting_onchain = state.is_waiting_onchain_settlement();
+            let is_open_or_shutting_down = !state.is_closed();
+            state
+                .tlc_state
+                .received_tlcs
+                .tlcs
+                .iter()
+                .filter(|tlc| {
+                    tlc.payment_hash == *payment_hash
+                        && tlc.forwarding_tlc.is_none()
+                        && !state.waiting_forward_tlc_tasks.contains_key(&tlc.tlc_id)
+                })
+                .any(|tlc| {
+                    if is_onchain_confirmed_fulfilled_received_tlc(&state, store, tlc) {
+                        return true;
+                    }
+                    if matches!(tlc.removed_reason, Some(RemoveTlcReason::RemoveTlcFail(_))) {
+                        return false;
+                    }
+                    if is_open_or_shutting_down {
+                        return true;
+                    }
+                    if awaiting_onchain {
+                        return !matches!(
+                            resolve_onchain_tlc(
+                                &channel_id,
+                                store,
+                                tlc.tlc_id,
+                                tlc.payment_hash,
+                                tlc.hash_algorithm,
+                            ),
+                            OnChainTlcResolution::SettledWithoutPreimage
+                                | OnChainTlcResolution::SettledWithInvalidPreimage
+                        );
+                    }
+                    false
+                })
+        });
+    if still_fulfillable {
+        return false;
+    }
+    store
+        .update_invoice_status(payment_hash, CkbInvoiceStatus::Expired)
+        .is_ok()
+}
+
 fn is_tlc_failed_or_queued_fail(state: &ChannelActorState, tlc: &TlcInfo) -> bool {
     matches!(tlc.removed_reason, Some(RemoveTlcReason::RemoveTlcFail(_)))
         || state.retryable_tlc_operations.iter().any(|op| {

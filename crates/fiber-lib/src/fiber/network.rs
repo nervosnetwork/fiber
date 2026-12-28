@@ -5283,7 +5283,12 @@ where
         for payment_hash in invoice_hashes {
             self.settle_onchain_fulfilled_invoice(payment_hash);
         }
-        let _ = timed_out_received_hashes;
+        for payment_hash in timed_out_received_hashes {
+            super::settle_tlc_set_command::expire_unfulfillable_received_invoice(
+                &self.store,
+                &payment_hash,
+            );
+        }
 
         // Keep waiting while any TLC outcome is still unknown. Once the settlement was confirmed
         // and every TLC is terminal, clear the close flags and drop the funding-script cache entry.

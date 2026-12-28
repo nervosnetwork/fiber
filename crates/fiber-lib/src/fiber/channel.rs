@@ -3891,6 +3891,7 @@ where
     fn finalize_onchain_timed_out_received_tlcs(&self, state: &mut ChannelActorState) {
         let channel_id = state.get_id();
         let mut persisted_any = false;
+        let mut timed_out_hashes = std::collections::BTreeSet::new();
         for tlc in collect_onchain_received_timeout_settled_tlcs(state, &self.store) {
             let tlc_id = TLCId::Received(tlc.tlc_id);
             let timeout_reason = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
@@ -3921,12 +3922,19 @@ where
             }
             self.store
                 .remove_payment_hold_tlc(&payment_hash, &channel_id, tlc.tlc_id);
+            timed_out_hashes.insert(payment_hash);
             persisted_any = true;
         }
         if persisted_any {
             let signing_update = self.signing_events.prepare(state);
             self.store.insert_channel_actor_state(state.clone());
             signing_update.publish();
+            for payment_hash in timed_out_hashes {
+                super::settle_tlc_set_command::expire_unfulfillable_received_invoice(
+                    &self.store,
+                    &payment_hash,
+                );
+            }
         }
     }
 

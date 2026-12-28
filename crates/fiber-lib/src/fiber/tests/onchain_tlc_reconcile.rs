@@ -5698,5 +5698,84 @@ async fn test_onchain_timeout_never_falls_back_to_applied_remove_and_pays_invoic
         "on-chain timeout settlement (SettledWithoutPreimage) must never fall back to AppliedFlags::REMOVE and mark invoice Paid"
     );
 
+    // A Received invoice whose sole received TLC times out on-chain without pre-existing
+    // AppliedFlags::REMOVE must transition out of Received to Expired.
+    let timeout_channel_id = gen_rand_sha256_hash();
+    let timeout_preimage = gen_rand_sha256_hash();
+    let timeout_hash: Hash256 = HashAlgorithm::CkbHash.hash(timeout_preimage).into();
+    let timeout_invoice = InvoiceBuilder::new(Currency::Fibb)
+        .amount(Some(1_000))
+        .payment_hash(timeout_hash)
+        .expiry_time(Duration::from_secs(3600))
+        .build()
+        .expect("build timeout invoice");
+    node.store
+        .insert_invoice(timeout_invoice, Some(timeout_preimage))
+        .expect("insert timeout invoice");
+    node.store
+        .update_invoice_status(&timeout_hash, CkbInvoiceStatus::Received)
+        .expect("mark timeout invoice Received");
+    let mut timeout_tlc = tlc_info(
+        TLCId::Received(0),
+        TlcStatus::Inbound(InboundTlcStatus::LocalRemoved),
+        timeout_hash,
+        HashAlgorithm::CkbHash,
+    );
+    timeout_tlc.amount = 1_000;
+    timeout_tlc.applied_flags = AppliedFlags::ADD;
+    timeout_tlc.removed_reason = Some(RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
+        payment_preimage: timeout_preimage,
+    }));
+    let mut timeout_closed = empty_channel_state(timeout_channel_id);
+    timeout_closed.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_REMOTE
+            | CloseFlags::WAITING_ONCHAIN_SETTLEMENT
+            | CloseFlags::ONCHAIN_SETTLEMENT_CONFIRMED,
+    );
+    timeout_closed.shutdown_transaction_hash = Some(gen_rand_sha256_hash().into());
+    timeout_closed
+        .tlc_state
+        .add_received_tlc(timeout_tlc.clone());
+    node.store
+        .insert_channel_actor_state_for_test(timeout_closed.clone());
+    node.store.store_shutdown_settlement_record(
+        &timeout_channel_id,
+        &ShutdownSettlementRecord {
+            shutdown_tx_hash: timeout_closed.shutdown_transaction_hash.clone().unwrap(),
+            for_remote: true,
+            commitment_number: 2,
+            settlement_data: SettlementData {
+                local_amount: 100_000,
+                remote_amount: 100_000,
+                tlcs: vec![settlement_tlc_for(&timeout_tlc)],
+            },
+        },
+    );
+    node.store.insert_onchain_tlc_settlement(
+        &NodeId::local(),
+        &timeout_channel_id,
+        TLCId::Received(0),
+        OnChainTlcSettlement {
+            payment_hash: timeout_hash,
+            hash_algorithm: HashAlgorithm::CkbHash,
+            tlc_index: 0,
+            preimage: None,
+            tx_hash: gen_rand_sha256_hash(),
+        },
+    );
+    for _ in 0..3 {
+        node.network_actor
+            .send_message(NetworkActorMessage::new_command(
+                FiberActorCommand::CheckChannels,
+            ))
+            .unwrap();
+        node.node_info().await;
+    }
+    assert_eq!(
+        node.store.get_invoice_status(&timeout_hash),
+        Some(CkbInvoiceStatus::Expired),
+        "Received invoice whose sole received TLC timed out on-chain must advance to Expired"
+    );
+
     node.stop().await;
 }
