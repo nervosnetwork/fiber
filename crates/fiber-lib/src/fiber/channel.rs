@@ -2850,11 +2850,11 @@ where
                     );
                     return;
                 }
-                match self.forwarded_tlc_index().get(&(
+                match self.find_forwarded_tlc_recovery(
                     state.get_id(),
                     result.tlc_id,
                     result.payment_hash,
-                )) {
+                ) {
                     Some(ForwardTlcRecovery::Created { channel_id, tlc_id }) => {
                         warn!(
                             "Ignoring forward error for TLC {:?} on channel {} because downstream channel {} TLC {} already exists",
@@ -2865,7 +2865,7 @@ where
                         );
                         if let Some(tlc) = state.tlc_state.get_mut(&TLCId::Received(result.tlc_id))
                         {
-                            tlc.forwarding_tlc = Some((*channel_id, *tlc_id));
+                            tlc.forwarding_tlc = Some((channel_id, tlc_id));
                         }
                         return;
                     }
@@ -2893,6 +2893,55 @@ where
                 );
             }
         }
+    }
+
+    /// Look up durable downstream forwarding state for one `(prev_channel_id, prev_tlc_id, payment_hash)`
+    /// using the `PAYMENT_HASH_CHANNEL_ID_PREFIX` secondary index so the hot path stays O(1)
+    /// regardless of historical closed channel count.
+    fn find_forwarded_tlc_recovery(
+        &self,
+        prev_channel_id: Hash256,
+        prev_tlc_id: u64,
+        payment_hash: Hash256,
+    ) -> Option<ForwardTlcRecovery> {
+        let mut queued = false;
+        for channel_id in self.store.get_channel_ids_by_payment_hash(&payment_hash) {
+            let Some(channel) = self.store.get_channel_actor_state(&channel_id) else {
+                continue;
+            };
+            if let Some(tlc) = channel
+                .tlc_state
+                .offered_tlcs
+                .tlcs
+                .iter()
+                .chain(channel.session.remove_effects.iter().map(|(tlc, _)| tlc))
+                .find(|tlc| {
+                    tlc.forwarding_tlc == Some((prev_channel_id, prev_tlc_id))
+                        && tlc.payment_hash == payment_hash
+                })
+            {
+                return Some(ForwardTlcRecovery::Created {
+                    channel_id,
+                    tlc_id: u64::from(tlc.tlc_id),
+                });
+            }
+            if !channel.is_closed()
+                && channel.retryable_tlc_operations.iter().any(|operation| {
+                    matches!(
+                        operation,
+                        RetryableTlcOperation::AddTlc(command)
+                            if command.payment_hash == payment_hash
+                                && command.previous_tlc.is_some_and(|prev| {
+                                    prev.prev_channel_id == prev_channel_id
+                                        && prev.prev_tlc_id == prev_tlc_id
+                                })
+                    )
+                })
+            {
+                queued = true;
+            }
+        }
+        queued.then_some(ForwardTlcRecovery::Queued)
     }
 
     /// Index durable forwarding work, including queued Adds that have no outgoing TLC id yet.
@@ -4961,9 +5010,16 @@ where
                 )));
             }
             if let Some(prev_tlc) = prev_tlc {
+                let inbound_delay = tlc_expiry_delay(&EpochNumberWithFraction::from_full_value(
+                    prev_state.commitment_delay_epoch,
+                ));
+                let required_delta = current_state
+                    .local_tlc_info
+                    .tlc_expiry_delta
+                    .max(inbound_delay);
                 let min_forward_expiry = command
                     .expiry
-                    .checked_add(current_state.local_tlc_info.tlc_expiry_delta)
+                    .checked_add(required_delta)
                     .ok_or(ProcessingChannelError::IncorrectTlcExpiry)?;
                 if prev_tlc.expiry < min_forward_expiry {
                     return Err(ProcessingChannelError::IncorrectTlcExpiry);
@@ -11037,6 +11093,13 @@ fn channel_has_pending_payment_hash(state: &ChannelActorState, payment_hash: &Ha
             .remove_effects
             .iter()
             .any(|(tlc, _)| tlc.payment_hash == *payment_hash)
+        || (!state.is_closed()
+            && state.retryable_tlc_operations.iter().any(|op| {
+                matches!(
+                    op,
+                    RetryableTlcOperation::AddTlc(cmd) if cmd.payment_hash == *payment_hash
+                )
+            }))
 }
 
 pub trait ChannelActorStateStore {
@@ -11100,6 +11163,14 @@ pub trait ChannelActorStateStore {
             .collect()
     }
     fn get_channel_states(&self, pubkey: Option<Pubkey>) -> Vec<(Pubkey, Hash256, ChannelState)>;
+    fn get_channel_ids_by_payment_hash(&self, payment_hash: &Hash256) -> Vec<Hash256> {
+        self.get_channel_states(None)
+            .into_iter()
+            .filter_map(|(_, id, _)| self.get_channel_actor_state(&id))
+            .filter(|state| channel_has_pending_payment_hash(state, payment_hash))
+            .map(|state| state.id)
+            .collect()
+    }
     /// Whether a stored channel other than `channel_id` records a TLC or a V2 remove effect
     /// with this payment hash. This default reads every stored channel.
     fn other_channel_has_pending_payment_hash(
@@ -13445,11 +13516,13 @@ where
             return;
         }
         let mut changed = false;
+        let mut popped = false;
         let mut add_results = Vec::new();
         while !state.is_waiting_tlc_ack() && !state.reestablishing {
             let Some(operation) = state.retryable_tlc_operations.pop_front() else {
                 break;
             };
+            popped = true;
             match operation {
                 RetryableTlcOperation::AddTlc(command) => {
                     let result = self.add_tlc_update(state, &command);
@@ -13473,13 +13546,18 @@ where
             // Persist/sign the whole batch before reporting successful additions.
             if let Err(error) = self.handle_commitment_signed_command(myself, state).await {
                 tracing::error!(?error, channel_id = ?state.id, "Unable to sign V2 TLC batch");
-                self.store.insert_channel_actor_state(state.clone());
                 for (_, result) in &mut add_results {
                     if result.is_ok() {
                         *result = Err(error.clone());
                     }
                 }
             }
+        }
+        if popped {
+            // Persist popped retryable operations (including failed AddTlcs or batches deferred on
+            // external signing) before notifying upstream so `handle_forward_tlc_result` never
+            // observes a stale `ForwardTlcRecovery::Queued` entry in the store.
+            self.store.insert_channel_actor_state(state.clone());
         }
         for (command, result) in add_results {
             self.post_add_tlc_command(myself, state, command, &result);
