@@ -67,4 +67,34 @@ fn swarm_config_is_strictly_deterministic_per_seed() {
     assert_eq!(a.fault_category_weights, b.fault_category_weights);
     assert_eq!(a.payment_kind_weights, b.payment_kind_weights);
     assert_eq!(a.node_clocks, b.node_clocks);
+    for edge_idx in 0..10 {
+        assert_eq!(
+            a.channel_commitment_delay_epoch(edge_idx),
+            b.channel_commitment_delay_epoch(edge_idx)
+        );
+    }
+}
+
+#[test]
+fn swarm_config_explores_heterogeneous_valid_commitment_delays() {
+    let mut delays = BTreeSet::new();
+    for seed in 1..=100u64 {
+        let cfg = SwarmConfig::from_seed(seed, 1_700_000_000_000, false);
+        for edge_idx in 0..6 {
+            let delay = cfg.channel_commitment_delay_epoch(edge_idx);
+            if let Some(epoch) = delay {
+                assert!(
+                    fnn::simulation::tlc_expiry_delay(&epoch)
+                        <= cfg.fiber_overrides.tlc_expiry_delta_ms,
+                    "sampled delay {epoch:?} must satisfy check_tlc_delta_with_epochs in both debug and release builds"
+                );
+            }
+            delays.insert(delay.map(|e| e.full_value()));
+        }
+    }
+    assert_eq!(
+        delays.len(),
+        5,
+        "expected all 5 heterogeneous commitment delay tiers to be sampled"
+    );
 }

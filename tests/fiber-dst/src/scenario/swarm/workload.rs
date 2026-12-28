@@ -29,6 +29,63 @@ pub(crate) enum ReactiveChurnAction {
     ToggleTenantLink { wallet: usize },
 }
 
+/// Standard V2 `CommitmentLock` (58-byte args) occupied capacity threshold (99 CKB in shannons).
+pub(crate) const OCCUPIED_CAP_THRESHOLD_SHANNONS: u128 = 9_900_000_000;
+
+/// Multimodal boundary amount regime sampled by `WorkloadEngine`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AmountRegime {
+    /// Dust / tiny amounts (`1..=5_000` shannons).
+    Dust,
+    /// Standard small amounts (`5_000..=500_000` shannons).
+    StandardSmall,
+    /// Strictly below V2 `CommitmentLock` occupied capacity (`10..=98 CKB`).
+    SubOccupiedCap,
+    /// Exactly at V2 `CommitmentLock` occupied capacity (`99 CKB`).
+    AtOccupiedCap,
+    /// Above V2 `CommitmentLock` occupied capacity (`100..=250 CKB`).
+    AboveOccupiedCap,
+}
+
+/// Sample a deterministic multimodal boundary amount bounded by available liquidity `max_liq`.
+pub(crate) fn sample_boundary_amount(rng: &mut SimPrng, max_liq: u128) -> (u128, AmountRegime) {
+    let pick = rng.below_u64(20);
+    // Only select large CKB-scale boundary regimes when liquidity comfortably supports them.
+    match pick {
+        0..=2 => {
+            let hi = max_liq.clamp(1, 5_000) as u64;
+            (u128::from(rng.range_u64(1, hi)), AmountRegime::Dust)
+        }
+        3..=5 if max_liq >= 20_000_000_000 => {
+            let hi = (max_liq / 4)
+                .clamp(1_000_000_000, OCCUPIED_CAP_THRESHOLD_SHANNONS - 100_000_000)
+                as u64;
+            (
+                u128::from(rng.range_u64(1_000_000_000, hi)),
+                AmountRegime::SubOccupiedCap,
+            )
+        }
+        6..=8 if max_liq >= 20_000_000_000 => {
+            (OCCUPIED_CAP_THRESHOLD_SHANNONS, AmountRegime::AtOccupiedCap)
+        }
+        9..=11 if max_liq >= 30_000_000_000 => {
+            let lo = OCCUPIED_CAP_THRESHOLD_SHANNONS + 100_000_000;
+            let hi = (max_liq / 3).min(25_000_000_000).max(lo) as u64;
+            (
+                u128::from(rng.range_u64(lo as u64, hi)),
+                AmountRegime::AboveOccupiedCap,
+            )
+        }
+        _ => {
+            let cap_hi = (max_liq / 20).clamp(5_000, 500_000) as u64;
+            (
+                u128::from(rng.range_u64(5_000, cap_hi)),
+                AmountRegime::StandardSmall,
+            )
+        }
+    }
+}
+
 /// Payment proposal emitted reactively by `WorkloadEngine` based on live node availability.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReactiveOrderSpec {
@@ -37,6 +94,7 @@ pub(crate) struct ReactiveOrderSpec {
     /// Kind index in `0..5`: `0=Direct, 1=Multihop, 2=Mpp, 3=Hold, 4=Amountless/Keysend`.
     pub(crate) kind_idx: usize,
     pub(crate) amount: u128,
+    pub(crate) amount_regime: AmountRegime,
 }
 
 /// Open-ended tick-driven workload generator replacing rigid pre-baked static schedules.
@@ -181,9 +239,7 @@ impl WorkloadEngine {
                 continue;
             };
             let kind_idx = self.rng.choose_weighted(&self.payment_kind_weights);
-            // Amount adapts reactively to live liquidity (never blindly overflows channel cap).
-            let cap_hi = (max_liq / 20).clamp(5_000, 500_000) as u64;
-            let amount = self.rng.range_u64(5_000, cap_hi) as u128;
+            let (amount, amount_regime) = sample_boundary_amount(&mut self.rng, max_liq);
             self.remaining_budget -= 1;
             self.emitted_payments += 1;
             out.push(ReactiveOrderSpec {
@@ -191,6 +247,7 @@ impl WorkloadEngine {
                 to,
                 kind_idx,
                 amount,
+                amount_regime,
             });
         }
         out

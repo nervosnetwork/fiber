@@ -32,6 +32,7 @@ impl Driver {
                 acceptor: 1 - index % 2,
                 amount: FUNDING_AMOUNT - index as u128 * 100_000_000,
                 gap_ticks: index % 2,
+                commitment_delay_epoch: None,
             })
             .collect();
         let edges = self.parallel_funding(orders, fault, 0, &mut BTreeSet::new())?;
@@ -78,8 +79,14 @@ impl Driver {
             for _ in 0..order.gap_ticks {
                 self.step()?;
             }
-            let temporary =
-                self.begin_open(order.opener, order.acceptor, order.amount, fee, true)?;
+            let temporary = self.begin_open_with_delay(
+                order.opener,
+                order.acceptor,
+                order.amount,
+                fee,
+                true,
+                order.commitment_delay_epoch,
+            )?;
             self.runtime.note(format_args!(
                 "parallel funding offer {}->{} temp={temporary} amount={}",
                 NAMES[order.opener], NAMES[order.acceptor], order.amount

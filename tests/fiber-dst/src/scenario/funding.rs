@@ -46,6 +46,7 @@ pub(super) struct FundingOrder {
     pub acceptor: usize,
     pub amount: u128,
     pub gap_ticks: usize,
+    pub commitment_delay_epoch: Option<ckb_types::core::EpochNumberWithFraction>,
 }
 
 #[derive(Clone, Copy)]
@@ -246,6 +247,18 @@ impl Driver {
         fee: u128,
         public: bool,
     ) -> Result<Hash256> {
+        self.begin_open_with_delay(a, b, amount, fee, public, None)
+    }
+
+    pub(super) fn begin_open_with_delay(
+        &mut self,
+        a: usize,
+        b: usize,
+        amount: u128,
+        fee: u128,
+        public: bool,
+        commitment_delay_epoch: Option<ckb_types::core::EpochNumberWithFraction>,
+    ) -> Result<Hash256> {
         let payee = self.runtime.peers[b];
         let reply = self.runtime.request(a, |reply| {
             FiberActorCommand::OpenChannel(
@@ -257,7 +270,7 @@ impl Driver {
                     shutdown_script: None,
                     funding_udt_type_script: None,
                     commitment_fee_rate: None,
-                    commitment_delay_epoch: None,
+                    commitment_delay_epoch,
                     funding_fee_rate: None,
                     tlc_expiry_delta: None,
                     tlc_min_value: None,

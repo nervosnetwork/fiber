@@ -28,6 +28,20 @@ impl Driver {
         public: bool,
         fault: OpeningFault,
     ) -> Result<Edge> {
+        self.open_between_with_delay(a, b, amount, fee, public, fault, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::scenario) fn open_between_with_delay(
+        &mut self,
+        a: usize,
+        b: usize,
+        amount: u128,
+        fee: u128,
+        public: bool,
+        fault: OpeningFault,
+        commitment_delay_epoch: Option<ckb_types::core::EpochNumberWithFraction>,
+    ) -> Result<Edge> {
         let max_attempts = if self.chaos.is_some() { 6 } else { 2 };
 
         for retry in 0..max_attempts {
@@ -40,6 +54,7 @@ impl Driver {
                 acceptor: b,
                 amount,
                 gap_ticks: 0,
+                commitment_delay_epoch,
             };
             let (channel, edge) = self.open_between_attempt(order, fee, public, fault)?;
             if let Some(edge) = edge {
@@ -68,10 +83,12 @@ impl Driver {
             opener: a,
             acceptor: b,
             amount,
+            commitment_delay_epoch,
             ..
         } = order;
         self.protect_open(a, b)?;
-        let temporary = self.begin_open(a, b, amount, fee, public)?;
+        let temporary =
+            self.begin_open_with_delay(a, b, amount, fee, public, commitment_delay_epoch)?;
         let outage = matches!(fault, OpeningFault::CkbOutage)
             .then(|| self.begin_ckb_funding_fault(b))
             .transpose()?;
@@ -141,6 +158,7 @@ impl Driver {
             acceptor: 1,
             amount: FUNDING_AMOUNT,
             gap_ticks: 0,
+            commitment_delay_epoch: None,
         };
         self.protect_open(0, 1)?;
         let temporary = self.begin_open(0, 1, order.amount, 0, false)?;

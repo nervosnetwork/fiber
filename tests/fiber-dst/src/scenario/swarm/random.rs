@@ -434,6 +434,8 @@ impl Driver {
             &mut funding_txs,
             None,
             core_channels,
+            Some(swarm_config),
+            0,
         )?;
         self.runtime.sync_gossip()?;
         if self.chaos.is_none() && topology.has_diamond_core() {
@@ -472,7 +474,15 @@ impl Driver {
             let amount = FUNDING_AMOUNT * setup.random_range(90..=100) / 100;
             (from, to, amount)
         });
-        edges.extend(self.random_fund(expansion, &mut funding_txs, batch, expansion_channels)?);
+        let edge_offset = edges.len();
+        edges.extend(self.random_fund(
+            expansion,
+            &mut funding_txs,
+            batch,
+            expansion_channels,
+            Some(swarm_config),
+            edge_offset,
+        )?);
         if let Some(chaos) = self.chaos.as_mut() {
             // Let funding faults heal before host-side invoice writes and LSP bootstrap.
             chaos.stop_at(self.runtime.elapsed());
@@ -2216,9 +2226,20 @@ impl Driver {
         funding_txs: &mut BTreeSet<Hash256>,
         mut batch: Option<(usize, &mut SimPrng)>,
         channels_per_link: usize,
+        swarm_config: Option<&SwarmConfig>,
+        edge_offset: usize,
     ) -> Result<Vec<Edge>> {
         let mut edges = Vec::new();
+        let mut saw_high_delay = false;
+        let mut saw_default_or_low_delay = false;
         for (index, (from, to, amount)) in orders.into_iter().enumerate() {
+            let delay_epoch = swarm_config
+                .and_then(|cfg| cfg.channel_commitment_delay_epoch(edge_offset + index));
+            if delay_epoch.is_some() {
+                saw_high_delay = true;
+            } else {
+                saw_default_or_low_delay = true;
+            }
             if batch.as_ref().is_some_and(|(slot, _)| *slot == index) {
                 let (_, rng) = batch.take().expect("selected parallel funding slot");
                 let count = rng.random_range(2..=6).max(channels_per_link);
@@ -2239,6 +2260,7 @@ impl Driver {
                             acceptor,
                             amount: amount * rng.random_range(90..=100) / 100,
                             gap_ticks: rng.random_range(0..=2),
+                            commitment_delay_epoch: delay_epoch,
                         }
                     })
                     .collect();
@@ -2265,6 +2287,7 @@ impl Driver {
                             acceptor,
                             amount,
                             gap_ticks: 1,
+                            commitment_delay_epoch: delay_epoch,
                         }
                     })
                     .collect();
@@ -2286,7 +2309,15 @@ impl Driver {
             let edge = loop {
                 attempt += 1;
                 match self
-                    .open_between(from, to, amount, RELAY_FEE_PPM, true, fault)
+                    .open_between_with_delay(
+                        from,
+                        to,
+                        amount,
+                        RELAY_FEE_PPM,
+                        true,
+                        fault,
+                        delay_epoch,
+                    )
                     .with_context(|| format!("opening {}-{}", NAMES[from], NAMES[to]))
                 {
                     Ok(edge) => break edge,
@@ -2313,6 +2344,9 @@ impl Driver {
                 NAMES[from], NAMES[to], edge.channel
             ));
             edges.push(edge);
+        }
+        if saw_high_delay && saw_default_or_low_delay {
+            self.coverage.hit("heterogeneous_commitment_delay_opened");
         }
         self.step()?; // Deliver remaining channel advertisements before routing.
         Ok(edges)
@@ -2464,6 +2498,18 @@ impl Driver {
                     _ => Kind::Multihop,
                 };
                 let mut ord = order(0, spec.from, spec.to, kind, spec.amount);
+                match spec.amount_regime {
+                    super::workload::AmountRegime::SubOccupiedCap => {
+                        self.coverage.hit("multimodal_sub_occupied_amount");
+                    }
+                    super::workload::AmountRegime::AtOccupiedCap => {
+                        self.coverage.hit("multimodal_boundary_occupied_amount");
+                    }
+                    super::workload::AmountRegime::AboveOccupiedCap => {
+                        self.coverage.hit("multimodal_above_occupied_amount");
+                    }
+                    _ => {}
+                }
                 if spec.kind_idx == 3 {
                     ord.hold = Some(HoldPlan {
                         action: HoldAction::Settle,

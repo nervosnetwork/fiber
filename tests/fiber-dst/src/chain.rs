@@ -280,6 +280,7 @@ impl SimulatedChain {
 
     /// Stage a transaction in `Pending` mempool state before proposal and confirmation.
     pub fn stage_pending_tx(&self, tx: TransactionView) {
+        self.record_competing_spend(&tx);
         self.clock.activate();
         self.state.write().unwrap().stage_pending_tx(tx);
     }
@@ -495,6 +496,7 @@ impl SimulatedChain {
     /// Submit a transaction directly through `MockChainState::submit_transaction`
     /// (passing through the probabilistic contract-gated tx mutator when enabled).
     pub fn submit_tx(&self, tx: TransactionView) -> Result<(), ckb_sdk::RpcError> {
+        self.record_competing_spend(&tx);
         let mut state = self.state.write().unwrap();
         self.tx_mutator.submit_with_mutation(&mut state, tx, None)?;
         Ok(())
@@ -503,7 +505,53 @@ impl SimulatedChain {
     /// Submit a transaction directly without further mutator wrapping (used by
     /// already-mutated adversarial settlement builders that record their own telemetry).
     pub fn submit_tx_raw(&self, tx: TransactionView) -> Result<(), ckb_sdk::RpcError> {
+        self.record_competing_spend(&tx);
         self.state.write().unwrap().submit_transaction(tx)
+    }
+
+    /// Record a candidate spend transaction in the `CompetingSpendGraph` for future reorg
+    /// switching without immediately submitting it on chain.
+    pub fn record_competing_spend(&self, tx: &TransactionView) {
+        self.clock.record_competing_spend(tx);
+    }
+
+    /// Return all ever-recorded competing spend transaction hashes for `outpoint` in
+    /// deterministic `Hash256` order.
+    pub fn competing_spends_for(&self, outpoint: &OutPoint) -> Vec<Hash256> {
+        self.clock.competing_spends_for(outpoint)
+    }
+
+    /// Atomically reorg away the currently confirmed spend of `outpoint` (if any and distinct
+    /// from `replacement_tx`) and confirm the recorded `replacement_tx` instead.
+    /// Returns `Ok(previous_confirmed_tx)` on switch, or `Ok(None)` if `replacement_tx` is
+    /// already the confirmed spend.
+    pub fn reorg_to_competing_spend(
+        &self,
+        outpoint: &OutPoint,
+        replacement_tx: Hash256,
+    ) -> Result<Option<Hash256>, ckb_sdk::RpcError> {
+        let replacement = self
+            .clock
+            .competing_spend_tx(replacement_tx)
+            .ok_or_else(|| {
+                ckb_sdk::RpcError::Other(anyhow::anyhow!(
+                    "replacement tx {replacement_tx} not recorded in CompetingSpendGraph"
+                ))
+            })?;
+        let current = self.confirmed_spend(outpoint);
+        if current == Some(replacement_tx) {
+            return Ok(None);
+        }
+        if let Some(prev_tx) = current {
+            let evicted = self.reorg_and_evict_tx(prev_tx);
+            if !evicted {
+                return Err(ckb_sdk::RpcError::Other(anyhow::anyhow!(
+                    "failed to reorg and evict current spend {prev_tx} of {outpoint:?}"
+                )));
+            }
+        }
+        self.submit_tx_raw(replacement)?;
+        Ok(current)
     }
 
     /// Query the current `TxStatus` of `hash` on the simulated chain.
@@ -1875,6 +1923,99 @@ mod tests {
                     ));
                     assert!(chain.live_cell(&outpoint).is_none());
                     assert_eq!(chain.confirmed_spend(&outpoint), Some(tx_hash));
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn competing_spend_graph_switches_confirmed_spends_deterministically() {
+        use ckb_types::packed::{CellInput, Script, WitnessArgs};
+        use fnn::ckb::contracts::{get_cell_deps_by_contracts, Contract};
+        use fnn::fiber::Hash256;
+
+        let _ = fnn::ckb::contracts::try_set_contracts_context(
+            fnn::ckb::tests::test_utils::SIMULATION_MOCK_CONTEXT
+                .read()
+                .expect("read simulation mock contracts context")
+                .contracts_context
+                .clone(),
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        fnn::simulation::run(
+            42,
+            || Some(1_700_000_000_000),
+            || {
+                rt.block_on(async {
+                    let chain = SimulatedChain::default();
+                    let owner_key = Privkey::from([0x61u8; 32]);
+                    let owner_lock = SimulatedChain::wallet_lock_script(owner_key.clone());
+                    let dest_a = SimulatedChain::wallet_lock_script(Privkey::from([0x62u8; 32]));
+                    let dest_b = SimulatedChain::wallet_lock_script(Privkey::from([0x63u8; 32]));
+                    let input_cap = 200_000_000_000u64;
+                    let genesis = TransactionBuilder::default()
+                        .output(
+                            CellOutput::new_builder()
+                                .capacity(input_cap)
+                                .lock(owner_lock)
+                                .build(),
+                        )
+                        .output_data(Bytes::default())
+                        .build();
+                    let genesis_hash = chain.mint_genesis_tx(genesis);
+                    let outpoint = OutPoint::new(genesis_hash.into(), 0);
+                    let secp_deps = get_cell_deps_by_contracts(vec![Contract::Secp256k1Lock])
+                        .await
+                        .expect("secp256k1 deps");
+
+                    let make_spend = |dest: Script| {
+                        let unsigned = TransactionBuilder::default()
+                            .cell_deps(secp_deps.clone())
+                            .input(CellInput::new(outpoint.clone(), 0))
+                            .output(
+                                CellOutput::new_builder()
+                                    .capacity(input_cap - 10_000)
+                                    .lock(dest)
+                                    .build(),
+                            )
+                            .output_data(Bytes::default())
+                            .witness(
+                                WitnessArgs::new_builder()
+                                    .lock(Some(ckb_types::bytes::Bytes::from(vec![0u8; 65])).pack())
+                                    .build()
+                                    .as_bytes()
+                                    .pack(),
+                            )
+                            .build();
+                        chain.sign_secp256k1_tx(unsigned, &owner_key)
+                    };
+
+                    let tx_a = make_spend(dest_a).expect("sign tx_a");
+                    let tx_b = make_spend(dest_b).expect("sign tx_b");
+                    let hash_a: Hash256 = tx_a.hash().into();
+                    let hash_b: Hash256 = tx_b.hash().into();
+
+                    chain.record_competing_spend(&tx_b);
+                    chain.submit_tx_raw(tx_a).expect("commit tx_a");
+                    assert_eq!(chain.confirmed_spend(&outpoint), Some(hash_a));
+                    assert_eq!(chain.competing_spends_for(&outpoint).len(), 2);
+
+                    // Atomically switch confirmed spend from tx_a -> tx_b.
+                    let prev = chain
+                        .reorg_to_competing_spend(&outpoint, hash_b)
+                        .expect("reorg to tx_b");
+                    assert_eq!(prev, Some(hash_a));
+                    assert_eq!(chain.confirmed_spend(&outpoint), Some(hash_b));
+
+                    // Atomically switch back tx_b -> tx_a.
+                    let prev2 = chain
+                        .reorg_to_competing_spend(&outpoint, hash_a)
+                        .expect("reorg back to tx_a");
+                    assert_eq!(prev2, Some(hash_b));
+                    assert_eq!(chain.confirmed_spend(&outpoint), Some(hash_a));
                 });
             },
         );

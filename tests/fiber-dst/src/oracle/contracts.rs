@@ -420,6 +420,9 @@ impl CrossModuleContractOracle {
                 else {
                     continue;
                 };
+                if in_ch.commitment_delay_epoch != out_ch.commitment_delay_epoch {
+                    coverage.hit("heterogeneous_inbound_delay_relay");
+                }
                 Self::verify_relay_timelock_pair(
                     scope,
                     in_ch.get_id(),

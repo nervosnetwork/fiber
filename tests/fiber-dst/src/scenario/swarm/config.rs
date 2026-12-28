@@ -223,6 +223,44 @@ impl SwarmConfig {
         }
     }
 
+    /// Deterministically sample a heterogeneous per-edge `commitment_delay_epoch` that is
+    /// guaranteed to satisfy `check_tlc_delta_with_epochs` (`2/3 * delay_epoch <= tlc_expiry_delta_ms`)
+    /// in BOTH debug builds (`MILLI_SECONDS_PER_EPOCH = 2s`) and release builds (`4h`).
+    pub(crate) fn channel_commitment_delay_epoch(
+        &self,
+        edge_idx: usize,
+    ) -> Option<ckb_types::core::EpochNumberWithFraction> {
+        use ckb_types::core::EpochNumberWithFraction;
+
+        let max_delta_ms = self.fiber_overrides.tlc_expiry_delta_ms;
+        let debug_probe = EpochNumberWithFraction::new(8, 0, 1);
+        let candidates: [Option<EpochNumberWithFraction>; 5] =
+            if fnn::simulation::tlc_expiry_delay(&debug_probe) <= max_delta_ms {
+                [
+                    None,
+                    Some(EpochNumberWithFraction::new(2, 0, 1)),
+                    Some(EpochNumberWithFraction::new(4, 0, 1)),
+                    Some(EpochNumberWithFraction::new(6, 0, 1)),
+                    Some(EpochNumberWithFraction::new(8, 0, 1)),
+                ]
+            } else {
+                // Release-build epoch duration (4h): sample valid fractional epochs in [1.0, 1.4]
+                // where `2/3 * epoch <= 14_280_000ms` (max_delta_ms).
+                [
+                    None,
+                    Some(EpochNumberWithFraction::new(1, 1, 8)),
+                    Some(EpochNumberWithFraction::new(1, 1, 4)),
+                    Some(EpochNumberWithFraction::new(1, 3, 8)),
+                    Some(EpochNumberWithFraction::new(1, 2, 5)),
+                ]
+            };
+        let mut rng = SimPrng::from_seed(self.seed)
+            .fork("swarm_edge_commitment_delay")
+            .fork(&format!("edge_{edge_idx}"));
+        candidates[rng.index(candidates.len())]
+            .filter(|e| fnn::simulation::tlc_expiry_delay(e) <= max_delta_ms)
+    }
+
     pub(crate) fn active_fault_categories_count(&self) -> usize {
         self.fault_category_weights
             .iter()

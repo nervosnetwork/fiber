@@ -1,4 +1,6 @@
-use super::{TrafficRegime, WorkloadEngine};
+use std::collections::BTreeSet;
+
+use super::{AmountRegime, TrafficRegime, WorkloadEngine};
 
 #[test]
 fn workload_engine_switches_markov_regimes_respects_budget_and_is_deterministic() {
@@ -32,4 +34,29 @@ fn workload_engine_switches_markov_regimes_respects_budget_and_is_deterministic(
     assert!(a.is_exhausted());
     assert!(a.churn_actions_emitted() > 0);
     assert_eq!(seq_a, seq_b);
+}
+
+#[test]
+fn workload_engine_samples_all_multimodal_boundary_amount_regimes() {
+    let pairs = vec![(0, 1), (1, 2), (2, 3)];
+    let weights = [4, 4, 2, 2, 1];
+    let mut engine = WorkloadEngine::new(7777, pairs, weights, 200, 8);
+    let mut regimes = BTreeSet::new();
+    for _ in 0..200 {
+        for spec in engine.next_tick_orders(|_, _| Some(100_000_000_000)) {
+            regimes.insert(format!("{:?}", spec.amount_regime));
+        }
+    }
+    for expected in [
+        AmountRegime::Dust,
+        AmountRegime::StandardSmall,
+        AmountRegime::SubOccupiedCap,
+        AmountRegime::AtOccupiedCap,
+        AmountRegime::AboveOccupiedCap,
+    ] {
+        assert!(
+            regimes.contains(&format!("{expected:?}")),
+            "missing multimodal amount regime {expected:?}; observed={regimes:?}"
+        );
+    }
 }

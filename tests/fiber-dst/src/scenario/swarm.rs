@@ -1202,10 +1202,30 @@ impl InWaveChaosScheduler {
                 } else {
                     if driver.runtime.chain.funding_spend(funding_tx).is_none() {
                         driver.advance_clock_by(10_000);
-                        let _ = driver.runtime.chain.propose_staged_tx(commitment);
-                        let _ = driver.runtime.chain.commit_staged_tx(commitment);
+                        let funding_op = ckb_types::packed::OutPoint::new(funding_tx.into(), 0);
+                        let competing = driver.runtime.chain.competing_spends_for(&funding_op);
+                        let alt = competing.into_iter().find(|&h| h != commitment);
+                        let mut switched_tx = None;
+                        if let Some(alt_spend) = alt {
+                            if driver
+                                .runtime
+                                .chain
+                                .reorg_to_competing_spend(&funding_op, alt_spend)
+                                .is_ok()
+                            {
+                                driver.coverage.hit("swarm_competing_spend_reorg");
+                                switched_tx = Some(alt_spend);
+                            }
+                        }
+                        let final_tx = if let Some(tx) = switched_tx {
+                            tx
+                        } else {
+                            let _ = driver.runtime.chain.propose_staged_tx(commitment);
+                            let _ = driver.runtime.chain.commit_staged_tx(commitment);
+                            commitment
+                        };
                         if let Some(ckb_types::core::tx_pool::TxStatus::Committed(remined, ..)) =
-                            driver.runtime.chain.tx_status(commitment)
+                            driver.runtime.chain.tx_status(final_tx)
                         {
                             if remined > first_block {
                                 driver.coverage.hit("in_wave_force_close_reorg");
@@ -2977,21 +2997,33 @@ impl Driver {
                         multishard_mpp_observed = true;
                     }
                 }
-                // Fire a live concurrent `dry_run: true` with the EXACT same `payment_hash` while
-                // the real `SendPayment` is actively Inflight (exercises Bug #4 guard under true
-                // same-hash concurrency without mutating the live session or attempts).
-                if active
-                    && concurrent_dry_run_hashes.len() < 8
+                // Concurrent API Collider: fire a live `dry_run: true` with the EXACT same
+                // `payment_hash` against active (`Created`/`Inflight`) AND recently `Failed`
+                // sessions to verify actor/timer/index isolation across all session states.
+                let failed_session = session
+                    .as_ref()
+                    .is_some_and(|s| s.status == PaymentStatus::Failed);
+                if (active || failed_session)
+                    && concurrent_dry_run_hashes.len() < 12
                     && (concurrent_dry_run_hashes.is_empty()
                         || payment.hash.as_ref()[2].is_multiple_of(8))
                     && self.runtime.node_available(payment.order.from)
                     && concurrent_dry_run_hashes.insert(payment.hash)
                 {
+                    if failed_session {
+                        self.coverage.hit("in_wave_dry_run_concurrent_failed");
+                    }
+                    let collider_max_parts = if payment.order.kind == Kind::Mpp {
+                        Some(2 + u64::from(payment.hash.as_ref()[0] % 3))
+                    } else {
+                        None
+                    };
                     if let Ok(rx) = self.runtime.request(payment.order.from, |reply| {
                         FiberActorCommand::SendPayment(
                             SendPaymentCommand {
                                 invoice: Some(payment.invoice.clone()),
                                 amount: payment.order.amountless.then_some(payment.order.amount),
+                                max_parts: collider_max_parts,
                                 max_fee_rate: Some(5),
                                 dry_run: true,
                                 ..Default::default()

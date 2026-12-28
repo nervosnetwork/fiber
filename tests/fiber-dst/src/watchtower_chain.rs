@@ -46,12 +46,46 @@ const BLOCK_MS: u64 = 5;
 const BLOCKS_PER_EPOCH: u64 = 10;
 const FEE_CELL_CAPACITY: u64 = 10_000 * 100_000_000;
 
+/// Tracks all ever-observed competing spend transactions per input `OutPoint` so reorg
+/// primitives can switch deterministically between arbitrary legal competing spends
+/// (e.g., cooperative close <-> force-close commitment, or commitment A_{k+1} <-> A_k).
+#[derive(Debug, Default)]
+pub(crate) struct CompetingSpendGraph {
+    by_outpoint: std::collections::BTreeMap<OutPoint, std::collections::BTreeSet<Hash256>>,
+    txs: std::collections::BTreeMap<Hash256, TransactionView>,
+}
+
+impl CompetingSpendGraph {
+    pub(crate) fn record(&mut self, tx: &TransactionView) {
+        let tx_hash: Hash256 = tx.hash().into();
+        for input in tx.inputs() {
+            self.by_outpoint
+                .entry(input.previous_output())
+                .or_default()
+                .insert(tx_hash);
+        }
+        self.txs.entry(tx_hash).or_insert_with(|| tx.clone());
+    }
+
+    pub(crate) fn spends_for(&self, outpoint: &OutPoint) -> Vec<Hash256> {
+        self.by_outpoint
+            .get(outpoint)
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn tx(&self, hash: Hash256) -> Option<TransactionView> {
+        self.txs.get(&hash).cloned()
+    }
+}
+
 /// Shared virtual-clock and indexer implementation injected into `MockChainState`.
 #[derive(Debug, Default)]
 pub(crate) struct SimulatedChainClock {
     settlement_epoch_ms: OnceLock<u64>,
     monotonic_state: std::sync::Mutex<Option<(u64, u64)>>,
     watchtower_headers: RwLock<HashMap<H256, u64>>,
+    competing_spends: RwLock<CompetingSpendGraph>,
 }
 
 impl SimulatedChainClock {
@@ -83,6 +117,18 @@ impl SimulatedChainClock {
     pub(crate) fn activate(&self) {
         self.settlement_epoch_ms
             .get_or_init(|| self.monotonic_chain_ms());
+    }
+
+    pub(crate) fn record_competing_spend(&self, tx: &TransactionView) {
+        self.competing_spends.write().unwrap().record(tx);
+    }
+
+    pub(crate) fn competing_spends_for(&self, outpoint: &OutPoint) -> Vec<Hash256> {
+        self.competing_spends.read().unwrap().spends_for(outpoint)
+    }
+
+    pub(crate) fn competing_spend_tx(&self, hash: Hash256) -> Option<TransactionView> {
+        self.competing_spends.read().unwrap().tx(hash)
     }
 
     fn header(&self, number: u64) -> ChainHeader {
@@ -301,6 +347,9 @@ impl SimulatedChainDriver for SimulatedChainClock {
                 );
             }
         }
+        // Record every valid spend passing through MockChainState (node, watchtower, or driver)
+        // so CompetingSpendGraph captures all real competing spends automatically.
+        self.record_competing_spend(tx);
         Ok(())
     }
 
