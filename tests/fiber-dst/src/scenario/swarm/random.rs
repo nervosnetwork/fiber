@@ -1442,20 +1442,35 @@ impl Driver {
             None
         };
 
-        // Restore any channel whose `tlc_expiry_delta` was lowered below the heterogeneous
-        // `commitment_delay_epoch` ceiling during a chaos wave (including nodes that were
-        // offline during `InWaveUpdateState::cleanup()`), then sync gossip so all peers'
-        // `NetworkGraph`s observe the restored delta before healthy recovery probes run.
+        // Advance past PaymentHistory's 60s failure-relaxation cooldown and any
+        // `ChannelUpdateLimiter` window before restoring mutated `tlc_expiry_delta` values.
+        self.advance_clock_by(61_000);
+
+        // Restore any ready channel (including dynamically opened channels and nodes that were
+        // offline during `InWaveUpdateState::cleanup()`) whose `tlc_expiry_delta` was lowered
+        // below the heterogeneous `commitment_delay_epoch` ceiling during a chaos wave, then
+        // sync gossip so all peers' `NetworkGraph`s observe the restored delta before healthy
+        // recovery probes run.
         let restore_delta = fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA - 60_000;
         let mut restored_any_delta = false;
-        for edge in &edges {
-            for &node in &[edge.sender, edge.receiver] {
-                if let Some(ch) = self.runtime.channel(node, &edge.channel) {
+        let node_count = self.runtime.peers.len();
+        for node in 0..node_count {
+            let Ok(store) = self.runtime.store(node) else {
+                continue;
+            };
+            let channel_ids: Vec<Hash256> =
+                fnn::fiber::channel::ChannelActorStateStore::get_channel_states(&store, None)
+                    .into_iter()
+                    .filter(|(_, _, st)| matches!(st, fnn::fiber_types::ChannelState::ChannelReady))
+                    .map(|(_, id, _)| id)
+                    .collect();
+            for channel_id in channel_ids {
+                if let Some(ch) = self.runtime.channel(node, &channel_id) {
                     if ch.is_ready() && ch.local_tlc_info.tlc_expiry_delta < restore_delta {
                         if let Ok(reply) = self.runtime.request(node, |reply| {
                             fnn::fiber::FiberActorCommand::ControlFiberChannel(
                                 fnn::fiber::channel::ChannelCommandWithId {
-                                    channel_id: edge.channel,
+                                    channel_id,
                                     command: fnn::fiber::channel::ChannelCommand::Update(
                                         fnn::fiber::channel::UpdateCommand {
                                             enabled: Some(true),
@@ -1482,9 +1497,8 @@ impl Driver {
         }
 
         // Sync missed historical gossip announcements to nodes that crashed during funding
-        // and advance past PaymentHistory's 60s failure-relaxation cooldown before healthy probes.
+        // and propagate restored channel deltas before healthy recovery probes.
         self.runtime.sync_gossip()?;
-        self.advance_clock_by(61_000);
         let probes = self.select_recovery_probes(topology, &edges);
         let mut recovery = self.prepare_payments(probes, &mut invoices, &mut ledger)?;
         if !recovery.is_empty() {
