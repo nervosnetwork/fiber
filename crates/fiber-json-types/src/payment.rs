@@ -189,8 +189,8 @@ pub struct SendPaymentCommandParams {
     #[schemars(schema_with = "schema_as_uint_hex_optional")]
     pub final_tlc_expiry_delta: Option<u64>,
 
-    /// the TLC expiry limit for the whole payment, in milliseconds, each hop is with a default tlc delta of 1 day
-    /// suppose the payment router is with N hops, the total tlc expiry limit is at least (N-1) days
+    /// the TLC expiry limit for the whole payment, in milliseconds, each hop is with a default tlc delta of 4 hours
+    /// suppose the payment router is with N hops, the total tlc expiry limit is at least (N-1) * 4 hours
     /// this is also the default value for the payment if this parameter is not provided
     #[serde_as(as = "Option<U64Hex>")]
     #[schemars(schema_with = "schema_as_uint_hex_optional")]
