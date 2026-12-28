@@ -5779,3 +5779,103 @@ async fn test_onchain_timeout_never_falls_back_to_applied_remove_and_pays_invoic
 
     node.stop().await;
 }
+
+#[tokio::test]
+async fn test_offchain_remove_tlc_fail_expires_unfulfillable_received_invoice() {
+    use crate::invoice::{CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore};
+    use std::time::Duration;
+
+    let mut node = NetworkNode::new().await;
+    let payment_hash = gen_rand_sha256_hash();
+    let invoice = InvoiceBuilder::new(Currency::Fibb)
+        .amount(Some(1_000))
+        .payment_hash(payment_hash)
+        .expiry_time(Duration::from_secs(3600))
+        .build()
+        .expect("build invoice");
+    node.store.insert_invoice(invoice, None).unwrap();
+    node.store
+        .update_invoice_status(&payment_hash, CkbInvoiceStatus::Received)
+        .unwrap();
+
+    // Persist an open channel with an active received TLC for `payment_hash`.
+    let channel_id = gen_rand_sha256_hash();
+    let mut state = empty_channel_state(channel_id);
+    state.state = ChannelState::ChannelReady;
+    let mut tlc = tlc_info(
+        TLCId::Received(0),
+        TlcStatus::Inbound(InboundTlcStatus::Committed),
+        payment_hash,
+        HashAlgorithm::CkbHash,
+    );
+    tlc.amount = 1_000;
+    tlc.applied_flags = AppliedFlags::ADD;
+    state.tlc_state.add_received_tlc(tlc);
+    node.store
+        .insert_channel_actor_state_for_test(state.clone());
+
+    // Add a live sibling received TLC on a second channel; failing only channel 1 must NOT expire
+    // the `Received` invoice.
+    let sibling_channel_id = gen_rand_sha256_hash();
+    let mut sibling_state = empty_channel_state(sibling_channel_id);
+    sibling_state.state = ChannelState::ChannelReady;
+    let mut sibling_tlc = tlc_info(
+        TLCId::Received(1),
+        TlcStatus::Inbound(InboundTlcStatus::Committed),
+        payment_hash,
+        HashAlgorithm::CkbHash,
+    );
+    sibling_tlc.amount = 1_000;
+    sibling_tlc.applied_flags = AppliedFlags::ADD;
+    sibling_state.tlc_state.add_received_tlc(sibling_tlc);
+    node.store
+        .insert_channel_actor_state_for_test(sibling_state.clone());
+
+    // Mark channel 1's TLC failed in-memory (before persisting `state` back to the store).
+    state.tlc_state.received_tlcs.tlcs[0].removed_reason =
+        Some(RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+            TlcErr::new(TlcErrorCode::ExpiryTooSoon),
+            &TEST_SHARED_SECRET,
+        )));
+    state.tlc_state.received_tlcs.tlcs[0].applied_flags |= AppliedFlags::REMOVE;
+
+    assert!(
+        !crate::fiber::settle_tlc_set_command::expire_unfulfillable_received_invoice_with_state(
+            &node.store,
+            &payment_hash,
+            Some(&state),
+        ),
+        "live sibling received TLC must keep the Received invoice alive"
+    );
+    assert_eq!(
+        node.store.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Received)
+    );
+
+    // Persist channel 1's failed state and fail sibling channel 2 in-memory: now zero fulfillable
+    // received TLCs remain, so the Received invoice must advance to Expired even before channel 2
+    // is persisted.
+    node.store.insert_channel_actor_state_for_test(state);
+    let mut sibling_failed = sibling_state;
+    sibling_failed.tlc_state.received_tlcs.tlcs[0].removed_reason =
+        Some(RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+            TlcErr::new(TlcErrorCode::ExpiryTooSoon),
+            &TEST_SHARED_SECRET,
+        )));
+    sibling_failed.tlc_state.received_tlcs.tlcs[0].applied_flags |= AppliedFlags::REMOVE;
+
+    assert!(
+        crate::fiber::settle_tlc_set_command::expire_unfulfillable_received_invoice_with_state(
+            &node.store,
+            &payment_hash,
+            Some(&sibling_failed),
+        ),
+        "failing the last live received TLC must advance the Received invoice to Expired"
+    );
+    assert_eq!(
+        node.store.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Expired)
+    );
+
+    node.stop().await;
+}

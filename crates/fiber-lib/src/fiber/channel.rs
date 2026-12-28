@@ -2229,6 +2229,17 @@ where
             {
                 self.remove_preimage(tlc_info.payment_hash);
             }
+        } else if tlc_info.is_received()
+            && tlc_info.forwarding_tlc.is_none()
+            && !was_waiting_forward
+        {
+            self.store
+                .remove_payment_hold_tlc(&tlc_info.payment_hash, &state.id, tlc_info.id());
+            crate::fiber::settle_tlc_set_command::expire_unfulfillable_received_invoice_with_state(
+                &self.store,
+                &tlc_info.payment_hash,
+                Some(state),
+            );
         }
 
         if tlc_info.is_offered() {
