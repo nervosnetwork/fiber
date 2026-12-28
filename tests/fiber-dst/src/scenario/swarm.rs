@@ -49,7 +49,11 @@ pub(super) const MUTATED_RELAY_FEE_PPM: u128 = RELAY_FEE_PPM + 500;
 // Distinct from `DEFAULT_TLC_EXPIRY_DELTA` (4h) while remaining inside
 // `[MIN_TLC_EXPIRY_DELTA (2h40m), DEFAULT_TLC_EXPIRY_DELTA (4h)]` so `NetworkGraph::find_path`
 // still routes multihop payments over channels mutated mid-wave.
-const MUTATED_TLC_EXPIRY_DELTA_MS: u64 = 3 * 3600 * 1000;
+// Distinct from default/config deltas while staying above the heterogeneous
+// `commitment_delay_epoch` ceiling (1.4 epochs -> 13_440_000 ms in release) so
+// clock-skewed gossip caches cannot leave post-chaos recovery routes unroutable.
+const MUTATED_TLC_EXPIRY_DELTA_MS: u64 =
+    fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA - 180_000;
 const MUTATED_TLC_MIN_VALUE: u128 = 1_000;
 const MPP_AMOUNT: u128 = FUNDING_AMOUNT * 6 / 5;
 const MAX_ONCHAIN_DRAIN_MS: u128 = 2_000_000;
