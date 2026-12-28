@@ -1648,13 +1648,19 @@ impl InWaveChaosScheduler {
                             NAMES[sender]
                         );
                     }
+                    let target_tlc_expiry_delta = if driver.chaos.is_some() {
+                        MUTATED_TLC_EXPIRY_DELTA_MS
+                    } else {
+                        MUTATED_TLC_EXPIRY_DELTA_MS
+                            .max(fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA - 60_000)
+                    };
                     match driver.runtime.request(sender, |reply| {
                         FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
                             channel_id: channel,
                             command: ChannelCommand::Update(
                                 UpdateCommand {
                                     enabled: Some(true),
-                                    tlc_expiry_delta: Some(MUTATED_TLC_EXPIRY_DELTA_MS),
+                                    tlc_expiry_delta: Some(target_tlc_expiry_delta),
                                     tlc_minimum_value: Some(MUTATED_TLC_MIN_VALUE),
                                     tlc_fee_proportional_millionths: Some(MUTATED_RELAY_FEE_PPM),
                                 },
@@ -1705,10 +1711,16 @@ impl InWaveChaosScheduler {
                             "in-wave UpdateChannel: subsequent re-enable did not propagate on {} ch={channel}",
                             NAMES[sender]
                         );
+                        let expected_tlc_expiry_delta = if driver.chaos.is_some() {
+                            MUTATED_TLC_EXPIRY_DELTA_MS
+                        } else {
+                            MUTATED_TLC_EXPIRY_DELTA_MS
+                                .max(fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA - 60_000)
+                        };
                         ensure!(
                             ch.local_tlc_info.tlc_fee_proportional_millionths
                                 == MUTATED_RELAY_FEE_PPM
-                                && ch.local_tlc_info.tlc_expiry_delta == MUTATED_TLC_EXPIRY_DELTA_MS
+                                && ch.local_tlc_info.tlc_expiry_delta == expected_tlc_expiry_delta
                                 && ch.local_tlc_info.tlc_minimum_value == MUTATED_TLC_MIN_VALUE,
                             "in-wave UpdateChannel: numeric policy mutation did not propagate on {} ch={channel} (fee={}, expiry={}, min={})",
                             NAMES[sender],
