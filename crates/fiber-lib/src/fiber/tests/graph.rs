@@ -3857,20 +3857,20 @@ fn test_owned_channel_update_rejects_oversized_tlc_expiry_delta() {
     let node3: Pubkey = network.keys[3].into();
     let edge12 = network.edges[0].2.clone();
 
-    network
-        .graph
-        .process_owned_channel_update_event(OwnedChannelUpdateEvent::Updated(
+    network.graph.process_owned_channel_update_event(
+        crate::fiber::graph::OwnedChannelUpdateEvent::Updated(
             edge12,
             node2,
-            ChannelUpdateInfo {
-                version: 99,
+            crate::fiber::graph::ChannelUpdateInfo {
+                timestamp: 99,
                 enabled: true,
                 outbound_liquidity: Some(100_000_000_000),
                 tlc_expiry_delta: u64::MAX,
                 tlc_minimum_value: 0,
                 fee_rate: 1,
             },
-        ));
+        ),
+    );
 
     let route = network
         .graph

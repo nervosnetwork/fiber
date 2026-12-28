@@ -1024,6 +1024,7 @@ pub enum PaymentActorMessage {
 pub struct PaymentActorState {
     session_key: PaymentSessionKey,
     init_command: Option<PaymentActorMessage>,
+    is_dry_run: bool,
     last_error_packet: Option<TlcErrPacket>,
 
     // the number of pending retrying send payments, we track it for
@@ -1050,9 +1051,14 @@ impl PaymentActorState {
             session_key,
             init_command,
         } = args;
+        let is_dry_run = matches!(
+            &init_command,
+            PaymentActorMessage::SendPayment(data, _) if data.dry_run
+        );
         Self {
             session_key,
             init_command: Some(init_command),
+            is_dry_run,
             last_error_packet: None,
             retry_send_payment_count: 0,
             processed_onchain_removals: HashSet::new(),
@@ -1107,13 +1113,15 @@ where
         myself: ActorRef<Self::Msg>,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
-        // Set up periodic status check for timeout detection
-        myself.send_interval(PAYMENT_STATUS_CHECK_INTERVAL, || {
-            PaymentActorMessage::CheckPaymentStatus
-        });
+        if !state.is_dry_run {
+            // Set up periodic status check for timeout detection
+            myself.send_interval(PAYMENT_STATUS_CHECK_INTERVAL, || {
+                PaymentActorMessage::CheckPaymentStatus
+            });
 
-        // Recover fulfillment proof before an old failure or retry is consumed.
-        self.observe_tlc_preimages(state.session_key);
+            // Recover fulfillment proof before an old failure or retry is consumed.
+            self.observe_tlc_preimages(state.session_key);
+        }
         let init_msg = state
             .init_command
             .take()
@@ -1127,6 +1135,9 @@ where
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
         debug!("Payment actor is stopped {:?}", myself.get_name());
+        if state.is_dry_run {
+            return Ok(());
+        }
         self.network
             .send_message(FiberActorMessage::Event(
                 FiberActorEvent::PaymentActorStopped(
@@ -1240,6 +1251,24 @@ where
         state: &mut PaymentActorState,
         command: PaymentActorMessage,
     ) -> crate::Result<()> {
+        if state.is_dry_run {
+            if let PaymentActorMessage::SendPayment(payment_request, reply) = command {
+                match self
+                    .on_send_payment(myself.clone(), state, payment_request)
+                    .await
+                {
+                    Ok(payment) => {
+                        let _ = reply.send(Ok(payment));
+                    }
+                    Err(e) => {
+                        error!("Failed to dry-run payment: {}", e.message);
+                        let _ = reply.send(Err(e));
+                    }
+                }
+            }
+            myself.stop(Some("Dry run payment complete".to_string()));
+            return Ok(());
+        }
         let completion_actor = myself.clone();
         let previous_result = self
             .store
@@ -1253,18 +1282,12 @@ where
                 return Ok(());
             }
             PaymentActorMessage::SendPayment(payment_request, reply) => {
-                let dry_run = payment_request.dry_run;
                 match self
                     .on_send_payment(myself.clone(), state, payment_request)
                     .await
                 {
                     Ok(payment) => {
                         let _ = reply.send(Ok(payment));
-                        if dry_run {
-                            // A dry run stores no payment session, so nothing is left to wait for.
-                            myself.stop(Some("Dry run payment complete".to_string()));
-                            return Ok(());
-                        }
                     }
                     Err(e) => {
                         error!("Failed to send payment: {}", e.message);
@@ -1865,10 +1888,6 @@ where
             return Err(Error::SendPaymentError(error));
         }
 
-        for attempt in &result {
-            session.append_attempt(attempt.clone());
-        }
-
         return Ok(result);
     }
 
@@ -1951,7 +1970,9 @@ where
                     "Failed to create onion packet: {:?}, error: {:?}",
                     attempt.hash, e
                 );
-                self.set_attempt_fail_with_error(session, attempt, None, &err, false);
+                if !*persist_session_with_attempt {
+                    self.set_attempt_fail_with_error(session, attempt, None, &err, false);
+                }
                 return Err(Error::FirstHopError(err, false));
             }
         };
@@ -2121,7 +2142,15 @@ where
                 self.register_payment_retry(myself, state, Some(attempt.id));
                 return Ok(());
             } else {
-                self.set_attempt_fail_with_error(session, attempt, None, &err.to_string(), false);
+                if !*persist_session_with_attempt {
+                    self.set_attempt_fail_with_error(
+                        session,
+                        attempt,
+                        None,
+                        &err.to_string(),
+                        false,
+                    );
+                }
                 return Err(err);
             }
         }
@@ -2769,6 +2798,30 @@ where
         state: &mut PaymentActorState,
         payment_data: SendPaymentData,
     ) -> PaymentStartResult {
+        // For dry_run, build routes purely in memory without reading or mutating any live
+        // persisted payment session or attempts for the same payment_hash.
+        if payment_data.dry_run {
+            let now = now_timestamp_as_millis_u64();
+            let mut payment_session = PaymentSession {
+                request: payment_data,
+                last_error: None,
+                last_error_code: None,
+                try_limit: 0,
+                status: PaymentStatus::Created,
+                created_at: now,
+                last_updated_at: now,
+                cached_attempts: vec![],
+            };
+            let attempts = self.build_payment_routes(&mut payment_session).await?;
+            for attempt in attempts {
+                payment_session.append_attempt(attempt);
+            }
+            return Ok(SendPaymentResponse::from_session_with_status(
+                payment_session,
+                PaymentStatus::Created,
+            ));
+        }
+
         // initialize the payment session in db and begin the payment process lifecycle
         if let Some(payment_session) = self.store.get_payment_session(payment_data.session_key()) {
             // we only allow retrying payment session with status failed
@@ -2803,23 +2856,10 @@ where
                         )),
                     ));
                 }
-                if !payment_data.dry_run {
-                    // Preserve delivered shards so a retry cannot overpay.
-                    self.store
-                        .delete_unsettled_attempts(payment_data.session_key());
-                }
+                // Preserve delivered shards so a retry cannot overpay.
+                self.store
+                    .delete_unsettled_attempts(payment_data.session_key());
             }
-        }
-
-        // for dry run, we only build the route and return the hops info,
-        // will not store the payment session and send the onion packet
-        if payment_data.dry_run {
-            let mut payment_session = PaymentSession::new_session(&self.store, payment_data, 0);
-            self.build_payment_routes(&mut payment_session).await?;
-            return Ok(SendPaymentResponse::from_session(
-                payment_session,
-                &self.store,
-            ));
         }
 
         let try_limit = if payment_data.allow_mpp() {
