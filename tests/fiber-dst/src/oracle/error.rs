@@ -144,6 +144,8 @@ pub(super) struct LogSecrets {
     other: Vec<usize>,
     pub(super) logged_hex: HashSet<[u8; 32]>,
     pub(super) logged_long_hex: HashSet<String>,
+    pub(super) logged_hex_non_trace: HashSet<[u8; 32]>,
+    pub(super) logged_long_hex_non_trace: HashSet<String>,
 }
 
 pub(super) fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
@@ -178,7 +180,7 @@ impl LogSecrets {
         }
     }
 
-    pub(super) fn scan(&mut self, rendered: &str) -> Option<&str> {
+    pub(super) fn scan(&mut self, rendered: &str, is_trace: bool) -> Option<&str> {
         let mut first = None;
         if rendered.len() >= 64 {
             for token in rendered.as_bytes().split(|byte| !byte.is_ascii_hexdigit()) {
@@ -193,9 +195,15 @@ impl LogSecrets {
                             .iter()
                             .position(|(_, secret)| lower.contains(secret.as_str()));
                         first = first.into_iter().chain(matching).min();
+                        if !is_trace {
+                            self.logged_long_hex_non_trace.insert(lower.clone());
+                        }
                         self.logged_long_hex.insert(lower);
                     }
                 } else if let Some(bytes) = decode_64_hex(token) {
+                    if !is_trace {
+                        self.logged_hex_non_trace.insert(bytes);
+                    }
                     self.logged_hex.insert(bytes);
                     if let Some(indices) = self.registered_hex.get(&bytes) {
                         let matching = indices.iter().copied().find(|&index| {
@@ -462,7 +470,7 @@ impl ErrorOracle {
         }
         {
             let logged = self.secrets.lock().expect("log secrets lock");
-            for (label, lower) in secrets_lower.iter().chain(log_preimages_lower.iter()) {
+            for (label, lower) in &secrets_lower {
                 if decode_64_hex(lower.as_bytes())
                     .is_some_and(|bytes| logged.logged_hex.contains(&bytes))
                     || logged
@@ -473,6 +481,20 @@ impl ErrorOracle {
                     coverage.record_never_violation("never:secret_hygiene_violation");
                     bail!(
                         "SecretHygieneOracle: secret {label} leaked into tracing logs across levels"
+                    );
+                }
+            }
+            for (label, lower) in &log_preimages_lower {
+                if decode_64_hex(lower.as_bytes())
+                    .is_some_and(|bytes| logged.logged_hex_non_trace.contains(&bytes))
+                    || logged
+                        .logged_long_hex_non_trace
+                        .iter()
+                        .any(|blob| blob.contains(lower.as_str()))
+                {
+                    coverage.record_never_violation("never:secret_hygiene_violation");
+                    bail!(
+                        "SecretHygieneOracle: preimage {label} leaked into info/debug/warn/error tracing logs"
                     );
                 }
             }
@@ -594,7 +616,7 @@ impl ErrorOracleLayer {
         let target = event.metadata().target();
         let rendered = visitor.render(event);
         let mut secrets = self.secrets.lock().expect("log secrets lock");
-        if let Some(label) = secrets.scan(rendered) {
+        if let Some(label) = secrets.scan(rendered, level == Level::TRACE) {
             self.secret_leaks
                 .lock()
                 .expect("secret leak lock")

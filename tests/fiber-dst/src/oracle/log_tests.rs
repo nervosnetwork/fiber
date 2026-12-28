@@ -77,7 +77,7 @@ fn registered_hex_substrings_and_late_hex_tokens_keep_their_matching_rules() {
     let secret = "ab".repeat(32);
     let mut logs = LogSecrets::default();
     logs.register(&[("registered".to_owned(), secret.clone())]);
-    assert_eq!(logs.scan(&format!("f{secret}f")), Some("registered"));
+    assert_eq!(logs.scan(&format!("f{secret}f"), false), Some("registered"));
     let bytes = decode_64_hex(secret.as_bytes()).unwrap();
     assert!(!logs.logged_hex.contains(&bytes));
 
@@ -86,12 +86,15 @@ fn registered_hex_substrings_and_late_hex_tokens_keep_their_matching_rules() {
     // retained without silent 4096-entry truncation for post-run unpaid-preimage audits.
     assert!(logs.logged_long_hex.iter().any(|s| s.contains(&secret)));
     assert_eq!(
-        logs.scan(&format!("FF{}FF", secret.to_ascii_uppercase())),
+        logs.scan(&format!("FF{}FF", secret.to_ascii_uppercase()), false),
         Some("registered")
     );
-    assert_eq!(logs.scan(&secret.to_ascii_uppercase()), Some("registered"));
+    assert_eq!(
+        logs.scan(&secret.to_ascii_uppercase(), false),
+        Some("registered")
+    );
     assert!(logs.logged_hex.contains(&bytes));
-    assert_eq!(logs.scan(&secret), Some("registered"));
+    assert_eq!(logs.scan(&secret, false), Some("registered"));
 }
 
 #[test]
