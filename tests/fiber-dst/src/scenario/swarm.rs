@@ -1656,6 +1656,9 @@ impl InWaveChaosScheduler {
                         MUTATED_TLC_EXPIRY_DELTA_MS
                             .max(fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA - 60_000)
                     };
+                    if driver.chaos.is_some() {
+                        self.mutated_expiry_channels.insert((sender, channel));
+                    }
                     match driver.runtime.request(sender, |reply| {
                         FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
                             channel_id: channel,

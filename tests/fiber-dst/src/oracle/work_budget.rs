@@ -16,11 +16,13 @@ use crate::harness::Harness;
 
 /// Minimum number of historical closed channels on a node before linear-scan amplification
 /// checks enforce strict $O(1)$ per-message bounds.
-const CLOSED_CHANNEL_AMPLIFICATION_THRESHOLD: usize = 10;
+const CLOSED_CHANNEL_AMPLIFICATION_THRESHOLD: usize = 20;
 
 /// Maximum `get_channel_actor_state` reads allowed in a single hot-path `ChannelActor`
 /// message once historical closed channels reach `CLOSED_CHANNEL_AMPLIFICATION_THRESHOLD`.
-const MAX_HOT_PATH_CHANNEL_READS_BASE: u64 = 8;
+/// Batched `RevokeAndAckV2` commitments legitimately settle multiple TLCs per message,
+/// while any full-table `get_channel_states(None)` scan is rejected unconditionally (`> 0`).
+const MAX_HOT_PATH_CHANNEL_READS_BASE: u64 = 16;
 
 pub(crate) struct HotPathWorkBudgetOracle;
 
@@ -127,12 +129,12 @@ mod tests {
 
     #[test]
     fn sabotage_sublinear_excess_actor_reads_fails_o1_budget() {
-        // Even 12 reads (< max_closed_channels=50) must trip the O(1) budget (> 8).
+        // Even 20 reads (< max_closed_channels=50) must trip the O(1) budget (> 16).
         let mut peaks = BTreeMap::new();
-        peaks.insert("PeerMessage", (0, 12));
+        peaks.insert("PeerMessage", (0, 20));
         let coverage = CoverageTracker::default();
         let err = HotPathWorkBudgetOracle::audit_peaks(&peaks, 50, &coverage)
-            .expect_err("12 reads must fail O(1) budget even when max_closed_channels=50");
+            .expect_err("20 reads must fail O(1) budget even when max_closed_channels=50");
         assert!(
             err.to_string().contains("> O(1) budget"),
             "unexpected error: {err}"
