@@ -470,7 +470,7 @@ mod channel_cli_tests {
     }
 
     #[test]
-    fn test_open_channel_bool_flag_default_true() {
+    fn test_open_channel_bare_bool_flag_with_true_default() {
         let pubkey_hex = "03".to_string() + &"ab".repeat(32);
         let matches = parse_args(
             OpenChannelParams::augment_command,
@@ -507,7 +507,7 @@ mod channel_cli_tests {
     }
 
     #[test]
-    fn test_open_channel_bool_flag_default_false() {
+    fn test_open_channel_bare_bool_flag_with_false_default() {
         let pubkey_hex = "03".to_string() + &"ab".repeat(32);
         let matches = parse_args(
             OpenChannelParams::augment_command,
@@ -521,7 +521,7 @@ mod channel_cli_tests {
             ],
         );
         let params = OpenChannelParams::from_arg_matches(&matches).unwrap();
-        assert_eq!(params.one_way, Some(false));
+        assert_eq!(params.one_way, Some(true));
     }
 
     #[test]
@@ -683,7 +683,7 @@ mod channel_cli_tests {
         );
         let params = ShutdownChannelParams::from_arg_matches(&matches).unwrap();
         assert_eq!(params.channel_id, hash_hex.parse::<Hash256>().unwrap());
-        assert_eq!(params.force, Some(false)); // default = false
+        assert_eq!(params.force, Some(true));
     }
 
     #[test]
@@ -784,7 +784,7 @@ mod payment_cli_tests {
         let params = SendPaymentCommandParams::from_arg_matches(&matches).unwrap();
         assert!(params.target_pubkey.is_some());
         assert_eq!(params.amount, Some(100000));
-        assert_eq!(params.keysend, Some(false)); // default_missing_value = false
+        assert_eq!(params.keysend, Some(true));
     }
 
     #[test]
@@ -832,6 +832,50 @@ mod payment_cli_tests {
         );
         let params = SendPaymentCommandParams::from_arg_matches(&matches).unwrap();
         assert_eq!(params.dry_run, Some(true));
+    }
+
+    /// A bare `--dry-run` must never send a real payment.
+    #[test]
+    fn test_send_payment_bare_dry_run() {
+        let matches = parse_args(
+            SendPaymentCommandParams::augment_command,
+            &["test", "--invoice", "fibd_test", "--dry-run"],
+        );
+        let params = SendPaymentCommandParams::from_arg_matches(&matches).unwrap();
+        assert_eq!(params.dry_run, Some(true));
+
+        let matches = parse_args(
+            SendPaymentCommandParams::augment_command,
+            &["test", "--dry-run", "--invoice", "fibd_test"],
+        );
+        let params = SendPaymentCommandParams::from_arg_matches(&matches).unwrap();
+        assert_eq!(params.dry_run, Some(true));
+        assert_eq!(params.invoice, Some("fibd_test".to_string()));
+    }
+
+    #[test]
+    fn test_omitted_bool_flag_is_not_sent() {
+        let matches = parse_args(
+            SendPaymentCommandParams::augment_command,
+            &["test", "--invoice", "fibd_test"],
+        );
+        let params = SendPaymentCommandParams::from_arg_matches(&matches).unwrap();
+        assert_eq!(params.dry_run, None);
+        assert_eq!(params.keysend, None);
+    }
+
+    #[test]
+    fn test_invalid_bool_value_is_rejected() {
+        for value in ["yes", "no", "1", "off", "TRUE"] {
+            let error = SendPaymentCommandParams::augment_command(clap::Command::new("test"))
+                .try_get_matches_from(["test", "--invoice", "fibd_test", "--dry-run", value])
+                .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::InvalidValue,
+                "{value}"
+            );
+        }
     }
 
     #[test]
