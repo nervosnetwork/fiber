@@ -19,6 +19,7 @@ pub mod cch;
 pub mod channel;
 pub mod channel_signer;
 pub mod channel_v2_validation;
+pub mod collections;
 pub mod config;
 pub mod gen;
 pub mod hosted_lsp;

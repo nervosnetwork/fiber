@@ -48,8 +48,8 @@ use fiber_types::{CchOrder, CchReceiveBtcOrderCreation, CchSendBtcOrderCreation}
 #[cfg(feature = "watchtower")]
 use fiber_types::{NodeId, RevocationData, WatchChannelKeys, WatchtowerSignerState};
 
+use fiber_types::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
 use tracing::info;
 #[cfg(all(feature = "watchtower", not(any(target_arch = "wasm32", test))))]
 use tracing::warn;
@@ -201,7 +201,7 @@ impl Store {
     /// Return all hosted tenant namespaces that have persisted state in this
     /// physical store.
     pub fn hosted_tenant_namespaces(&self) -> Vec<NodeNamespace> {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut namespaces = Vec::new();
         for (key, _) in self
             .inner
@@ -1523,7 +1523,7 @@ pub(crate) fn open_store_with_migrations<P: AsRef<Path>>(
         watcher: None,
         channel_cache: new_channel_cache(channel_cache_capacity),
         #[cfg(feature = "watchtower")]
-        watchtower_write_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+        watchtower_write_locks: Arc::new(parking_lot::Mutex::new(HashMap::default())),
         #[cfg(feature = "watchtower")]
         watchtower_quota_counts: Arc::new(
             parking_lot::Mutex::new(WatchtowerQuotaCounts::default()),
@@ -1575,7 +1575,7 @@ pub fn check_validate<P: AsRef<Path>>(path: P) -> Result<(), String> {
         watcher: None,
         channel_cache: None,
         #[cfg(feature = "watchtower")]
-        watchtower_write_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+        watchtower_write_locks: Arc::new(parking_lot::Mutex::new(HashMap::default())),
         #[cfg(feature = "watchtower")]
         watchtower_quota_counts: Arc::new(
             parking_lot::Mutex::new(WatchtowerQuotaCounts::default()),
@@ -1583,7 +1583,7 @@ pub fn check_validate<P: AsRef<Path>>(path: P) -> Result<(), String> {
         #[cfg(feature = "watchtower")]
         onchain_tlc_settlement_write_lock: Arc::new(parking_lot::Mutex::new(())),
     };
-    let mut errors = HashSet::new();
+    let mut errors = HashSet::default();
 
     fn check_deserialization<T: serde::de::DeserializeOwned>(
         value: &[u8],
@@ -2679,7 +2679,7 @@ impl ChannelActorStateStore for Store {
             .into_iter()
             .map(|kv| parse_hold_tlc(&kv.key, &kv.value))
             .fold(
-                HashMap::new(),
+                HashMap::default(),
                 |mut acc: HashMap<Hash256, Vec<HoldTlc>>, (payment_hash, hold_tlc)| {
                     acc.entry(payment_hash).or_default().push(hold_tlc);
                     acc
@@ -3103,7 +3103,7 @@ impl NetworkGraphStateStore for Store {
     fn reconcile_attempts_channel_index(&self) -> HashSet<PaymentSessionKey> {
         // Enumerate only recovery keys, never the payment/attempt tables. Group by
         // payment so completion checks load its attempts and channel work once.
-        let mut indexed = HashMap::<PaymentSessionKey, Vec<(Vec<u8>, u64)>>::new();
+        let mut indexed = HashMap::<PaymentSessionKey, Vec<(Vec<u8>, u64)>>::default();
         for (key, _) in self.prefix_iterator([ATTEMPT_CHANNEL_INDEX_PREFIX]) {
             if !matches!(key.len(), 77 | 117) {
                 continue;
@@ -3125,7 +3125,7 @@ impl NetworkGraphStateStore for Store {
             let id = u64::from_le_bytes(key[session_end..].try_into().expect("index attempt id"));
             indexed.entry(hash).or_default().push((key.to_vec(), id));
         }
-        let mut hashes = HashSet::new();
+        let mut hashes = HashSet::default();
         for (hash, entries) in indexed {
             let session = self.get_payment_session(hash);
             if session.is_some() {

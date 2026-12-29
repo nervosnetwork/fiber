@@ -1,9 +1,7 @@
-use std::{
-    collections::{HashMap, HashSet},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+use fiber_types::collections::{HashMap, HashSet};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
 };
 
 use anyhow::anyhow;
@@ -428,7 +426,7 @@ async fn check_watch_channel_on_chain<S: WatchtowerStore>(
                     store,
                     &channel_node_id,
                     &channel_data.channel_id,
-                    &HashSet::new(),
+                    &HashSet::default(),
                     now_ms,
                 )
                 .await;
@@ -638,7 +636,7 @@ async fn check_watch_channel_on_chain<S: WatchtowerStore>(
                                 store,
                                 &channel_node_id,
                                 &channel_data.channel_id,
-                                &HashSet::new(),
+                                &HashSet::default(),
                                 now_ms,
                             )
                             .await;
@@ -907,7 +905,7 @@ async fn retire_external_signing_requests_on_revocation_on_chain<S: WatchtowerSt
     if snapshot.is_empty() {
         return;
     }
-    let mut tx_statuses = HashMap::new();
+    let mut tx_statuses = HashMap::default();
     for signed in snapshot.signed_signatures.values() {
         let signed_tx_hash: ckb_types::H256 = signed.content.transaction.calc_tx_hash().unpack();
         let status = client
@@ -948,7 +946,7 @@ pub(crate) fn retire_external_signing_requests_on_revocation_with_lookup<S: Watc
 
     // Check confirmation status outside the signer-state write lock for any signed request
     // about to be retired so a committed receipt is never dropped.
-    let mut committed_signed_ids = HashSet::new();
+    let mut committed_signed_ids = HashSet::default();
     for (id, signed) in &snapshot.signed_signatures {
         let should_retire = request_spends_outpoint(&signed.content, revoked_commitment_outpoint)
             || (signed.created_at_ms > 0
@@ -1674,7 +1672,7 @@ async fn scan_watched_settlement_txs<S: WatchtowerStore>(
     store: &S,
     self_node_id: &NodeId,
 ) -> WatchedSettlementScan {
-    let mut watched_outpoints = HashMap::from([(
+    let mut watched_outpoints = HashMap::from_iter([(
         first_commitment_tx_out_point,
         WatchedCommitmentCell {
             output: first_commitment_cell.0,
@@ -1682,7 +1680,7 @@ async fn scan_watched_settlement_txs<S: WatchtowerStore>(
             tracked_tlcs: initial_tlcs,
         },
     )]);
-    let mut settlement_witness_input_indices = HashMap::new();
+    let mut settlement_witness_input_indices = HashMap::default();
 
     let mut candidates: Vec<Transaction> = Vec::new();
     let mut after = None;
@@ -1746,7 +1744,7 @@ async fn scan_watched_settlement_txs<S: WatchtowerStore>(
                 .map(|input| input.previous_output())
         })
         .collect();
-    let mut processed_tx_hashes = HashSet::new();
+    let mut processed_tx_hashes = HashSet::default();
     loop {
         let mut progress = false;
         for tx in &candidates {
@@ -1938,8 +1936,8 @@ async fn handle_external_settlement_send_error_on_chain<S: WatchtowerStore>(
         );
         return;
     }
-    let mut live_cells = HashMap::new();
-    let mut tx_statuses = HashMap::new();
+    let mut live_cells = HashMap::default();
+    let mut tx_statuses = HashMap::default();
     let signed_tx_hash: ckb_types::H256 = tx.hash().unpack();
     tx_statuses.insert(
         signed_tx_hash.clone(),
@@ -2012,7 +2010,7 @@ fn handle_external_settlement_send_error<S: WatchtowerStore>(
                             store,
                             node_id,
                             channel_id,
-                            &HashSet::from([commitment_outpoint]),
+                            &HashSet::from_iter([commitment_outpoint]),
                         );
                     }
                     tracing::info!(
@@ -2059,7 +2057,7 @@ fn handle_external_settlement_send_error<S: WatchtowerStore>(
                         store,
                         node_id,
                         channel_id,
-                        &HashSet::from([commitment_outpoint]),
+                        &HashSet::from_iter([commitment_outpoint]),
                     );
                     tracing::info!(
                         channel_id = %channel_id,
@@ -2139,7 +2137,7 @@ fn handle_external_settlement_send_error<S: WatchtowerStore>(
                                 store,
                                 node_id,
                                 channel_id,
-                                &HashSet::from([commitment_outpoint]),
+                                &HashSet::from_iter([commitment_outpoint]),
                             );
                             tracing::info!(
                                 channel_id = %channel_id,
@@ -2169,7 +2167,7 @@ fn handle_external_settlement_send_error<S: WatchtowerStore>(
                                 store,
                                 node_id,
                                 channel_id,
-                                &HashSet::from([commitment_outpoint]),
+                                &HashSet::from_iter([commitment_outpoint]),
                             );
                             tracing::info!(
                                 channel_id = %channel_id,
@@ -2278,8 +2276,8 @@ fn classify_dead_fee_signing_requests(
     mut get_live_cell: impl FnMut(&OutPoint) -> Result<String, ()>,
     mut get_tx_status: impl FnMut(&ckb_types::H256) -> Result<Option<Status>, ()>,
 ) -> (HashSet<OutPoint>, HashSet<Hash256>) {
-    let mut confirmed_spent_inputs = HashSet::new();
-    let mut dead_fee_only = HashSet::new();
+    let mut confirmed_spent_inputs = HashSet::default();
+    let mut dead_fee_only = HashSet::default();
     for (id, content, from_signed) in external
         .pending_requests
         .iter()
@@ -2459,8 +2457,8 @@ async fn reconcile_and_expire_external_signing_requests_on_chain<S: WatchtowerSt
         );
         return;
     }
-    let mut live_cells = HashMap::new();
-    let mut tx_statuses = HashMap::new();
+    let mut live_cells = HashMap::default();
+    let mut tx_statuses = HashMap::default();
     if let fiber_types::WatchtowerSignerState::External(external) =
         store.get_watchtower_signer(node_id, channel_id)
     {
@@ -2537,7 +2535,7 @@ fn prune_spent_signing_requests<S: WatchtowerStore>(
             let mut changed = false;
             if let fiber_types::WatchtowerSignerState::External(external) = state {
                 let count = external.pending_requests.len() + external.signed_signatures.len();
-                let mut fee_only_spent_ids = HashSet::new();
+                let mut fee_only_spent_ids = HashSet::default();
                 let mut check_unspent =
                     |id: &Hash256, content: &fiber_types::OnchainSigningContent| {
                         let mut inputs = content.transaction.raw().inputs().into_iter();
@@ -2700,7 +2698,7 @@ fn reconcile_settlement_witness<S: WatchtowerStore>(
     }
 
     let tx_hash: Hash256 = tx.calc_tx_hash().into();
-    let mut settled_indices = HashSet::new();
+    let mut settled_indices = HashSet::default();
     for unlock in &settlement_witness.unlocks {
         if unlock.unlock_type >= 0xFE {
             debug!(
@@ -3877,7 +3875,8 @@ fn build_settlement_tx<S: WatchtowerStore>(
         )
         .and_then(|amount| checked_add_u64(amount, fee, "settlement min capacity"))?;
         const MAX_LOCAL_SETTLEMENT_FEE_COLLECT_ROUNDS: usize = 64;
-        let mut seen_outpoints = HashSet::from([OutPoint::from(commitment_cell.out_point.clone())]);
+        let mut seen_outpoints =
+            HashSet::from_iter([OutPoint::from(commitment_cell.out_point.clone())]);
         let mut inputs_capacity = commitment_cell.output.capacity.value();
         let mut next_min_total_capacity =
             required_min_capacity.saturating_sub(inputs_capacity).max(1);
@@ -4269,7 +4268,7 @@ fn build_signed_settlement_tx<S: WatchtowerStore>(
                     // Drop any stale entries for the exact same commitment input + unlock witness
                     // (e.g. a mismatched key_purpose) and any displaced lower-priority unsigned
                     // entry before issuing a fresh request ID.
-                    let mut removed_ids = HashSet::new();
+                    let mut removed_ids = HashSet::default();
                     if let Some(victim_id) = displaced_id {
                         external.pending_requests.remove(&victim_id);
                         removed_ids.insert(victim_id);

@@ -1,4 +1,5 @@
-use std::collections::{BTreeSet, HashMap};
+use fiber_types::collections::HashMap;
+use std::collections::BTreeSet;
 
 use fiber_types::Pubkey;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -266,7 +267,7 @@ pub(crate) struct PeerMessagePolicy {
 impl PeerMessagePolicy {
     pub(crate) fn new(config: PeerMessagePolicyConfig) -> Self {
         Self {
-            peers: HashMap::new(),
+            peers: HashMap::default(),
             ordinary_lru: BTreeSet::new(),
             banned_expirations: BTreeSet::new(),
             max_entries: config.max_tracked_peers.max(1),

@@ -3,7 +3,7 @@
 use ckb_types::packed::OutPoint;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use std::collections::HashMap;
+use fiber_types::collections::HashMap;
 use tracing::warn;
 
 use crate::fiber::Pubkey;
@@ -264,7 +264,7 @@ impl GossipBanTracker {
         Self {
             config,
             max_entries: max_entries.max(1),
-            peers: HashMap::new(),
+            peers: HashMap::default(),
         }
     }
 
@@ -583,8 +583,8 @@ impl ChannelUpdateLimiter {
             config,
             max_entries,
             max_entries_per_peer: max_entries_per_peer.max(1).min(max_entries),
-            buckets: HashMap::new(),
-            peer_entry_counts: HashMap::new(),
+            buckets: HashMap::default(),
+            peer_entry_counts: HashMap::default(),
         }
     }
 
@@ -703,7 +703,7 @@ impl GossipPolicyState {
         Self {
             ban_tracker: config.ban.build_tracker(),
             global_outbound: ByteTokenBucket::new(config.outbound_global.clone()),
-            peer_outbound: HashMap::new(),
+            peer_outbound: HashMap::default(),
             outbound_delay_queue_capacity: config.outbound_delay_queue_capacity,
             peer_outbound_config: config.outbound_peer,
         }

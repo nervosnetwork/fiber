@@ -4961,7 +4961,7 @@ impl<S: ChannelActorStateStore> ChannelActorStateStore for CachedChannelStore<'_
 
     fn get_node_hold_tlcs(
         &self,
-    ) -> std::collections::HashMap<Hash256, Vec<fnn::fiber::types::HoldTlc>> {
+    ) -> fnn::fiber::collections::HashMap<Hash256, Vec<fnn::fiber::types::HoldTlc>> {
         self.inner.get_node_hold_tlcs()
     }
 

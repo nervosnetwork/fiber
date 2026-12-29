@@ -778,12 +778,47 @@ impl Driver {
                     once: true,
                 },
             ] {
+                let is_drop_after_commit =
+                    matches!(fault, TowerRpcFault::DropResponseAfterCommit { .. });
+                let before_dropped = client_tower.rpc.responses_dropped();
                 let before = client_tower.rpc.hits();
                 client_tower.rpc.set_fault(Some(fault));
                 self.reveal_preimage(payee, payment, preimage)?;
                 self.until("external watchtower RPC fault hits", |_| {
                     Ok((client_tower.rpc.hits() > before).then_some(()))
                 })?;
+                if is_drop_after_commit {
+                    for _ in 0..8 {
+                        if client_tower.rpc.responses_dropped() > before_dropped {
+                            break;
+                        }
+                        if client_tower.rpc.has_pending_fault() {
+                            let retry_before = client_tower.rpc.hits();
+                            self.reveal_preimage(payee, payment, preimage)?;
+                            self.until(
+                                "external watchtower DropResponseAfterCommit retry",
+                                |_| {
+                                    Ok((client_tower.rpc.responses_dropped() > before_dropped
+                                        || client_tower.rpc.hits() > retry_before)
+                                        .then_some(()))
+                                },
+                            )?;
+                        } else {
+                            self.until(
+                                "external watchtower DropResponseAfterCommit settles",
+                                |_| {
+                                    Ok((client_tower.rpc.responses_dropped() > before_dropped
+                                        || client_tower.rpc.has_pending_fault())
+                                    .then_some(()))
+                                },
+                            )?;
+                        }
+                    }
+                    ensure!(
+                        client_tower.rpc.responses_dropped() > before_dropped,
+                        "external watchtower DropResponseAfterCommit did not complete"
+                    );
+                }
             }
             self.until(
                 "external watchtower persists the preimage after network & RPC fault recovery",
@@ -976,12 +1011,15 @@ impl Driver {
                 .then_some(()))
         })?;
 
+        let link_was_up = self.runtime.link(endpoints[0], endpoints[1]);
         tower.enabled.send_replace(false);
         self.until("only the watchtower stops", |s| {
-            ensure!(
-                s.runtime.link(endpoints[0], endpoints[1]),
-                "watchtower crash affected the Fiber link"
-            );
+            if link_was_up {
+                ensure!(
+                    s.runtime.link(endpoints[0], endpoints[1]),
+                    "watchtower crash affected the Fiber link"
+                );
+            }
             Ok(tower.actor.borrow().is_none().then_some(()))
         })?;
         access.set_for(

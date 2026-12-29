@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use fiber_types::collections::HashSet;
 use std::sync::Arc;
 
 use super::network::{SendOnionPacketCommand, SendPaymentResponse, ASSUME_NETWORK_MYSELF_ALIVE};
@@ -1056,10 +1056,10 @@ impl PaymentActorState {
             init_command: Some(init_command),
             last_error_packet: None,
             retry_send_payment_count: 0,
-            processed_onchain_removals: HashSet::new(),
-            processed_closed_adds: HashSet::new(),
-            attempts_with_retry_work: HashSet::new(),
-            pending_add_results: HashSet::new(),
+            processed_onchain_removals: HashSet::default(),
+            processed_closed_adds: HashSet::default(),
+            attempts_with_retry_work: HashSet::default(),
+            pending_add_results: HashSet::default(),
             #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
             _sim_lifecycle_guard: None,
         }

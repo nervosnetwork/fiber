@@ -13,6 +13,7 @@ use ckb_types::packed::{self, Byte32, OutPoint, Script, Transaction};
 use ckb_types::prelude::{IntoTransactionView, Pack, Unpack};
 use ckb_types::H256;
 use either::Either;
+use fiber_types::collections::{HashMap, HashSet};
 use once_cell::sync::OnceCell;
 use ractor::concurrency::Duration;
 use ractor::{
@@ -26,7 +27,6 @@ use serde_with::serde_as;
 use std::borrow::Cow;
 #[cfg(test)]
 use std::collections::VecDeque;
-use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display};
 #[cfg(test)]
 use std::num::NonZeroUsize;
@@ -593,8 +593,8 @@ impl PeerChannelIndexState {
     where
         S: ChannelActorStateStore,
     {
-        let mut peer_channels_map = HashMap::<Pubkey, HashSet<Hash256>>::new();
-        let mut opening_channels = HashSet::new();
+        let mut peer_channels_map = HashMap::<Pubkey, HashSet<Hash256>>::default();
+        let mut opening_channels = HashSet::default();
         for (pubkey, channel_id, channel_state) in store.get_active_channel_states(None) {
             peer_channels_map
                 .entry(pubkey)
@@ -2064,7 +2064,7 @@ where
             },
             inflight_payments: Default::default(),
             pending_trampoline_settlements: Default::default(),
-            pending_tenant_opening_replies: HashMap::new(),
+            pending_tenant_opening_replies: HashMap::default(),
             pending_external_funding_replies: self
                 .store
                 .list_tenant_channel_openings()
@@ -3277,7 +3277,7 @@ where
                 state.disconnect_in_process_peer(pubkey);
             }
             FiberActorCommand::CheckChannelsShutdown => {
-                let mut waiting_settlement_channels = HashSet::new();
+                let mut waiting_settlement_channels = HashSet::default();
                 for (_pubkey, channel_id, channel_state) in self.store.get_channel_states(None) {
                     if matches!(
                         channel_state,
@@ -5424,7 +5424,7 @@ where
         }
 
         // Load each referenced channel at most once per sweep (#14).
-        let mut channel_cache: HashMap<Hash256, Option<ChannelActorState>> = HashMap::new();
+        let mut channel_cache: HashMap<Hash256, Option<ChannelActorState>> = HashMap::default();
         for (_, hold_tlcs) in &hold_sets {
             for hold_tlc in hold_tlcs {
                 channel_cache
@@ -12676,7 +12676,7 @@ impl ToBeAcceptedChannels {
         if self.map.len() < global_unaccepted_limit {
             return None;
         }
-        let mut counts: HashMap<Pubkey, usize> = HashMap::new();
+        let mut counts: HashMap<Pubkey, usize> = HashMap::default();
         for (peer, _) in self.map.values() {
             *counts.entry(*peer).or_insert(0) += 1;
         }

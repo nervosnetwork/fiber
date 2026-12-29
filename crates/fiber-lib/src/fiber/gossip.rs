@@ -1,8 +1,9 @@
 use core::panic;
+use fiber_types::collections::{HashMap, HashSet};
 use secp256k1::SECP256K1;
 use std::{
     cmp::max,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     marker::PhantomData,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -2954,9 +2955,9 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         let mut to_verify: Vec<(BroadcastMessage, bool)> = Vec::with_capacity(messages.len());
         let mut deferred_channel_updates: Vec<ChannelUpdate> = Vec::new();
         let mut no_deps_channel_updates: Vec<ChannelUpdate> = Vec::new();
-        let mut newly_confirmed_spent_outpoints: HashSet<OutPoint> = HashSet::new();
-        let mut live_cell_cache: HashMap<OutPoint, Option<bool>> = HashMap::new();
-        let mut skipped_legacy_cursors: HashSet<Cursor> = HashSet::new();
+        let mut newly_confirmed_spent_outpoints: HashSet<OutPoint> = HashSet::default();
+        let mut live_cell_cache: HashMap<OutPoint, Option<bool>> = HashMap::default();
+        let mut skipped_legacy_cursors: HashSet<Cursor> = HashSet::default();
 
         for message in messages {
             match self
@@ -3529,7 +3530,7 @@ impl<
 
             ExtendedGossipMessageStoreMessage::SaveMessages(peer, messages) => {
                 let now_ms = now_timestamp_as_millis_u64();
-                let mut live_cell_cache = HashMap::new();
+                let mut live_cell_cache = HashMap::default();
                 for message in messages {
                     if matches!(
                         state

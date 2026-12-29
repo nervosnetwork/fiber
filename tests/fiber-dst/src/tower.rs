@@ -148,6 +148,10 @@ impl TowerRpcControl {
         *self.fault.lock().unwrap() = fault;
     }
 
+    pub fn has_pending_fault(&self) -> bool {
+        self.fault.lock().unwrap().is_some()
+    }
+
     pub fn hits(&self) -> u64 {
         self.hits.load(Ordering::Relaxed)
     }
@@ -751,12 +755,28 @@ impl ClientT for TowerClient {
                 tokio::time::sleep(duration).await;
                 self.send_once(&envelope).await
             }
-            Some(TowerRpcFault::DropResponseAfterCommit { .. }) => {
-                let _ = self.send_once(&envelope).await?;
-                *self.conn.lock().await = None;
-                self.rpc.responses_dropped.fetch_add(1, Ordering::Relaxed);
-                Err(ClientError::RequestTimeout)
-            }
+            Some(TowerRpcFault::DropResponseAfterCommit {
+                method: fault_method,
+                once,
+            }) => match self.send_once(&envelope).await {
+                Ok(_) => {
+                    *self.conn.lock().await = None;
+                    self.rpc.responses_dropped.fetch_add(1, Ordering::Relaxed);
+                    Err(ClientError::RequestTimeout)
+                }
+                Err(err) => {
+                    if once {
+                        let mut slot = self.rpc.fault.lock().unwrap();
+                        if slot.is_none() {
+                            *slot = Some(TowerRpcFault::DropResponseAfterCommit {
+                                method: fault_method,
+                                once: true,
+                            });
+                        }
+                    }
+                    Err(err)
+                }
+            },
             Some(TowerRpcFault::DuplicateRequest { copies, .. }) => {
                 let copies = copies.max(2);
                 let first = self.send_once(&envelope).await;

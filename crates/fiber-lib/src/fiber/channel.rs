@@ -78,6 +78,7 @@ use ckb_types::{
     H256,
 };
 pub use fiber_types::channel_v2_validation::decode_channel_actor_data;
+use fiber_types::collections::{HashMap, HashSet};
 #[cfg(test)]
 use fiber_types::InMemorySigner;
 pub use fiber_types::TlcReplayUpdate;
@@ -114,7 +115,7 @@ use ractor::{
 };
 use secp256k1::{XOnlyPublicKey, SECP256K1};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::iter;
 #[cfg(test)]
 #[path = "tests/channel_session.rs"]
@@ -2878,7 +2879,7 @@ where
 
     /// Index durable forwarding work, including queued Adds that have no outgoing TLC id yet.
     fn forwarded_tlc_index(&self) -> HashMap<(Hash256, u64, Hash256), ForwardTlcRecovery> {
-        let mut index = HashMap::new();
+        let mut index = HashMap::default();
         for (_pubkey, channel_id, _state) in self.store.get_channel_states(None) {
             let Some(channel) = self.store.get_channel_actor_state(&channel_id) else {
                 continue;
@@ -3734,7 +3735,7 @@ where
             );
         }
 
-        let mut onchain_fulfilled_invoice_hashes = HashSet::new();
+        let mut onchain_fulfilled_invoice_hashes = HashSet::default();
         let mut payer_effects_applied = true;
 
         for tlc in fulfilled {
@@ -10203,7 +10204,7 @@ impl ChannelActorState {
         let local_funding_pubkey = self.local_channel_public_keys.funding_pubkey;
         let local_owner_floor = remote_commitment_number.saturating_sub(1);
         let remote_owner_floor = local_commitment_number.saturating_sub(1);
-        let mut active_nonces: HashSet<[u8; 66]> = HashSet::new();
+        let mut active_nonces: HashSet<[u8; 66]> = HashSet::default();
         let session = &self.session;
         active_nonces.insert(session.own.public_nonce.serialize());
         for retired in &session.own_retired {

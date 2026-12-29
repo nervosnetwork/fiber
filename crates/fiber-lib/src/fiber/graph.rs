@@ -24,6 +24,7 @@ use crate::utils::arithmetic::{
 use ckb_types::packed::{OutPoint, Script};
 #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
 use ckb_types::prelude::Entity;
+use fiber_types::collections::{HashMap, HashSet};
 use fiber_types::protocol::AnnouncedNodeName;
 pub use fiber_types::ChannelUpdateInfo;
 use fiber_types::{
@@ -36,7 +37,6 @@ use rand::Rng;
 use secp256k1::SECP256K1;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
-use std::collections::{HashMap, HashSet};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -337,7 +337,7 @@ pub struct GraphChannelStat {
 impl GraphChannelStat {
     pub fn new(base: Option<Arc<Mutex<GraphChannelStat>>>) -> Self {
         Self {
-            inner: HashMap::new(),
+            inner: HashMap::default(),
             base,
         }
     }
@@ -582,10 +582,10 @@ where
             source,
             scope,
             hosted_lsp: None,
-            channels: HashMap::new(),
-            node_channels: HashMap::new(),
+            channels: HashMap::default(),
+            node_channels: HashMap::default(),
             channel_stats: Default::default(),
-            nodes: HashMap::new(),
+            nodes: HashMap::default(),
             latest_cursor: Cursor::default(),
             store: store.clone(),
             history: PaymentHistory::new(source, None, store),
@@ -2557,7 +2557,7 @@ where
         let mut nodes_visited = 0;
         let mut edges_expanded = 0;
         let mut nodes_heap = NodeHeap::new(nodes_len);
-        let mut distances = HashMap::<Pubkey, NodeHeapElement>::new();
+        let mut distances = HashMap::<Pubkey, NodeHeapElement>::default();
 
         let expiry = final_tlc_expiry_delta;
         let is_max_capacity_search = amount.is_none();

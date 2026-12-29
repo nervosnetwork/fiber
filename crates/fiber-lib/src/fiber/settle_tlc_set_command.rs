@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use fiber_types::collections::HashSet;
 
 use crate::{
     fiber::{
@@ -104,12 +104,12 @@ where
             store,
             is_hold_tlc_set: false,
             allow_received_invoice: false,
-            excluded_tlcs: HashSet::new(),
+            excluded_tlcs: HashSet::default(),
         }
     }
 
     pub fn new_hold_tlc_set(payment_hash: Hash256, store: &'s S) -> Self {
-        Self::new_hold_tlc_set_excluding(payment_hash, store, false, &HashSet::new())
+        Self::new_hold_tlc_set_excluding(payment_hash, store, false, &HashSet::default())
     }
 
     pub fn new_hold_tlc_set_excluding(
@@ -138,7 +138,7 @@ where
     }
 
     pub fn new_received_hold_tlc_set(payment_hash: Hash256, store: &'s S) -> Self {
-        Self::new_hold_tlc_set_excluding(payment_hash, store, true, &HashSet::new())
+        Self::new_hold_tlc_set_excluding(payment_hash, store, true, &HashSet::default())
     }
 
     pub fn run(mut self) -> Vec<TlcSettlement> {

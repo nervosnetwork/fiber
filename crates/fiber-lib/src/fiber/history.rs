@@ -7,10 +7,10 @@ use super::graph::NetworkGraphStateStore;
 use crate::mock_timestamp_as_millis_u64;
 use crate::now_timestamp_as_millis_u64;
 use ckb_types::packed::OutPoint;
+use fiber_types::collections::{HashMap, HashSet};
 use fiber_types::{ChannelUpdate, Pubkey, SessionRouteNode, TlcErr, TlcErrData, TlcErrorCode};
 pub use fiber_types::{Direction, TimedResult};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
 use tracing::{debug, error};
 
 const DEFAULT_MIN_FAIL_RELAX_INTERVAL: u64 = 60 * 1000;
@@ -459,8 +459,8 @@ where
     pub(crate) fn new(source: Pubkey, min_fail_relax_interval: Option<u64>, store: S) -> Self {
         let mut s = PaymentHistory {
             source,
-            inner: HashMap::new(),
-            nodes_to_channel_map: HashMap::new(),
+            inner: HashMap::default(),
+            nodes_to_channel_map: HashMap::default(),
             min_fail_relax_interval: min_fail_relax_interval
                 .unwrap_or(DEFAULT_MIN_FAIL_RELAX_INTERVAL),
             bimodal_scale_msat: DEFAULT_BIMODAL_SCALE_SHANNONS,
