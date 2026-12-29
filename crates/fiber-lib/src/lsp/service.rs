@@ -1211,7 +1211,25 @@ impl Actor for LspService {
                         || host_channel
                             .as_ref()
                             .is_some_and(|ch| matches!(ch.state, ChannelState::Closed(_)));
-                    if is_closed {
+                    // Restore watchtower monitoring before the `is_closed` early return so
+                    // force-closed channels in `Closed(WAITING_ONCHAIN_SETTLEMENT)` regain
+                    // protection while still staying offline (`ensure_hosted_watch_channel`
+                    // no-ops on permanently closed channels).
+                    #[cfg(feature = "watchtower")]
+                    let watch_error = {
+                        let result = super::watch::ensure_hosted_watch_channel(
+                            &state.signing_events,
+                            &state.watchtower_store,
+                            &tenant,
+                            channel_id,
+                            &state.config.watchtower_quotas(),
+                        );
+                        state.refresh_tenant_pending_unwatched(&tenant);
+                        result.err()
+                    };
+                    #[cfg(not(feature = "watchtower"))]
+                    let watch_error: Option<String> = None;
+                    if is_closed || watch_error.is_some() {
                         let remove_tenant =
                             if let Some(ready) = state.ready_tenants.get_mut(&tenant.tenant_id) {
                                 ready.remove(&channel_id);
@@ -1222,40 +1240,15 @@ impl Actor for LspService {
                         if remove_tenant {
                             state.ready_tenants.remove(&tenant.tenant_id);
                         }
-                        #[cfg(feature = "watchtower")]
-                        state.refresh_tenant_pending_unwatched(&tenant);
-                        return Ok(());
-                    }
-                    #[cfg(feature = "watchtower")]
-                    {
-                        let watch_result = super::watch::ensure_hosted_watch_channel(
-                            &state.signing_events,
-                            &state.watchtower_store,
-                            &tenant,
-                            channel_id,
-                            &state.config.watchtower_quotas(),
-                        );
-                        state.refresh_tenant_pending_unwatched(&tenant);
-                        if let Err(error) = watch_result {
-                            let remove_tenant = if let Some(ready) =
-                                state.ready_tenants.get_mut(&tenant.tenant_id)
-                            {
-                                ready.remove(&channel_id);
-                                ready.is_empty()
-                            } else {
-                                false
-                            };
-                            if remove_tenant {
-                                state.ready_tenants.remove(&tenant.tenant_id);
-                            }
+                        if let Some(error) = watch_error {
                             tracing::warn!(
                                 tenant_id = %tenant.tenant_id,
                                 %channel_id,
                                 %error,
                                 "Refusing to mark hosted channel online without watchtower monitoring"
                             );
-                            return Ok(());
                         }
+                        return Ok(());
                     }
                     let asset = tenant_channel
                         .as_ref()

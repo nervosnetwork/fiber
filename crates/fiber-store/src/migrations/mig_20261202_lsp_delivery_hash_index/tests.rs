@@ -206,3 +206,79 @@ fn migrate_rebuilds_lsp_metadata_delivery_hash_index_for_shared_hash_and_is_idem
     assert_eq!(store.get(&delivery_a_key), Some(delivery_a_val));
     assert_eq!(store.get(&delivery_b_key), Some(delivery_b_val));
 }
+
+#[test]
+fn preflight_and_migrate_reject_invalid_delivery_without_wiping_existing_hash_index() {
+    let shared_hash = Hash256::from([0x77; 32]);
+    let upstream = upstream_tlc_key(Hash256::from([0xd1; 32]), 3);
+    let existing_index_key = [
+        LSP_METADATA_NAMESPACE_PREFIX,
+        PAYMENT_DELIVERY_HASH_INDEX_PREFIX,
+        shared_hash.as_ref(),
+        &upstream,
+    ]
+    .concat();
+
+    // Case 1: Invalid delivery key length (< 40 bytes).
+    let bad_len_store = InMemoryMigrationStore::default();
+    bad_len_store.put(&existing_index_key, &[]);
+    let bad_len_key = [
+        LSP_METADATA_NAMESPACE_PREFIX,
+        PAYMENT_DELIVERY_PREFIX,
+        &[1u8; 5][..],
+    ]
+    .concat();
+    bad_len_store.put(&bad_len_key, &[0u8; 16]);
+
+    let migration = MigrationObj::new();
+    let err = migration
+        .preflight(&bad_len_store)
+        .expect_err("preflight must reject invalid delivery key length");
+    assert!(
+        err.contains("Invalid hosted payment delivery key length"),
+        "{err}"
+    );
+    let err = migration
+        .migrate(&bad_len_store)
+        .expect_err("migrate must reject invalid delivery key length");
+    assert!(
+        err.contains("Invalid hosted payment delivery key length"),
+        "{err}"
+    );
+    assert_eq!(
+        bad_len_store.get(&existing_index_key),
+        Some(Vec::new()),
+        "existing hash index must remain intact after failed migration"
+    );
+
+    // Case 2: Corrupt delivery header payload.
+    let corrupt_store = InMemoryMigrationStore::default();
+    corrupt_store.put(&existing_index_key, &[]);
+    let corrupt_delivery_key = [
+        LSP_METADATA_NAMESPACE_PREFIX,
+        PAYMENT_DELIVERY_PREFIX,
+        &upstream,
+    ]
+    .concat();
+    corrupt_store.put(&corrupt_delivery_key, &[0xff; 8]);
+
+    let err = migration
+        .preflight(&corrupt_store)
+        .expect_err("preflight must reject corrupt delivery header");
+    assert!(
+        err.contains("Failed to decode hosted payment delivery header"),
+        "{err}"
+    );
+    let err = migration
+        .migrate(&corrupt_store)
+        .expect_err("migrate must reject corrupt delivery header");
+    assert!(
+        err.contains("Failed to decode hosted payment delivery header"),
+        "{err}"
+    );
+    assert_eq!(
+        corrupt_store.get(&existing_index_key),
+        Some(Vec::new()),
+        "existing hash index must remain intact after corrupt header failure"
+    );
+}

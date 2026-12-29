@@ -43,19 +43,69 @@ impl MigrationObj {
     }
 }
 
+const NAMESPACE_PREFIXES: [&[u8]; 2] = [&[], LSP_METADATA_NAMESPACE_PREFIX];
+
 impl Migration for MigrationObj {
     fn version(&self) -> &str {
         MIGRATION_DB_VERSION
     }
 
+    fn preflight(&self, store: &dyn MigrationStore) -> Result<(), String> {
+        // Validate every delivery record across all namespaces before any index rows
+        // are deleted so malformed stores fail non-destructively.
+        for namespace_prefix in NAMESPACE_PREFIXES {
+            validate_namespace(store, namespace_prefix)?;
+        }
+        Ok(())
+    }
+
     fn migrate(&self, store: &dyn MigrationStore) -> Result<(), String> {
+        self.preflight(store)?;
         // Production stores keep LSP metadata under `NodeNamespace::lsp_metadata()`,
         // while direct tests or namespaced views may store them at the root prefix.
-        for namespace_prefix in [&[][..], LSP_METADATA_NAMESPACE_PREFIX] {
+        for namespace_prefix in NAMESPACE_PREFIXES {
             rebuild_namespace(store, namespace_prefix)?;
         }
         Ok(())
     }
+}
+
+fn decode_delivery_index_key(
+    hash_index_prefix: &[u8],
+    delivery_prefix: &[u8],
+    key: &[u8],
+    value: &[u8],
+) -> Result<Vec<u8>, String> {
+    let upstream_tlc_key = &key[delivery_prefix.len()..];
+    if upstream_tlc_key.len() != UPSTREAM_TLC_KEY_LEN {
+        return Err(format!(
+            "Invalid hosted payment delivery key length: {}",
+            upstream_tlc_key.len()
+        ));
+    }
+    let header: LspPaymentDeliveryHeader = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(value.len() as u64)
+        .deserialize(value)
+        .map_err(|error| format!("Failed to decode hosted payment delivery header: {error}"))?;
+
+    let mut index_key =
+        Vec::with_capacity(hash_index_prefix.len() + 32 + 33 + UPSTREAM_TLC_KEY_LEN);
+    index_key.extend_from_slice(hash_index_prefix);
+    index_key.extend_from_slice(header.payment_hash.as_ref());
+    index_key.extend_from_slice(&header.next_node_id.serialize());
+    index_key.extend_from_slice(upstream_tlc_key);
+    Ok(index_key)
+}
+
+fn validate_namespace(store: &dyn MigrationStore, namespace_prefix: &[u8]) -> Result<(), String> {
+    let hash_index_prefix = [namespace_prefix, PAYMENT_DELIVERY_HASH_INDEX_PREFIX].concat();
+    let delivery_prefix = [namespace_prefix, PAYMENT_DELIVERY_PREFIX].concat();
+    for (key, value) in store.iter_prefix(&delivery_prefix) {
+        decode_delivery_index_key(&hash_index_prefix, &delivery_prefix, &key, &value)?;
+    }
+    Ok(())
 }
 
 fn rebuild_namespace(store: &dyn MigrationStore, namespace_prefix: &[u8]) -> Result<(), String> {
@@ -78,27 +128,8 @@ fn rebuild_namespace(store: &dyn MigrationStore, namespace_prefix: &[u8]) -> Res
 
     let mut puts = Vec::new();
     for (key, value) in store.iter_prefix(&delivery_prefix) {
-        let upstream_tlc_key = &key[delivery_prefix.len()..];
-        if upstream_tlc_key.len() != UPSTREAM_TLC_KEY_LEN {
-            return Err(format!(
-                "Invalid hosted payment delivery key length: {}",
-                upstream_tlc_key.len()
-            ));
-        }
-        let header: LspPaymentDeliveryHeader = bincode::DefaultOptions::new()
-            .with_fixint_encoding()
-            .allow_trailing_bytes()
-            .with_limit(value.len() as u64)
-            .deserialize(&value)
-            .map_err(|error| format!("Failed to decode hosted payment delivery header: {error}"))?;
-
-        let mut index_key =
-            Vec::with_capacity(hash_index_prefix.len() + 32 + 33 + UPSTREAM_TLC_KEY_LEN);
-        index_key.extend_from_slice(&hash_index_prefix);
-        index_key.extend_from_slice(header.payment_hash.as_ref());
-        index_key.extend_from_slice(&header.next_node_id.serialize());
-        index_key.extend_from_slice(upstream_tlc_key);
-
+        let index_key =
+            decode_delivery_index_key(&hash_index_prefix, &delivery_prefix, &key, &value)?;
         puts.push((index_key, Vec::new()));
         if puts.len() >= BATCH_SIZE {
             store.write_batch(&puts, &[]);

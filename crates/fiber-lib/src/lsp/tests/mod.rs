@@ -7374,6 +7374,21 @@ async fn lsp_service_isolates_shared_payment_hash_across_hosted_tenants() {
     assert_eq!(del_b.tenant_id, tenant_b_id);
     assert_eq!(del_b.request.previous_tlc.prev_tlc_id, 22);
 
+    // Unscoped lookup while both tenants have active deliveries for the same hash
+    // must fail with the ambiguity error instructing the caller to specify tenant_id.
+    let unscoped_err = ractor::call!(service, |reply| LspServiceMessage::GetPaymentDelivery {
+        payment_hash: shared_hash,
+        tenant_id: None,
+        reply,
+    })
+    .unwrap()
+    .expect_err("unscoped lookup with two active tenants must return ambiguity error");
+    assert!(
+        unscoped_err.contains("multiple active hosted payment deliveries found")
+            && unscoped_err.contains("specify tenant_id"),
+        "unexpected ambiguity error: {unscoped_err}"
+    );
+
     // Persist cancellation only in tenant A's store, then notify LspService for tenant A.
     let tenant_a_store = store.namespaced(NodeNamespace::hosted_tenant(tenant_a_id.as_str()));
     let inv_a = signed_invoice(&key_a, shared_hash);
@@ -7732,6 +7747,40 @@ async fn lsp_service_closed_vs_shutting_down_watchtower_and_online_guards() {
             .get_watch_channel(&node_id, &shutting_down_channel_id)
             .is_some(),
         "ShuttingDown(WAITING_COMMITMENT_CONFIRMATION) must still receive watchtower protection"
+    );
+    assert!(
+        tenant_status.channels.iter().all(|ch| !ch.online),
+        "Neither Closed nor ShuttingDown channels may be marked online in ready_tenants"
+    );
+
+    // 3. Closed(WAITING_ONCHAIN_SETTLEMENT) is not permanently closed: it must STILL restore
+    //    a missing watchtower row while NEVER marking the channel online.
+    let settling_channel_id = Hash256::from([0xe3; 32]);
+    tenant_store.insert_channel_actor_state_for_test(make_test_lsp_channel(
+        settling_channel_id,
+        ChannelState::Closed(
+            CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+        ),
+    ));
+
+    service
+        .send_message(LspServiceMessage::TenantChannelOnline(
+            status.record.tenant_pubkey,
+            settling_channel_id,
+        ))
+        .unwrap();
+    let tenants = ractor::call!(service, LspServiceMessage::ListTenants)
+        .unwrap()
+        .unwrap();
+    let tenant_status = tenants
+        .iter()
+        .find(|t| t.record.tenant_id == tenant_id)
+        .expect("tenant listed");
+    assert!(
+        store
+            .get_watch_channel(&node_id, &settling_channel_id)
+            .is_some(),
+        "Closed(WAITING_ONCHAIN_SETTLEMENT) must still restore watchtower protection"
     );
     assert!(
         tenant_status.channels.iter().all(|ch| !ch.online),

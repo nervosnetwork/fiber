@@ -1254,11 +1254,22 @@ pub enum FiberActorCommand {
     ),
     #[cfg(not(target_arch = "wasm32"))]
     GetHostedTenantActivity(RpcReplyPort<HostedTenantActivity>),
+    /// Atomically checks whether this hosted tenant runtime is idle (including an
+    /// asynchronous FIFO barrier across live child `ChannelActor`s) and stops the
+    /// actor only if `gate` is still pending and wins acceptance.
+    ///
+    /// Returns `Ok(())` when the actor begins stopping, or `Err(reason)` when the
+    /// tenant is busy. If the caller times out and cancels `gate` (or drops `reply`)
+    /// before acceptance, the actor aborts teardown and remains running.
     #[cfg(not(target_arch = "wasm32"))]
     TryStopHostedTenantIfIdle {
         gate: Arc<HostedTenantEvictionGate>,
         reply: RpcReplyPort<Result<(), String>>,
     },
+    /// Internal phase-2 continuation of [`Self::TryStopHostedTenantIfIdle`], sent
+    /// back to the hosted tenant actor once all child `ChannelActor` idle barriers
+    /// complete so it can re-verify `start_epoch`, `gate`, and `all_channels_idle`
+    /// before stopping.
     #[cfg(not(target_arch = "wasm32"))]
     FinishTryStopHostedTenantIfIdle {
         gate: Arc<HostedTenantEvictionGate>,
@@ -8066,10 +8077,12 @@ impl HostedTenantEvictionGate {
     const CANCELLED: u8 = 1;
     const ACCEPTED: u8 = 2;
 
+    /// Creates a new eviction gate in the pending state.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Returns `true` if the caller has already cancelled this eviction attempt.
     pub fn is_cancelled(&self) -> bool {
         self.state.load(Ordering::Acquire) == Self::CANCELLED
     }

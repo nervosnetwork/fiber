@@ -486,7 +486,7 @@ impl<S: LspPaymentDeliveryStore> LspPaymentDeliveryManager<S> {
         let delivery = active.next();
         if active.next().is_some() {
             return Err(format!(
-                "multiple active hosted payment deliveries found for {payment_hash}"
+                "multiple active hosted payment deliveries found for {payment_hash}; specify tenant_id"
             ));
         }
         Ok(delivery)
@@ -503,7 +503,7 @@ impl<S: LspPaymentDeliveryStore> LspPaymentDeliveryManager<S> {
         if let Some(delivery) = active.next() {
             if active.next().is_some() {
                 return Err(format!(
-                    "multiple active hosted payment deliveries found for {payment_hash}"
+                    "multiple active hosted payment deliveries found for {payment_hash}; specify tenant_id"
                 ));
             }
             return Ok(Some(delivery.clone()));
