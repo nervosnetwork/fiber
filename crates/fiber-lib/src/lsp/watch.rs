@@ -1,11 +1,20 @@
 use tracing::warn;
 
-use crate::fiber::channel::ChannelActorStateStore;
-use crate::fiber_types::{Hash256, SettlementData};
+use crate::fiber::channel::{ChannelActorState, ChannelActorStateStore};
+use crate::fiber_types::{ChannelState, Hash256, SettlementData};
 use crate::store::{NodeNamespace, Store};
 use crate::watchtower::WatchtowerStore;
 
 use super::{tenant_watchtower_node_id, HostedTenantRecord};
+
+/// Returns `true` when a channel has reached a terminal closed state that no longer
+/// requires on-chain settlement monitoring.
+///
+/// Force-closed channels in `Closed(WAITING_ONCHAIN_SETTLEMENT)` return `false` so
+/// watchtower registration can still be restored until settlement completes.
+pub(super) fn is_permanently_closed(channel: &ChannelActorState) -> bool {
+    matches!(channel.state, ChannelState::Closed(_)) && !channel.is_waiting_onchain_settlement()
+}
 
 /// Create the host watchtower row for a hosted private channel if it is missing.
 ///
@@ -25,7 +34,17 @@ pub fn ensure_hosted_watch_channel(
     }
 
     let tenant_store = store.namespaced(NodeNamespace::hosted_tenant(tenant.tenant_id.as_str()));
-    if let Some(state) = tenant_store.get_channel_actor_state(&channel_id) {
+    let tenant_state = tenant_store.get_channel_actor_state(&channel_id);
+    let host_state = store.get_channel_actor_state(&channel_id);
+    // Do not resurrect a watchtower row for a permanently closed channel, while
+    // retaining watchtower protection for `ShuttingDown` and
+    // `Closed(WAITING_ONCHAIN_SETTLEMENT)`.
+    if tenant_state.as_ref().is_some_and(is_permanently_closed)
+        || host_state.as_ref().is_some_and(is_permanently_closed)
+    {
+        return Ok(());
+    }
+    if let Some(state) = tenant_state {
         let snapshot = state.hosted_watch_channel_snapshot()?;
         let signing_scope = events.watchtower(&node_id);
         let signing_update = signing_scope.prepare_created(channel_id);
@@ -43,7 +62,7 @@ pub fn ensure_hosted_watch_channel(
         return Ok(());
     }
 
-    let Some(state) = store.get_channel_actor_state(&channel_id) else {
+    let Some(state) = host_state else {
         warn!(
             tenant_id = %tenant.tenant_id,
             %channel_id,

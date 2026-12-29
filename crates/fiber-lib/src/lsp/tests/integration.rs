@@ -318,6 +318,7 @@ async fn wait_for_delivery_status(
                     "lsp_get_payment_delivery",
                     rpc_params![LspPaymentHashParams {
                         payment_hash: payment_hash.into(),
+                        tenant_id: None,
                     }],
                 )
                 .await;
@@ -1213,6 +1214,7 @@ pub(super) async fn create_lsp_test_network_inner(
                     fiber_actor: FiberActorRef::from_network(&tenant.network_actor),
                     public_node_id: nodes[*lsp_node_index].pubkey,
                     store: tenant.store.clone(),
+                    runtime_lease: None,
                 }),
             },
         );
@@ -1341,6 +1343,11 @@ pub(super) async fn create_lsp_test_network_inner(
         )
         .await;
         assert_eq!(&registered, tenant_id);
+        ractor::call!(service.actor, |reply| {
+            LspServiceMessage::EnsureTenant(tenant_id.clone(), reply)
+        })
+        .unwrap()
+        .expect("activate hosted tenant before channel open");
         tenant_tokens.insert((*lsp_node_index, tenant_id.clone()), access_token);
     }
 
@@ -1713,6 +1720,7 @@ async fn production_factory_activates_one_tenant_runtime_via_rpc() {
     )
     .expect("hosted tenant survives linked child termination");
     assert!(activity.is_idle());
+    drop(tenant_rpc_context);
 
     let impostor = Actor::spawn(None, NoopNetworkActor, ())
         .await
@@ -2307,7 +2315,21 @@ async fn hosted_payment_buffers_offline_private_channel_and_resumes_via_rpc() {
     )
     .await;
     wait_until_node_supports_trampoline_routing(&payer, &public_t).await;
-    wait_for_tenant_channel(&client, &tenant_id, true).await;
+    // The tenant runtime is still Cold here (`starts == 0`), so the channel binding is
+    // persisted while `online` remains false until the tenant is activated.
+    wait_until_async_timeout(|| async {
+        let result: ListLspTenantsResult = client
+            .request("lsp_list_tenants", rpc_params![])
+            .await
+            .expect("list hosted tenants");
+        result.tenants.iter().any(|t| {
+            t.tenant_id == tenant_id.as_str()
+                && t.channels
+                    .iter()
+                    .any(|ch| ch.channel_id == private_channel_id.into())
+        })
+    })
+    .await;
     let tenants: ListLspTenantsResult = client
         .request("lsp_list_tenants", rpc_params![])
         .await
@@ -3346,6 +3368,7 @@ async fn hosted_tenant_restart_resumes_persisted_inflight_payment() {
         .get_name()
         .expect("hosted tenant actor name")
         .starts_with("HostedTenant "));
+    drop(tenant_rpc_context);
 
     // Evict the hosted tenant so we can persist an in-flight payment that needs
     // startup re-drive when HostedTenantActor restarts.
