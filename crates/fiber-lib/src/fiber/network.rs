@@ -11295,6 +11295,28 @@ where
     }
 }
 
+#[cfg(unix)]
+fn configure_p2p_tcp_socket(
+    socket: tentacle::service::TcpSocket,
+    ctx: tentacle::service::TransformerContext,
+) -> std::io::Result<tentacle::service::TcpSocket> {
+    if ctx.state == tentacle::service::SocketState::Listen {
+        socket2::SockRef::from(&socket).set_reuse_address(true)?;
+    }
+    Ok(socket)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn configure_p2p_service_builder(
+    builder: ServiceBuilder<SecioKeyPair>,
+) -> ServiceBuilder<SecioKeyPair> {
+    #[cfg(unix)]
+    let builder = builder
+        .tcp_config(configure_p2p_tcp_socket)
+        .tcp_config_on_ws(configure_p2p_tcp_socket);
+    builder
+}
+
 #[async_trait::async_trait]
 impl<S, C> Actor for NetworkActor<S, C>
 where
@@ -11388,9 +11410,11 @@ where
         // Build service with or without gossip protocol based on configuration
         #[cfg(not(target_arch = "wasm32"))]
         let mut service = {
-            let mut builder = ServiceBuilder::default()
-                .insert_protocol(fiber_handle.create_meta())
-                .handshake_type(secio_kp.into());
+            let mut builder = configure_p2p_service_builder(
+                ServiceBuilder::default()
+                    .insert_protocol(fiber_handle.create_meta())
+                    .handshake_type(secio_kp.into()),
+            );
             if let Some(gossip_handle) = gossip_handle_opt {
                 builder = builder.insert_protocol(gossip_handle.create_meta());
             }

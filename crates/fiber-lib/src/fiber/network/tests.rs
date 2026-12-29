@@ -561,3 +561,170 @@ pub(crate) fn hold_fiber_message<S, C>(
     state.test_state.held_messages.push_back(message.clone());
     true
 }
+
+#[cfg(unix)]
+#[test]
+fn configure_p2p_tcp_socket_sets_reuse_address_only_for_listen() {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+    use std::os::fd::{FromRawFd, IntoRawFd};
+    use tentacle::service::{TcpSocket, TransformerContext};
+
+    fn new_test_tcp_socket(domain: socket2::Domain) -> TcpSocket {
+        let raw = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
+            .expect("create socket2 TCP socket")
+            .into_raw_fd();
+        // SAFETY: `raw` is a freshly created, owned TCP socket fd transferred from `socket2::Socket`.
+        unsafe { TcpSocket::from_raw_fd(raw) }
+    }
+
+    let v4_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8228));
+    let v6_addr = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 8228, 0, 0));
+
+    let v4_listen = configure_p2p_tcp_socket(
+        new_test_tcp_socket(socket2::Domain::IPV4),
+        TransformerContext::new_listen(v4_addr),
+    )
+    .expect("configure v4 listen socket");
+    assert!(socket2::SockRef::from(&v4_listen)
+        .reuse_address()
+        .expect("read v4 listen SO_REUSEADDR"));
+
+    let v6_listen = configure_p2p_tcp_socket(
+        new_test_tcp_socket(socket2::Domain::IPV6),
+        TransformerContext::new_listen(v6_addr),
+    )
+    .expect("configure v6 listen socket");
+    assert!(socket2::SockRef::from(&v6_listen)
+        .reuse_address()
+        .expect("read v6 listen SO_REUSEADDR"));
+
+    let v4_dial = configure_p2p_tcp_socket(
+        new_test_tcp_socket(socket2::Domain::IPV4),
+        TransformerContext::new_dial(v4_addr),
+    )
+    .expect("configure v4 dial socket");
+    assert!(!socket2::SockRef::from(&v4_dial)
+        .reuse_address()
+        .expect("read v4 dial SO_REUSEADDR"));
+
+    let v6_dial = configure_p2p_tcp_socket(
+        new_test_tcp_socket(socket2::Domain::IPV6),
+        TransformerContext::new_dial(v6_addr),
+    )
+    .expect("configure v6 dial socket");
+    assert!(!socket2::SockRef::from(&v6_dial)
+        .reuse_address()
+        .expect("read v6 dial SO_REUSEADDR"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p2p_tentacle_listener_rebinds_after_shutdown_and_rejects_concurrent_bind() {
+    use std::io::ErrorKind;
+    use tentacle::context::ServiceContext;
+    use tentacle::error::TransportErrorKind;
+    use tentacle::service::{ServiceError, ServiceEvent, TargetProtocol};
+    use tentacle::traits::ServiceHandle;
+    use tokio::sync::Notify;
+
+    struct NotifyOnAcceptHandle {
+        accepted: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl ServiceHandle for NotifyOnAcceptHandle {
+        async fn handle_error(&mut self, _context: &mut ServiceContext, _error: ServiceError) {}
+        async fn handle_event(&mut self, _context: &mut ServiceContext, event: ServiceEvent) {
+            if matches!(event, ServiceEvent::SessionOpen { .. }) {
+                self.accepted.notify_one();
+            }
+        }
+    }
+
+    fn build_service(
+        accepted: Arc<Notify>,
+    ) -> tentacle::service::Service<NotifyOnAcceptHandle, SecioKeyPair> {
+        configure_p2p_service_builder(
+            ServiceBuilder::default()
+                .handshake_type(SecioKeyPair::secp256k1_generated().into())
+                .forever(true),
+        )
+        .build(NotifyOnAcceptHandle { accepted })
+    }
+
+    for bind_addr_str in ["/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/tcp/0/ws"] {
+        let bind_addr = MultiAddr::from_str(bind_addr_str).expect("valid multiaddr");
+
+        let accepted = Arc::new(Notify::new());
+        let mut service1 = build_service(Arc::clone(&accepted));
+        let listened_addr = service1
+            .listen(bind_addr)
+            .await
+            .expect("initial tentacle listen");
+        let control1 = service1.control().clone();
+        let task1 = tokio::spawn(async move {
+            service1.run().await;
+        });
+
+        // Establish a real Tentacle session over TCP or /ws and keep the client alive across
+        // server shutdown so the server initiates active close and leaves TIME_WAIT / FIN_WAIT2
+        // on the bound port.
+        let mut client_service = build_service(Arc::new(Notify::new()));
+        let client_control = client_service.control().clone();
+        client_service
+            .dial(listened_addr.clone(), TargetProtocol::All)
+            .await
+            .expect("dial tentacle listener");
+        let client_task = tokio::spawn(async move {
+            client_service.run().await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), accepted.notified())
+            .await
+            .unwrap_or_else(|_| panic!("tentacle did not accept {bind_addr_str} session"));
+
+        // Concurrent listen on the exact same address while service1 is active must fail with AddrInUse.
+        let mut concurrent_service = build_service(Arc::new(Notify::new()));
+        let concurrent_err = concurrent_service
+            .listen(listened_addr.clone())
+            .await
+            .expect_err("concurrent listen on active address must fail");
+        match concurrent_err {
+            TransportErrorKind::Io(err) => {
+                assert_eq!(
+                    err.kind(),
+                    ErrorKind::AddrInUse,
+                    "expected AddrInUse for {bind_addr_str}, got {err:?}"
+                );
+            }
+            other => panic!("expected Io(AddrInUse) for {bind_addr_str}, got {other:?}"),
+        }
+
+        // Shut down service1 while the client service is still running so the server performs
+        // active close (leaving the bound port in TIME_WAIT / FIN_WAIT2).
+        control1.shutdown().await.expect("shutdown first service");
+        task1.await.expect("first service task exited");
+
+        // Immediately rebind a fresh Tentacle service to the exact same SocketAddr.
+        let mut service2 = build_service(Arc::new(Notify::new()));
+        let rebound_addr = service2
+            .listen(listened_addr.clone())
+            .await
+            .unwrap_or_else(|err| {
+                panic!("expected immediate rebind on {listened_addr} to succeed, got {err:?}")
+            });
+        assert_eq!(rebound_addr, listened_addr);
+
+        let control2 = service2.control().clone();
+        let task2 = tokio::spawn(async move {
+            service2.run().await;
+        });
+        client_control
+            .shutdown()
+            .await
+            .expect("shutdown client service");
+        client_task.await.expect("client service task exited");
+        control2.shutdown().await.expect("shutdown second service");
+        task2.await.expect("second service task exited");
+    }
+}
