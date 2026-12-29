@@ -11,5 +11,6 @@ pub use lnd_trackers::{
 };
 #[cfg(test)]
 pub(crate) use lnd_trackers::{
-    LndTrackerState, LND_NO_INVOICES_CREATED_ERROR, UNPAID_TRACKER_RESERVATION_TTL_SECS,
+    LndTrackerState, LND_NO_INVOICES_CREATED_ERROR, STALE_RECONCILE_PASS_BUDGET,
+    UNPAID_TRACKER_RESERVATION_TTL_SECS,
 };

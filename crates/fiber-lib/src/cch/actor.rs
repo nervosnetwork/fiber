@@ -47,6 +47,7 @@ use fiber_types::{Hash256, Privkey};
 pub const ACTION_RETRY_BASE_MILLIS: u64 = 1000; // 1 second initial delay
 pub const ACTION_RETRY_MAX_MILLIS: u64 = 600_000; // 10 minute max delay
 const STARTUP_RECOVERY_ITEM_DELAY_MILLIS: u64 = 1;
+pub(crate) const MAX_CONCURRENT_RECEIVE_BTC_CREATIONS: usize = MAX_TRACKED_INVOICES;
 
 /// Average time per Bitcoin block in milliseconds (10 minutes = 600 seconds = 600,000 ms).
 pub const BTC_BLOCK_TIME_MILLIS: u64 = 600_000;
@@ -249,7 +250,7 @@ impl DeferredInvoiceStatus {
 }
 
 #[derive(Clone)]
-pub struct CchState<S> {
+pub struct CchContext<S> {
     pub(super) config: CchConfig,
     pub(super) fiber_agent_ref: CchFiberAgentRef,
     pub(super) node_keypair: Option<(PublicKey, SecretKey)>,
@@ -258,6 +259,12 @@ pub struct CchState<S> {
     pub(super) lnd_tracker: ActorRef<LndTrackerMessage>,
     pub(super) scheduler: ActorRef<SchedulerMessage>,
     pub(super) store: S,
+    /// The CKB network currency this node is configured for.
+    pub(super) currency: Currency,
+}
+
+pub struct CchState<S> {
+    pub(super) ctx: CchContext<S>,
     task_tracker: TaskTracker,
     pending_receive_btc_creation_retries: HashSet<Hash256>,
     active_receive_btc_creation_workers: HashSet<Hash256>,
@@ -267,8 +274,21 @@ pub struct CchState<S> {
     active_send_btc_requests: HashMap<Hash256, String>,
     deferred_send_btc_invoice_statuses: HashMap<Hash256, DeferredInvoiceStatus>,
     startup_recovery_in_progress: bool,
-    /// The CKB network currency this node is configured for.
-    pub(super) currency: Currency,
+}
+
+impl<S> std::ops::Deref for CchState<S> {
+    type Target = CchContext<S>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.ctx
+    }
+}
+
+struct ValidatedReceiveBtcInvoice {
+    amount_sats: u128,
+    fee_sats: u128,
+    btc_final_cltv_millis: u64,
+    wrapped_btc_type_script: ckb_jsonrpc_types::Script,
 }
 
 #[async_trait::async_trait]
@@ -388,16 +408,18 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
         };
 
         let state = CchState {
-            config: args.config,
-            fiber_agent_ref,
-            store: args.store,
-            node_keypair,
-            lnd_connection,
-            lnd_invoice_client,
-            lnd_tracker,
-            scheduler,
+            ctx: CchContext {
+                config: args.config,
+                fiber_agent_ref,
+                store: args.store,
+                node_keypair,
+                lnd_connection,
+                lnd_invoice_client,
+                lnd_tracker,
+                scheduler,
+                currency: args.currency,
+            },
             task_tracker: args.tracker,
-            currency: args.currency,
             pending_receive_btc_creation_retries: HashSet::new(),
             active_receive_btc_creation_workers: HashSet::new(),
             active_receive_btc_requests: HashMap::new(),
@@ -537,14 +559,14 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
                     state.active_send_btc_requests.remove(&payment_hash);
                 }
 
-                let worker_state = state.clone();
+                let worker_ctx = state.ctx.clone();
                 state.active_send_btc_creation_workers.insert(payment_hash);
                 state
                     .active_send_btc_requests
                     .insert(payment_hash, send_btc.btc_pay_req.clone());
                 let myself = myself.clone();
                 state.task_tracker.spawn(async move {
-                    let result = worker_state.send_btc(send_btc).await;
+                    let result = worker_ctx.send_btc(send_btc).await;
                     let _ = myself.send_message(CchMessage::SendBTCWorkerCompleted {
                         payment_hash,
                         result,
@@ -624,13 +646,14 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
                 if port.is_closed() {
                     return Ok(());
                 }
-                let payment_hash = match CkbInvoice::from_str(&receive_btc.fiber_pay_req) {
-                    Ok(invoice) => *invoice.payment_hash(),
+                let invoice = match CkbInvoice::from_str(&receive_btc.fiber_pay_req) {
+                    Ok(invoice) => invoice,
                     Err(err) => {
                         let _ = port.send(Err(err.into()));
                         return Ok(());
                     }
                 };
+                let payment_hash = *invoice.payment_hash();
                 if state
                     .active_send_btc_creation_workers
                     .contains(&payment_hash)
@@ -698,7 +721,63 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
                     state.active_receive_btc_requests.remove(&payment_hash);
                 }
 
-                let worker_state = state.clone();
+                // Preserve idempotency for already-persisted orders without spawning a worker.
+                match state.get_order_or_none(&payment_hash) {
+                    Ok(Some(order)) => {
+                        let response = state
+                            .ensure_receive_btc_request_matches_order(
+                                &receive_btc.fiber_pay_req,
+                                &order,
+                            )
+                            .map(|()| order);
+                        let _ = port.send(response);
+                        return Ok(());
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let _ = port.send(Err(err));
+                        return Ok(());
+                    }
+                }
+
+                // For already-persisted creation intents, verify request identity and skip
+                // fresh-order invoice validation (the intent was validated on initial admission).
+                // For brand-new requests, run synchronous invoice validation before allocating
+                // per-request worker state or spawning a task.
+                match state.get_receive_btc_order_creation_or_none(&payment_hash) {
+                    Ok(Some(creation)) => {
+                        if let Err(err) = state.ensure_receive_btc_request_matches_creation(
+                            &receive_btc.fiber_pay_req,
+                            &creation,
+                        ) {
+                            let _ = port.send(Err(err));
+                            return Ok(());
+                        }
+                    }
+                    Ok(None) => {
+                        if let Err(err) = state
+                            .validate_receive_btc_invoice(&invoice, now_timestamp_as_millis_u64())
+                        {
+                            let _ = port.send(Err(err));
+                            return Ok(());
+                        }
+                    }
+                    Err(err) => {
+                        let _ = port.send(Err(err));
+                        return Ok(());
+                    }
+                }
+
+                if state.active_receive_btc_creation_workers.len()
+                    >= MAX_CONCURRENT_RECEIVE_BTC_CREATIONS
+                {
+                    let _ = port.send(Err(CchError::ReceiveBTCOrderCreationCapacityExceeded(
+                        MAX_CONCURRENT_RECEIVE_BTC_CREATIONS,
+                    )));
+                    return Ok(());
+                }
+
+                let worker_ctx = state.ctx.clone();
                 state
                     .active_receive_btc_creation_workers
                     .insert(payment_hash);
@@ -707,7 +786,7 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
                     .insert(payment_hash, receive_btc.fiber_pay_req.clone());
                 let myself = myself.clone();
                 state.task_tracker.spawn(async move {
-                    let result = worker_state.receive_btc(receive_btc).await;
+                    let result = worker_ctx.receive_btc(receive_btc).await;
                     let _ = myself.send_message(CchMessage::ReceiveBTCWorkerCompleted {
                         payment_hash,
                         result,
@@ -730,7 +809,7 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
                         .pending_receive_btc_creation_retries
                         .remove(&order.payment_hash);
                     // Schedule jobs for new order
-                    state.schedule_job_for_non_final_order(order);
+                    state.schedule_job_on_entering(order);
                     let actions = ActionDispatcher::on_starting(order);
                     append_actions(myself, order.payment_hash, actions)?;
                 } else if let Err(err) = &result {
@@ -982,10 +1061,10 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
                 if !state.active_send_btc_creation_workers.insert(payment_hash) {
                     return Ok(());
                 }
-                let worker_state = state.clone();
+                let worker_ctx = state.ctx.clone();
                 let myself = myself.clone();
                 state.task_tracker.spawn(async move {
-                    let result = worker_state
+                    let result = worker_ctx
                         .resume_send_btc_order_creation(payment_hash)
                         .await;
                     let _ = myself.send_message(
@@ -1202,7 +1281,9 @@ impl<S: CchOrderStore> CchState<S> {
 
         Ok(())
     }
+}
 
+impl<S: CchOrderStore> CchContext<S> {
     /// Get a CCH order by payment hash, returning None if not found.
     /// This handles the common pattern of checking for NotFound vs other errors.
     fn get_order_or_none(&self, payment_hash: &Hash256) -> Result<Option<CchOrder>, CchError> {
@@ -1258,13 +1339,19 @@ impl<S: CchOrderStore> CchState<S> {
         order.status = CchOrderStatus::Failed;
         order.failure_reason = Some(failure_reason.to_string());
         self.store.update_cch_order(order.clone());
-        let _ = self
-            .lnd_tracker
-            .send_message(LndTrackerMessage::StopTrackingPayment(payment_hash));
+        self.stop_order_tracking(&order);
         self.schedule_job_for_final_order(&order);
         tracing::info!("Expired order {:x}", payment_hash);
 
         Ok(ActionDispatcher::on_entering(&order))
+    }
+
+    fn stop_order_tracking(&self, order: &CchOrder) {
+        let msg = match &order.incoming_invoice {
+            CchInvoice::Lightning(_) => LndTrackerMessage::StopTracking(order.payment_hash),
+            CchInvoice::Fiber(_) => LndTrackerMessage::StopTrackingPayment(order.payment_hash),
+        };
+        let _ = self.lnd_tracker.send_message(msg);
     }
 
     fn schedule_job_for_non_final_order(&self, order: &CchOrder) {
@@ -1304,12 +1391,10 @@ impl<S: CchOrderStore> CchState<S> {
 
     fn schedule_job_on_entering(&self, order: &CchOrder) {
         if order.is_final() {
-            // A final order no longer needs its dedicated LND payment stream. This
-            // also covers terminal transitions triggered by the incoming invoice
-            // or another tracker before the per-payment stream completes.
-            let _ = self
-                .lnd_tracker
-                .send_message(LndTrackerMessage::StopTrackingPayment(order.payment_hash));
+            // A final order no longer needs its dedicated LND tracker stream or
+            // reservation. This covers terminal transitions triggered by either side
+            // before the LND stream itself completes.
+            self.stop_order_tracking(order);
             self.schedule_job_for_final_order(order);
         } else {
             self.schedule_job_for_non_final_order(order);
@@ -1816,33 +1901,11 @@ impl<S: CchOrderStore> CchState<S> {
         Ok(remaining_seconds)
     }
 
-    async fn receive_btc(&self, receive_btc: ReceiveBTC) -> Result<(CchOrder, bool), CchError> {
-        // `from_str` requires the invoice to carry a valid signature, so parsing
-        // here also guarantees the Fiber invoice is signed.
-        let invoice = CkbInvoice::from_str(&receive_btc.fiber_pay_req)?;
-
-        let payment_hash = *invoice.payment_hash();
-        if let Some(order) = self.get_order_or_none(&payment_hash)? {
-            self.ensure_receive_btc_request_matches_order(&receive_btc.fiber_pay_req, &order)?;
-            return Ok((order, false));
-        }
-        if let Some(creation) = self.get_receive_btc_order_creation_or_none(&payment_hash)? {
-            self.ensure_receive_btc_request_matches_creation(
-                &receive_btc.fiber_pay_req,
-                &creation,
-            )?;
-            return self
-                .complete_receive_btc_order_creation_with_tracking(creation, false)
-                .await
-                .map(|order| (order, true));
-        }
-        if self
-            .get_send_btc_order_creation_or_none(&payment_hash)?
-            .is_some()
-        {
-            return Err(CchError::ConflictingReceiveBTCRequest(payment_hash));
-        }
-
+    fn validate_receive_btc_invoice(
+        &self,
+        invoice: &CkbInvoice,
+        now_ms: u64,
+    ) -> Result<ValidatedReceiveBtcInvoice, CchError> {
         // Validate that the CKB invoice currency matches the configured network (#982)
         if invoice.currency != self.currency {
             return Err(CchError::CKBInvoiceNetworkMismatch {
@@ -1879,16 +1942,14 @@ impl<S: CchOrderStore> CchState<S> {
             return Err(CchError::CKBInvoiceFinalTlcExpiryDeltaTooLarge);
         }
 
-        let order_created_at_ms = now_timestamp_as_millis_u64();
-        let order_created_at = order_created_at_ms / 1000;
-        if invoice.data.timestamp > u128::from(order_created_at_ms) {
+        if invoice.data.timestamp > u128::from(now_ms) {
             return Err(CchError::CKBInvoiceCreationTimeInFuture {
                 invoice_created_at_ms: invoice.data.timestamp,
-                order_created_at_ms: u128::from(order_created_at_ms),
+                order_created_at_ms: u128::from(now_ms),
             });
         }
 
-        self.remaining_outgoing_invoice_expiry_seconds(&invoice, order_created_at)?;
+        self.remaining_outgoing_invoice_expiry_seconds(invoice, now_ms / 1000)?;
 
         // Verify wrapped_btc_type_script matches invoice UDT type script
         let wrapped_btc_type_script = self.resolve_wrapped_btc_type_script()?;
@@ -1912,44 +1973,91 @@ impl<S: CchOrderStore> CchState<S> {
             return Err(CchError::CKBInvoiceIncompatibleHashAlgorithm);
         }
 
-        // Do not create externally payable BTC-side state for an invoice Fiber cannot currently
-        // route. The actual payment is still attempted only after the hold invoice is accepted;
-        // this dry run is a side-effect-free snapshot that rejects already-invalid orders early.
-        let fee_budget_sats =
-            outgoing_fee_budget_from_fee_sats(fee_sats, self.config.max_outgoing_fee_percentage);
-        self.fiber_agent_ref
-            .call_payment_preflight(
-                receive_btc.fiber_pay_req.clone(),
-                (btc_final_cltv_millis / 2).min(MAX_PAYMENT_TLC_EXPIRY_LIMIT),
-                OutgoingFeeLimit {
-                    max_fee_amount: fee_budget_sats,
-                    max_fee_rate: outgoing_max_fee_rate(amount_sats, fee_budget_sats),
-                },
-            )
-            .await?;
-
-        // Preflight can take long enough for the absolute Fiber invoice expiry to move
-        // materially closer. Recheck before persisting the intent: no LND side effect has
-        // happened yet, so an invoice that became too short can still be rejected cleanly.
-        let refreshed_at = now_timestamp_as_millis_u64() / 1000;
-        self.remaining_outgoing_invoice_expiry_seconds(&invoice, refreshed_at)?;
-
-        // Reserve tracker capacity before persisting the intent. A capacity failure has no
-        // external side effect and must not leave an intent that blocks a later client retry.
-        self.reserve_lnd_invoice_tracking(payment_hash).await?;
-
-        let creation = CchReceiveBtcOrderCreation {
-            created_at: order_created_at,
-            order_expiry_delta_seconds: self.config.order_expiry_delta_seconds,
-            fiber_pay_req: receive_btc.fiber_pay_req,
-            payment_hash,
+        Ok(ValidatedReceiveBtcInvoice {
             amount_sats,
             fee_sats,
+            btc_final_cltv_millis,
             wrapped_btc_type_script,
-            btc_final_tlc_expiry_delta_blocks: self.config.btc_final_tlc_expiry_delta_blocks,
-            max_outgoing_fee_percentage: self.config.max_outgoing_fee_percentage,
-        };
+        })
+    }
+
+    async fn receive_btc(&self, receive_btc: ReceiveBTC) -> Result<(CchOrder, bool), CchError> {
+        // `from_str` requires the invoice to carry a valid signature, so parsing
+        // here also guarantees the Fiber invoice is signed.
+        let invoice = CkbInvoice::from_str(&receive_btc.fiber_pay_req)?;
+
+        let payment_hash = *invoice.payment_hash();
+        if let Some(order) = self.get_order_or_none(&payment_hash)? {
+            self.ensure_receive_btc_request_matches_order(&receive_btc.fiber_pay_req, &order)?;
+            return Ok((order, false));
+        }
+        if let Some(creation) = self.get_receive_btc_order_creation_or_none(&payment_hash)? {
+            self.ensure_receive_btc_request_matches_creation(
+                &receive_btc.fiber_pay_req,
+                &creation,
+            )?;
+            return self
+                .complete_receive_btc_order_creation_with_tracking(creation, false)
+                .await
+                .map(|order| (order, true));
+        }
+        if self
+            .get_send_btc_order_creation_or_none(&payment_hash)?
+            .is_some()
+        {
+            return Err(CchError::ConflictingReceiveBTCRequest(payment_hash));
+        }
+
+        let order_created_at_ms = now_timestamp_as_millis_u64();
+        let order_created_at = order_created_at_ms / 1000;
+        let ValidatedReceiveBtcInvoice {
+            amount_sats,
+            fee_sats,
+            btc_final_cltv_millis,
+            wrapped_btc_type_script,
+        } = self.validate_receive_btc_invoice(&invoice, order_created_at_ms)?;
+
+        // Reserve tracker capacity before running Fiber dry-run preflight or persisting the
+        // intent. A capacity failure has no external side effect, avoids wasting Fiber
+        // pathfinding work when the tracker is already full, and leaves no intent behind.
+        self.reserve_lnd_invoice_tracking(payment_hash).await?;
+
         let result = async {
+            // Do not create externally payable BTC-side state for an invoice Fiber cannot currently
+            // route. The actual payment is still attempted only after the hold invoice is accepted;
+            // this dry run is a side-effect-free snapshot that rejects already-invalid orders early.
+            let fee_budget_sats = outgoing_fee_budget_from_fee_sats(
+                fee_sats,
+                self.config.max_outgoing_fee_percentage,
+            );
+            self.fiber_agent_ref
+                .call_payment_preflight(
+                    receive_btc.fiber_pay_req.clone(),
+                    (btc_final_cltv_millis / 2).min(MAX_PAYMENT_TLC_EXPIRY_LIMIT),
+                    OutgoingFeeLimit {
+                        max_fee_amount: fee_budget_sats,
+                        max_fee_rate: outgoing_max_fee_rate(amount_sats, fee_budget_sats),
+                    },
+                )
+                .await?;
+
+            // Preflight can take long enough for the absolute Fiber invoice expiry to move
+            // materially closer. Recheck before persisting the intent: no LND side effect has
+            // happened yet, so an invoice that became too short can still be rejected cleanly.
+            let refreshed_at = now_timestamp_as_millis_u64() / 1000;
+            self.remaining_outgoing_invoice_expiry_seconds(&invoice, refreshed_at)?;
+
+            let creation = CchReceiveBtcOrderCreation {
+                created_at: order_created_at,
+                order_expiry_delta_seconds: self.config.order_expiry_delta_seconds,
+                fiber_pay_req: receive_btc.fiber_pay_req,
+                payment_hash,
+                amount_sats,
+                fee_sats,
+                wrapped_btc_type_script,
+                btc_final_tlc_expiry_delta_blocks: self.config.btc_final_tlc_expiry_delta_blocks,
+                max_outgoing_fee_percentage: self.config.max_outgoing_fee_percentage,
+            };
             self.store
                 .insert_receive_btc_order_creation(creation.clone())?;
             self.complete_receive_btc_order_creation(creation, true)
@@ -2408,7 +2516,9 @@ impl<S: CchOrderStore> CchState<S> {
             Ok(None)
         }
     }
+}
 
+impl<S: CchOrderStore> CchState<S> {
     fn reconcile_deferred_send_btc_invoice_status(
         &mut self,
         payment_hash: Hash256,

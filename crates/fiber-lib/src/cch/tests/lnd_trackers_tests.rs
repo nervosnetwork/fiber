@@ -7,7 +7,7 @@ use crate::cch::trackers::{
     CchTrackingEvent, InvoiceSource, InvoiceTrackingReservationResult, LndConnectionInfo,
     LndTrackerActor, LndTrackerArgs, LndTrackerMessage, LndTrackerState,
     PaymentTrackingReservationResult, MAX_TRACKED_INVOICES, MAX_TRACKED_PAYMENTS,
-    UNPAID_TRACKER_RESERVATION_TTL_SECS,
+    STALE_RECONCILE_PASS_BUDGET, UNPAID_TRACKER_RESERVATION_TTL_SECS,
 };
 use crate::invoice::CkbInvoiceStatus;
 use crate::now_timestamp_as_millis_u64;
@@ -339,6 +339,7 @@ async fn test_completion_decrements_counter() {
     actor_ref
         .cast(LndTrackerMessage::InvoiceTrackerCompleted {
             payment_hash,
+            tracker_id: 0,
             completed_successfully: true,
         })
         .expect("Failed to send completion");
@@ -408,6 +409,7 @@ async fn test_restored_invoices_above_global_limit_are_queued() {
     actor_ref
         .cast(LndTrackerMessage::InvoiceTrackerCompleted {
             payment_hash: completed_hash,
+            tracker_id: 1,
             completed_successfully: true,
         })
         .expect("Failed to send completion");
@@ -435,6 +437,7 @@ async fn test_failed_tracker_restarts() {
     actor_ref
         .cast(LndTrackerMessage::InvoiceTrackerCompleted {
             payment_hash,
+            tracker_id: 0,
             completed_successfully: false,
         })
         .expect("Failed to send completion");
@@ -497,6 +500,7 @@ async fn test_stopped_tracker_is_not_requeued_after_failure() {
     actor_ref
         .cast(LndTrackerMessage::InvoiceTrackerCompleted {
             payment_hash,
+            tracker_id: 0,
             completed_successfully: false,
         })
         .expect("Failed to send completion");
@@ -902,4 +906,272 @@ async fn test_payment_tracking_reservation_is_coupled_to_stop_not_ttl() {
         reserve_payment_tracking(&actor_ref, test_payment_hash(MAX_TRACKED_PAYMENTS as u8)).await,
         PaymentTrackingReservationResult::Reserved
     );
+}
+
+struct PreloadedLndTrackerActor;
+
+#[async_trait::async_trait]
+impl Actor for PreloadedLndTrackerActor {
+    type Msg = LndTrackerMessage;
+    type State = LndTrackerState;
+    type Arguments = LndTrackerState;
+
+    async fn pre_start(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        args: Self::Arguments,
+    ) -> Result<Self::State, ractor::ActorProcessingErr> {
+        Ok(args)
+    }
+
+    async fn handle(
+        &self,
+        myself: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        state: &mut Self::State,
+    ) -> Result<(), ractor::ActorProcessingErr> {
+        LndTrackerActor.handle(myself, message, state).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_stale_reconcile_pass_clamps_lookup_timeout_to_remaining_budget() {
+    let (args, _port) = create_test_args_with_port();
+    let mut state = LndTrackerState::new_for_test(args).await;
+
+    for value in 0..3u8 {
+        state.restore_invoice_tracking(test_payment_hash(value), false);
+    }
+
+    let now_secs = now_timestamp_as_millis_u64() / 1000;
+    let after_ttl = now_secs + UNPAID_TRACKER_RESERVATION_TTL_SECS + 1;
+
+    let started = tokio::time::Instant::now();
+    let evicted = state
+        .evict_stale_unpaid_invoice_tracker_with_lookup(after_ttl, |req| async move {
+            tokio::time::sleep(tokio::time::Duration::from_millis(190)).await;
+            let r_hash = match req.invoice_ref {
+                Some(invoicesrpc::lookup_invoice_msg::InvoiceRef::PaymentHash(bytes)) => bytes,
+                _ => Vec::new(),
+            };
+            Ok(Ok(lnrpc::Invoice {
+                r_hash,
+                state: lnrpc::invoice::InvoiceState::Open as i32,
+                ..Default::default()
+            }))
+        })
+        .await;
+    let elapsed = started.elapsed();
+
+    assert!(!evicted);
+    assert!(
+        elapsed <= STALE_RECONCILE_PASS_BUDGET,
+        "reconcile pass overran budget: elapsed={elapsed:?}, budget={STALE_RECONCILE_PASS_BUDGET:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_stale_reconcile_does_not_block_other_actor_messages() {
+    // Bind a TCP listener that accepts connections and never sends any HTTP/2 bytes,
+    // causing LND lookup_invoice_v2 RPCs to hang until their timeout expires.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind hanging tcp listener");
+    let addr = listener.local_addr().expect("listener local addr");
+    let listener_token = CancellationToken::new();
+    let listener_token_clone = listener_token.clone();
+    let _listener_task = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        loop {
+            tokio::select! {
+                _ = listener_token_clone.cancelled() => break,
+                accepted = listener.accept() => {
+                    if let Ok((stream, _)) = accepted {
+                        sockets.push(stream);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let port = Arc::new(OutputPort::default());
+    let tracker = TaskTracker::new();
+    let token = CancellationToken::new();
+    let args = LndTrackerArgs {
+        port,
+        lnd_connection: LndConnectionInfo::new(
+            format!("http://{addr}").parse().unwrap(),
+            None,
+            None,
+        ),
+        token: token.clone(),
+        tracker,
+    };
+
+    let mut state = LndTrackerState::new_for_test(args).await;
+    for value in 0..MAX_TRACKED_INVOICES {
+        state.restore_invoice_tracking(test_payment_hash(value as u8), false);
+    }
+    state.backdate_invoice_reservations(0);
+
+    let (actor_ref, _actor_handle) = Actor::spawn(None, PreloadedLndTrackerActor, state)
+        .await
+        .expect("spawn preloaded tracker actor");
+
+    // Fire multiple ReserveInvoiceTracking requests at full capacity to trigger background
+    // stale reconciliation against the hanging TCP listener.
+    let mut reserve_tasks = Vec::new();
+    for value in MAX_TRACKED_INVOICES..(MAX_TRACKED_INVOICES + 4) {
+        let actor = actor_ref.clone();
+        let hash = test_payment_hash(value as u8);
+        reserve_tasks.push(tokio::spawn(async move {
+            reserve_invoice_tracking(&actor, hash).await
+        }));
+    }
+
+    // Allow the actor to receive ReserveInvoiceTracking and spawn the background pass.
+    tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+
+    // Unrelated actor messages must be handled immediately without head-of-line blocking.
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        reserve_payment_tracking(&actor_ref, test_payment_hash(200)).await,
+        PaymentTrackingReservationResult::Reserved
+    );
+    actor_ref
+        .cast(LndTrackerMessage::MarkInvoiceAccepted(test_payment_hash(0)))
+        .expect("cast MarkInvoiceAccepted");
+    actor_ref
+        .cast(LndTrackerMessage::StopTracking(test_payment_hash(1)))
+        .expect("cast StopTracking");
+    let snapshot = get_state(&actor_ref).await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < tokio::time::Duration::from_millis(250),
+        "actor mailbox was blocked by stale reconciliation: elapsed={elapsed:?}"
+    );
+    assert_eq!(snapshot.accepted_invoices, 1);
+    assert_eq!(snapshot.tracked_invoices, MAX_TRACKED_INVOICES - 1);
+    assert_eq!(snapshot.reserved_payment_trackers, 1);
+
+    // Queued ReserveInvoiceTracking waiters must also complete promptly once the pass finishes.
+    let results = tokio::time::timeout(tokio::time::Duration::from_secs(2), async {
+        let mut out = Vec::new();
+        for task in reserve_tasks {
+            out.push(task.await.expect("reserve task join"));
+        }
+        out
+    })
+    .await
+    .expect("queued ReserveInvoiceTracking calls timed out");
+    assert_eq!(results.len(), 4);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|&&r| r == InvoiceTrackingReservationResult::Reserved)
+            .count(),
+        1
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|&&r| r == InvoiceTrackingReservationResult::CapacityExceeded)
+            .count(),
+        3
+    );
+
+    token.cancel();
+    listener_token.cancel();
+}
+
+#[tokio::test]
+async fn test_evicted_then_reentered_active_invoice_ignores_stale_completion() {
+    let client = MockLndInvoicesClient::default();
+    let (args, _port) = create_test_args_with_port();
+    let token = args.token.clone();
+    let mut state = LndTrackerState::new_for_test(args).await;
+    let (dummy_actor, _dummy_handle) = create_test_actor().await;
+
+    let payment_hash = test_payment_hash(42);
+    client.set_invoice_state(payment_hash, lnrpc::invoice::InvoiceState::Canceled);
+
+    // 1. Reserve and activate the invoice tracker -> obtains old_tracker_id & old_token.
+    state.restore_invoice_tracking(payment_hash, false);
+    LndTrackerActor
+        .handle(
+            dummy_actor.clone(),
+            LndTrackerMessage::TrackInvoice(payment_hash),
+            &mut state,
+        )
+        .await
+        .expect("activate first invoice tracker");
+    let (old_tracker_id, old_token) = state
+        .active_invoice_tracker_info(&payment_hash)
+        .expect("first tracker should be active");
+    assert!(!old_token.is_cancelled());
+
+    // 2. Evict the active tracker as stale + LND-confirmed Canceled.
+    let now_secs = now_timestamp_as_millis_u64() / 1000;
+    let after_ttl = now_secs + UNPAID_TRACKER_RESERVATION_TTL_SECS + 1;
+    assert!(evict_with_mock(&mut state, after_ttl, &client).await);
+    assert!(old_token.is_cancelled());
+    assert!(!state.has_invoice_tracker(&payment_hash));
+
+    // 3. Re-reserve and re-activate the same payment_hash with a new tracker_id.
+    state.restore_invoice_tracking(payment_hash, false);
+    LndTrackerActor
+        .handle(
+            dummy_actor.clone(),
+            LndTrackerMessage::TrackInvoice(payment_hash),
+            &mut state,
+        )
+        .await
+        .expect("activate second invoice tracker");
+    let (new_tracker_id, new_token) = state
+        .active_invoice_tracker_info(&payment_hash)
+        .expect("second tracker should be active");
+    assert_ne!(new_tracker_id, old_tracker_id);
+    assert!(!new_token.is_cancelled());
+
+    // 4. Deliver stale InvoiceTrackerCompleted messages for old_tracker_id (both success & failure).
+    for completed_successfully in [true, false] {
+        LndTrackerActor
+            .handle(
+                dummy_actor.clone(),
+                LndTrackerMessage::InvoiceTrackerCompleted {
+                    payment_hash,
+                    tracker_id: old_tracker_id,
+                    completed_successfully,
+                },
+                &mut state,
+            )
+            .await
+            .expect("handle stale completion");
+        let (current_id, current_token) = state
+            .active_invoice_tracker_info(&payment_hash)
+            .expect("new active tracker must remain intact after stale completion");
+        assert_eq!(current_id, new_tracker_id);
+        assert!(!current_token.is_cancelled());
+        assert!(!new_token.is_cancelled());
+    }
+
+    // 5. Delivering the current tracker_id completion cleans up the tracker normally.
+    LndTrackerActor
+        .handle(
+            dummy_actor,
+            LndTrackerMessage::InvoiceTrackerCompleted {
+                payment_hash,
+                tracker_id: new_tracker_id,
+                completed_successfully: true,
+            },
+            &mut state,
+        )
+        .await
+        .expect("handle current completion");
+    assert!(!state.has_invoice_tracker(&payment_hash));
+
+    token.cancel();
 }
