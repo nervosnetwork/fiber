@@ -452,6 +452,101 @@ fn shutdown_settlement_tracker_enforces_single_flight_and_releases_on_drop_or_pa
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn configure_listen_tcp_socket_sets_reuse_address_only_for_listen() {
+    use socket2::{Domain, Protocol as SocketProtocol, SockRef, Socket, Type};
+    use std::net::SocketAddr;
+    use std::os::unix::io::{FromRawFd, IntoRawFd};
+    use tentacle::service::{TcpSocket, TransformerContext};
+
+    let addr: SocketAddr = "127.0.0.1:8228".parse().expect("valid socket addr");
+
+    let listen_raw = Socket::new(Domain::IPV4, Type::STREAM, Some(SocketProtocol::TCP))
+        .expect("create listen socket")
+        .into_raw_fd();
+    // SAFETY: `listen_raw` is a newly created owned TCP socket fd.
+    let listen_socket = unsafe { TcpSocket::from_raw_fd(listen_raw) };
+    let listen_socket =
+        configure_listen_tcp_socket(listen_socket, TransformerContext::new_listen(addr))
+            .expect("configure listen socket");
+    assert!(
+        SockRef::from(&listen_socket)
+            .reuse_address()
+            .expect("read reuse_address"),
+        "listening sockets must enable SO_REUSEADDR on Unix"
+    );
+
+    let dial_raw = Socket::new(Domain::IPV4, Type::STREAM, Some(SocketProtocol::TCP))
+        .expect("create dial socket")
+        .into_raw_fd();
+    // SAFETY: `dial_raw` is a newly created owned TCP socket fd.
+    let dial_socket = unsafe { TcpSocket::from_raw_fd(dial_raw) };
+    let dial_socket = configure_listen_tcp_socket(dial_socket, TransformerContext::new_dial(addr))
+        .expect("configure dial socket");
+    assert!(
+        !SockRef::from(&dial_socket)
+            .reuse_address()
+            .expect("read reuse_address"),
+        "dial sockets must not enable SO_REUSEADDR"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tentacle_service_rebinds_port_with_time_wait_connection() {
+    use tentacle::error::TransportErrorKind;
+    use tokio::io::AsyncReadExt;
+
+    async fn create_time_wait_port() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral listener");
+        let addr = listener.local_addr().expect("listener local addr");
+        let (client_res, accept_res) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let mut client = client_res.expect("connect to listener");
+        let (server, _) = accept_res.expect("accept connection");
+
+        // Close the server side first (active close) so the kernel leaves the
+        // local (127.0.0.1:port, ...) socket entry in TIME_WAIT after the peer
+        // acknowledges the FIN.
+        drop(server);
+        let mut buf = [0u8; 1];
+        assert_eq!(client.read(&mut buf).await.expect("read EOF"), 0);
+        drop(client);
+        drop(listener);
+        addr.port()
+    }
+
+    for suffix in ["", "/ws"] {
+        let port = create_time_wait_port().await;
+        let listen_addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/{port}{suffix}")
+            .parse()
+            .expect("valid listen multiaddr");
+
+        // Confirm the unconfigured Tentacle 0.7.8 builder hits AddrInUse on the TIME_WAIT port.
+        let mut unconfigured = ServiceBuilder::<SecioKeyPair>::default().build(());
+        let err = unconfigured
+            .listen(listen_addr.clone())
+            .await
+            .expect_err("default tentacle builder without SO_REUSEADDR should hit AddrInUse");
+        assert!(
+            matches!(&err, TransportErrorKind::Io(io_err) if io_err.kind() == std::io::ErrorKind::AddrInUse),
+            "expected AddrInUse without reuse_address, got {err:?}"
+        );
+
+        // Confirm Fiber's configured builder immediately rebinds the same TIME_WAIT port.
+        let mut configured =
+            configure_tentacle_service_builder(ServiceBuilder::<SecioKeyPair>::default()).build(());
+        let bound = configured
+            .listen(listen_addr.clone())
+            .await
+            .expect("configured tentacle builder must rebind port with TIME_WAIT connection");
+        assert_eq!(bound, listen_addr);
+    }
+}
+
 /// Test-only state carried by `FiberActorState`.
 #[derive(Default)]
 pub(crate) struct TestState {
