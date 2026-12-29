@@ -1490,3 +1490,657 @@ async fn test_filter_update_does_not_start_passive_syncing_with_banned_peer() {
     assert!(context.sync_status(&healthy).is_passive_syncing());
     assert!(!context.sync_status(&banned).is_passive_syncing());
 }
+
+#[derive(Clone, Copy)]
+enum ScriptedCellLiveness {
+    Live,
+    Spent,
+    RpcError,
+}
+
+#[derive(Default)]
+struct ScriptedChainState {
+    txs: HashMap<ckb_types::H256, (ckb_types::core::TransactionView, fiber_types::Hash256)>,
+    default_liveness: HashMap<OutPoint, ScriptedCellLiveness>,
+    queued_liveness: HashMap<OutPoint, VecDeque<ScriptedCellLiveness>>,
+}
+
+#[derive(Clone, Default)]
+struct ScriptedLivenessChainClient {
+    state: Arc<std::sync::Mutex<ScriptedChainState>>,
+    live_cell_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ScriptedLivenessChainClient {
+    fn insert_channel(&self, ch: &ChannelTestContext, default: ScriptedCellLiveness) {
+        use ckb_types::prelude::Unpack;
+        let mut s = self.state.lock().expect("lock scripted chain state");
+        s.txs.insert(
+            ch.funding_tx.hash().unpack(),
+            (ch.funding_tx.clone(), fiber_types::Hash256::from([7u8; 32])),
+        );
+        s.default_liveness
+            .insert(ch.channel_outpoint().clone(), default);
+    }
+
+    fn set_default_liveness(&self, outpoint: &OutPoint, liveness: ScriptedCellLiveness) {
+        let mut s = self.state.lock().expect("lock scripted chain state");
+        s.queued_liveness.remove(outpoint);
+        s.default_liveness.insert(outpoint.clone(), liveness);
+    }
+
+    fn push_liveness(&self, outpoint: &OutPoint, liveness: ScriptedCellLiveness) {
+        self.state
+            .lock()
+            .expect("lock scripted chain state")
+            .queued_liveness
+            .entry(outpoint.clone())
+            .or_default()
+            .push_back(liveness);
+    }
+
+    fn reset_live_cell_calls(&self) {
+        self.live_cell_calls.store(0, Ordering::SeqCst);
+    }
+
+    fn live_cell_calls(&self) -> usize {
+        self.live_cell_calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::ckb::client::CkbChainClient for ScriptedLivenessChainClient {
+    async fn get_transaction(
+        &self,
+        hash: ckb_types::H256,
+    ) -> Result<crate::ckb::GetTxResponse, anyhow::Error> {
+        Ok(
+            match self
+                .state
+                .lock()
+                .expect("lock scripted chain state")
+                .txs
+                .get(&hash)
+                .cloned()
+            {
+                Some((tx, block_hash)) => crate::ckb::GetTxResponse {
+                    transaction: Some(tx),
+                    tx_status: ckb_types::core::tx_pool::TxStatus::Committed(
+                        1,
+                        block_hash.into(),
+                        0,
+                    ),
+                },
+                None => crate::ckb::GetTxResponse::default(),
+            },
+        )
+    }
+
+    async fn get_cells(
+        &self,
+        _: ckb_sdk::rpc::ckb_indexer::SearchKey,
+        _: ckb_sdk::rpc::ckb_indexer::Order,
+        _: u32,
+        _: Option<ckb_jsonrpc_types::JsonBytes>,
+    ) -> Result<ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Cell>, anyhow::Error>
+    {
+        Ok(ckb_sdk::rpc::ckb_indexer::Pagination {
+            objects: Vec::new(),
+            last_cursor: ckb_jsonrpc_types::JsonBytes::default(),
+        })
+    }
+
+    async fn get_transactions(
+        &self,
+        _: ckb_sdk::rpc::ckb_indexer::SearchKey,
+        _: ckb_sdk::rpc::ckb_indexer::Order,
+        _: u32,
+        _: Option<ckb_jsonrpc_types::JsonBytes>,
+    ) -> Result<ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Tx>, anyhow::Error>
+    {
+        Ok(ckb_sdk::rpc::ckb_indexer::Pagination {
+            objects: Vec::new(),
+            last_cursor: ckb_jsonrpc_types::JsonBytes::default(),
+        })
+    }
+
+    async fn get_block_timestamp(
+        &self,
+        _: fiber_types::Hash256,
+    ) -> Result<Option<u64>, anyhow::Error> {
+        Ok(Some(1_000))
+    }
+
+    async fn get_shutdown_tx(
+        &self,
+        _: ckb_types::packed::Script,
+    ) -> Result<Option<crate::ckb::client::GetShutdownTxResponse>, anyhow::Error> {
+        Ok(None)
+    }
+
+    async fn get_live_cell(
+        &self,
+        out_point: OutPoint,
+        with_data: bool,
+    ) -> Result<ckb_jsonrpc_types::CellWithStatus, anyhow::Error> {
+        use ckb_types::prelude::Unpack;
+        self.live_cell_calls.fetch_add(1, Ordering::SeqCst);
+        let mut s = self.state.lock().expect("lock scripted chain state");
+        let liveness = s
+            .queued_liveness
+            .get_mut(&out_point)
+            .and_then(VecDeque::pop_front)
+            .or_else(|| s.default_liveness.get(&out_point).copied())
+            .unwrap_or(ScriptedCellLiveness::Spent);
+        match liveness {
+            ScriptedCellLiveness::Live => {
+                let tx_hash = out_point.tx_hash().unpack();
+                let (tx, block_hash) = s
+                    .txs
+                    .get(&tx_hash)
+                    .ok_or_else(|| anyhow::anyhow!("missing funding transaction"))?;
+                let output_index: u32 = out_point.index().unpack();
+                let output = tx
+                    .outputs()
+                    .get(output_index as usize)
+                    .ok_or_else(|| anyhow::anyhow!("missing funding output"))?;
+                let data = if with_data {
+                    tx.outputs_data().get(output_index as usize).map(|data| {
+                        let content = data.raw_data();
+                        ckb_jsonrpc_types::CellData {
+                            hash: ckb_types::H256::from(ckb_hash::blake2b_256(&content)),
+                            content: ckb_jsonrpc_types::JsonBytes::from_vec(content.to_vec()),
+                        }
+                    })
+                } else {
+                    None
+                };
+                Ok(ckb_jsonrpc_types::CellWithStatus {
+                    cell: Some(ckb_jsonrpc_types::CellInfo {
+                        output: output.clone().into(),
+                        data,
+                    }),
+                    status: "live".to_owned(),
+                    block_hash: Some((*block_hash).into()),
+                })
+            }
+            ScriptedCellLiveness::Spent => Ok(ckb_jsonrpc_types::CellWithStatus {
+                cell: None,
+                status: "unknown".to_owned(),
+                block_hash: None,
+            }),
+            ScriptedCellLiveness::RpcError => {
+                Err(anyhow::anyhow!("injected transient get_live_cell error"))
+            }
+        }
+    }
+}
+
+struct QueryRespondingGossipActor {
+    violations: Arc<std::sync::Mutex<Vec<(Pubkey, GossipViolation)>>>,
+    query_calls: Arc<std::sync::atomic::AtomicUsize>,
+    announcements_by_outpoint: Arc<HashMap<OutPoint, ChannelAnnouncement>>,
+}
+
+#[async_trait::async_trait]
+impl Actor for QueryRespondingGossipActor {
+    type Msg = GossipActorMessage;
+    type State = ();
+    type Arguments = ();
+
+    async fn pre_start(&self, _: ActorRef<Self::Msg>, _: ()) -> Result<(), ActorProcessingErr> {
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        _: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        _: &mut (),
+    ) -> Result<(), ActorProcessingErr> {
+        match message {
+            GossipActorMessage::MaliciousPeerFound { peer, violation } => {
+                self.violations
+                    .lock()
+                    .expect("lock violations")
+                    .push((peer, violation));
+            }
+            GossipActorMessage::QueryBroadcastMessages(_, queries, reply) => {
+                if !queries.is_empty() {
+                    self.query_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                let mut messages = Vec::new();
+                let mut missing_queries = Vec::new();
+                for (index, query) in queries.iter().enumerate() {
+                    if let Some(ca) = self.announcements_by_outpoint.get(&query.channel_outpoint) {
+                        messages.push(BroadcastMessage::ChannelAnnouncement(ca.clone()));
+                    } else {
+                        missing_queries.push(index as u16);
+                    }
+                }
+                let _ = reply.send(Ok(QueryBroadcastMessagesResult {
+                    id: 0,
+                    messages,
+                    missing_queries,
+                }));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+async fn flush_store_actor(store_actor: &ActorRef<ExtendedGossipMessageStoreMessage>) {
+    let _ = ractor::call!(store_actor, |reply| {
+        ExtendedGossipMessageStoreMessage::SaveActiveSyncMessages(
+            gen_rand_fiber_public_key(),
+            Vec::new(),
+            reply,
+        )
+    })
+    .expect("store actor barrier rpc");
+}
+
+async fn flush_gossip_actor(gossip_actor: &ActorRef<GossipActorMessage>) {
+    let _ = ractor::call!(gossip_actor, |reply| {
+        GossipActorMessage::QueryBroadcastMessages(gen_rand_fiber_public_key(), Vec::new(), reply)
+    })
+    .expect("gossip actor barrier rpc");
+}
+
+#[tokio::test]
+async fn test_prune_recheck_complete_does_not_ban_honest_peer_or_double_verify_deferred_ca() {
+    use crate::ckb::tests::test_utils::{MockChainActor, MockChainState};
+
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let shared_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let (chain_actor, _chain_handle) =
+        Actor::spawn(None, MockChainActor::new(), (None, shared_state))
+            .await
+            .expect("spawn mock chain actor");
+    let chain_client = ScriptedLivenessChainClient::default();
+
+    let ch = ChannelTestContext::gen().await;
+    let op = ch.channel_outpoint().clone();
+    // 1st get_live_cell returns a transient RPC error; subsequent calls report the cell spent.
+    chain_client.insert_channel(&ch, ScriptedCellLiveness::Spent);
+    chain_client.push_liveness(&op, ScriptedCellLiveness::RpcError);
+
+    let violations = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let query_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (gossip_actor, _gossip_handle) = Actor::spawn(
+        None,
+        QueryRespondingGossipActor {
+            violations: Arc::clone(&violations),
+            query_calls: Arc::clone(&query_calls),
+            announcements_by_outpoint: Arc::new(HashMap::from([(
+                op.clone(),
+                ch.channel_announcement.clone(),
+            )])),
+        },
+        (),
+    )
+    .await
+    .expect("spawn gossip actor");
+
+    let (store_actor, _store_handle) = Actor::spawn(
+        None,
+        ExtendedGossipMessageStoreActor::new(),
+        (
+            Duration::from_secs(3_600),
+            true,
+            ChannelUpdateRateLimitConfig::default(),
+            store.clone(),
+            gossip_actor.clone(),
+            Arc::new(AtomicU64::new(0)),
+            chain_actor,
+            chain_client.clone(),
+        ),
+    )
+    .await
+    .expect("spawn store actor");
+
+    let honest_peer = gen_rand_fiber_public_key();
+    let cu = ch.create_channel_update_of_node1(
+        fiber_types::ChannelUpdateChannelFlags::empty(),
+        42,
+        42,
+        42,
+        Some(now_timestamp_as_millis_u64()),
+    );
+    store_actor
+        .send_message(ExtendedGossipMessageStoreMessage::SaveMessages(
+            honest_peer,
+            vec![
+                BroadcastMessage::ChannelAnnouncement(ch.channel_announcement.clone()),
+                BroadcastMessage::ChannelUpdate(cu),
+            ],
+        ))
+        .expect("send SaveMessages");
+    flush_store_actor(&store_actor).await;
+
+    // Tick 1: Pass 1 hits transient RpcError and defers CA. Pass 2 must NOT synchronously
+    // re-verify the deferred CA (which would see Spent without caching/dropping CU and ban peer).
+    chain_client.reset_live_cell_calls();
+    store_actor
+        .send_message(ExtendedGossipMessageStoreMessage::Tick)
+        .expect("send Tick 1");
+    flush_store_actor(&store_actor).await;
+    flush_gossip_actor(&gossip_actor).await;
+
+    assert_eq!(
+        chain_client.live_cell_calls(),
+        1,
+        "a single tick must issue at most 1 get_live_cell lookup per deferred ChannelAnnouncement"
+    );
+    assert!(
+        violations.lock().expect("lock violations").is_empty(),
+        "transient RPC error on a stale channel must not penalize an honest peer"
+    );
+    assert_eq!(
+        query_calls.load(Ordering::SeqCst),
+        0,
+        "buffered ChannelAnnouncement must suppress dependency queries for its ChannelUpdate"
+    );
+
+    // Tick 2: Pass 1 now observes the spent cell as StaleChannelAnnouncement, drops CA and its
+    // dependent CU cleanly, and still reports zero violations.
+    chain_client.reset_live_cell_calls();
+    store_actor
+        .send_message(ExtendedGossipMessageStoreMessage::Tick)
+        .expect("send Tick 2");
+    flush_store_actor(&store_actor).await;
+    flush_gossip_actor(&gossip_actor).await;
+
+    assert!(
+        violations.lock().expect("lock violations").is_empty(),
+        "settling a stale ChannelAnnouncement and its pending ChannelUpdate must not penalize peer"
+    );
+    assert!(store.get_latest_channel_announcement(&op).is_none());
+    assert!(store.get_latest_channel_update(&op, true).is_none());
+
+    // Tick 3: Both CA and CU have been dropped; no further CKB lookups or queries occur.
+    chain_client.reset_live_cell_calls();
+    store_actor
+        .send_message(ExtendedGossipMessageStoreMessage::Tick)
+        .expect("send Tick 3");
+    flush_store_actor(&store_actor).await;
+    flush_gossip_actor(&gossip_actor).await;
+
+    assert_eq!(chain_client.live_cell_calls(), 0);
+    assert_eq!(query_calls.load(Ordering::SeqCst), 0);
+    assert!(violations.lock().expect("lock violations").is_empty());
+}
+
+#[tokio::test]
+async fn test_prune_recheck_complete_persists_channel_update_when_ca_persists_in_pass1() {
+    use crate::ckb::tests::test_utils::{MockChainActor, MockChainState};
+
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let shared_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let (chain_actor, _chain_handle) =
+        Actor::spawn(None, MockChainActor::new(), (None, shared_state))
+            .await
+            .expect("spawn mock chain actor");
+    let chain_client = ScriptedLivenessChainClient::default();
+
+    let live_ch = ChannelTestContext::gen().await;
+    let deferred_ch = ChannelTestContext::gen().await;
+    let live_op = live_ch.channel_outpoint().clone();
+    let deferred_op = deferred_ch.channel_outpoint().clone();
+    chain_client.insert_channel(&live_ch, ScriptedCellLiveness::Live);
+    chain_client.insert_channel(&deferred_ch, ScriptedCellLiveness::RpcError);
+
+    let violations = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (gossip_actor, _gossip_handle) =
+        Actor::spawn(None, RecordingGossipActor, Arc::clone(&violations))
+            .await
+            .expect("spawn recording gossip actor");
+
+    let (store_actor, _store_handle) = Actor::spawn(
+        None,
+        ExtendedGossipMessageStoreActor::new(),
+        (
+            Duration::from_secs(3_600),
+            true,
+            ChannelUpdateRateLimitConfig::default(),
+            store.clone(),
+            gossip_actor.clone(),
+            Arc::new(AtomicU64::new(0)),
+            chain_actor,
+            chain_client.clone(),
+        ),
+    )
+    .await
+    .expect("spawn store actor");
+
+    let peer = gen_rand_fiber_public_key();
+    let now = now_timestamp_as_millis_u64();
+    let live_cu = live_ch.create_channel_update_of_node1(
+        fiber_types::ChannelUpdateChannelFlags::empty(),
+        42,
+        42,
+        42,
+        Some(now),
+    );
+    let deferred_cu = deferred_ch.create_channel_update_of_node1(
+        fiber_types::ChannelUpdateChannelFlags::empty(),
+        42,
+        42,
+        42,
+        Some(now),
+    );
+    store_actor
+        .send_message(ExtendedGossipMessageStoreMessage::SaveMessages(
+            peer,
+            vec![
+                BroadcastMessage::ChannelAnnouncement(live_ch.channel_announcement.clone()),
+                BroadcastMessage::ChannelUpdate(live_cu.clone()),
+                BroadcastMessage::ChannelAnnouncement(deferred_ch.channel_announcement.clone()),
+                BroadcastMessage::ChannelUpdate(deferred_cu),
+            ],
+        ))
+        .expect("send SaveMessages");
+    flush_store_actor(&store_actor).await;
+
+    // In a single tick, live_ch's CA persists in Pass 1 and its CU persists in Pass 2,
+    // while deferred_ch's CA is checked only once (total 2 live-cell lookups, not 3).
+    chain_client.reset_live_cell_calls();
+    store_actor
+        .send_message(ExtendedGossipMessageStoreMessage::Tick)
+        .expect("send Tick");
+    flush_store_actor(&store_actor).await;
+    flush_gossip_actor(&gossip_actor).await;
+
+    assert_eq!(chain_client.live_cell_calls(), 2);
+    assert!(store.get_latest_channel_announcement(&live_op).is_some());
+    assert_eq!(
+        store.get_latest_channel_update(&live_op, true),
+        Some(live_cu)
+    );
+    assert!(store
+        .get_latest_channel_announcement(&deferred_op)
+        .is_none());
+    assert!(store
+        .get_latest_channel_update(&deferred_op, true)
+        .is_none());
+    assert!(violations.lock().expect("lock violations").is_empty());
+}
+
+#[tokio::test]
+async fn test_spawn_query_tasks_skips_channel_updates_with_buffered_announcement() {
+    use crate::ckb::tests::test_utils::{MockChainActor, MockChainState};
+
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let shared_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let (chain_actor, _chain_handle) =
+        Actor::spawn(None, MockChainActor::new(), (None, shared_state))
+            .await
+            .expect("spawn mock chain actor");
+    let chain_client = ScriptedLivenessChainClient::default();
+
+    let ch1 = ChannelTestContext::gen().await;
+    let ch2 = ChannelTestContext::gen().await;
+    let ch3 = ChannelTestContext::gen().await;
+    let op1 = ch1.channel_outpoint().clone();
+    let op2 = ch2.channel_outpoint().clone();
+    let op3 = ch3.channel_outpoint().clone();
+    chain_client.insert_channel(&ch1, ScriptedCellLiveness::RpcError);
+    chain_client.insert_channel(&ch2, ScriptedCellLiveness::RpcError);
+    chain_client.insert_channel(&ch3, ScriptedCellLiveness::Live);
+
+    let violations = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let query_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (gossip_actor, _gossip_handle) = Actor::spawn(
+        None,
+        QueryRespondingGossipActor {
+            violations: Arc::clone(&violations),
+            query_calls: Arc::clone(&query_calls),
+            announcements_by_outpoint: Arc::new(HashMap::from([
+                (op1.clone(), ch1.channel_announcement.clone()),
+                (op2.clone(), ch2.channel_announcement.clone()),
+                (op3.clone(), ch3.channel_announcement.clone()),
+            ])),
+        },
+        (),
+    )
+    .await
+    .expect("spawn gossip actor");
+
+    let (store_actor, _store_handle) = Actor::spawn(
+        None,
+        ExtendedGossipMessageStoreActor::new(),
+        (
+            Duration::from_secs(3_600),
+            true,
+            // Use production default burst (10) so repeated re-submission would exhaust it.
+            ChannelUpdateRateLimitConfig::default(),
+            store.clone(),
+            gossip_actor.clone(),
+            Arc::new(AtomicU64::new(0)),
+            chain_actor,
+            chain_client.clone(),
+        ),
+    )
+    .await
+    .expect("spawn store actor");
+
+    let honest_peer = gen_rand_fiber_public_key();
+    let now = now_timestamp_as_millis_u64();
+    let cu1_n1 = ch1.create_channel_update_of_node1(
+        fiber_types::ChannelUpdateChannelFlags::empty(),
+        42,
+        42,
+        42,
+        Some(now),
+    );
+    let cu1_n2 = ch1.create_channel_update_of_node2(
+        fiber_types::ChannelUpdateChannelFlags::empty(),
+        42,
+        42,
+        42,
+        Some(now),
+    );
+    let cu2_n1 = ch2.create_channel_update_of_node1(
+        fiber_types::ChannelUpdateChannelFlags::empty(),
+        42,
+        42,
+        42,
+        Some(now),
+    );
+    let cu2_n2 = ch2.create_channel_update_of_node2(
+        fiber_types::ChannelUpdateChannelFlags::empty(),
+        42,
+        42,
+        42,
+        Some(now),
+    );
+
+    store_actor
+        .send_message(ExtendedGossipMessageStoreMessage::SaveMessages(
+            honest_peer,
+            vec![
+                BroadcastMessage::ChannelAnnouncement(ch1.channel_announcement.clone()),
+                BroadcastMessage::ChannelUpdate(cu1_n1.clone()),
+                BroadcastMessage::ChannelUpdate(cu1_n2.clone()),
+                BroadcastMessage::ChannelAnnouncement(ch2.channel_announcement.clone()),
+                BroadcastMessage::ChannelUpdate(cu2_n1.clone()),
+                BroadcastMessage::ChannelUpdate(cu2_n2.clone()),
+            ],
+        ))
+        .expect("send SaveMessages");
+    flush_store_actor(&store_actor).await;
+
+    // Run 12 ticks (> DEFAULT_GOSSIP_CHANNEL_UPDATE_BURST = 10) during a simulated CKB RPC outage.
+    for tick in 0..12 {
+        chain_client.reset_live_cell_calls();
+        store_actor
+            .send_message(ExtendedGossipMessageStoreMessage::Tick)
+            .expect("send Tick");
+        flush_store_actor(&store_actor).await;
+        flush_gossip_actor(&gossip_actor).await;
+        assert_eq!(
+            chain_client.live_cell_calls(),
+            2,
+            "tick {tick}: expected exactly 1 live-cell check per deferred channel"
+        );
+    }
+    assert_eq!(
+        query_calls.load(Ordering::SeqCst),
+        0,
+        "spawn_query_tasks must not query peers when ChannelAnnouncement is already buffered"
+    );
+    assert!(
+        violations.lock().expect("lock violations").is_empty(),
+        "deferred ChannelAnnouncements must not exhaust ChannelUpdateLimiter or penalize peer"
+    );
+
+    // Restore CKB RPC; one maintenance tick must persist both CAs and all 4 pending CUs.
+    chain_client.set_default_liveness(&op1, ScriptedCellLiveness::Live);
+    chain_client.set_default_liveness(&op2, ScriptedCellLiveness::Live);
+    store_actor
+        .send_message(ExtendedGossipMessageStoreMessage::Tick)
+        .expect("send recovery Tick");
+    flush_store_actor(&store_actor).await;
+    flush_gossip_actor(&gossip_actor).await;
+
+    assert!(store.get_latest_channel_announcement(&op1).is_some());
+    assert!(store.get_latest_channel_announcement(&op2).is_some());
+    assert_eq!(store.get_latest_channel_update(&op1, true), Some(cu1_n1));
+    assert_eq!(store.get_latest_channel_update(&op1, false), Some(cu1_n2));
+    assert_eq!(store.get_latest_channel_update(&op2, true), Some(cu2_n1));
+    assert_eq!(store.get_latest_channel_update(&op2, false), Some(cu2_n2));
+    assert!(violations.lock().expect("lock violations").is_empty());
+
+    // Conversely, an orphan ChannelUpdate whose CA is genuinely missing must still trigger a query.
+    let orphan_cu = ch3.create_channel_update_of_node1(
+        fiber_types::ChannelUpdateChannelFlags::empty(),
+        42,
+        42,
+        42,
+        Some(now),
+    );
+    store_actor
+        .send_message(ExtendedGossipMessageStoreMessage::SaveMessages(
+            honest_peer,
+            vec![BroadcastMessage::ChannelUpdate(orphan_cu.clone())],
+        ))
+        .expect("send orphan CU");
+    flush_store_actor(&store_actor).await;
+    store_actor
+        .send_message(ExtendedGossipMessageStoreMessage::Tick)
+        .expect("send orphan Tick");
+    crate::wait_until_async_timeout(|| async { query_calls.load(Ordering::SeqCst) == 1 }).await;
+    // Allow the query task's returned SaveMessages([CA3, orphan_cu]) to reach the store actor,
+    // then tick once to verify and persist both.
+    crate::wait_until_async_timeout(|| async {
+        store_actor
+            .send_message(ExtendedGossipMessageStoreMessage::Tick)
+            .expect("send persist Tick");
+        flush_store_actor(&store_actor).await;
+        store.get_latest_channel_update(&op3, true) == Some(orphan_cu.clone())
+    })
+    .await;
+    assert!(store.get_latest_channel_announcement(&op3).is_some());
+    assert!(violations.lock().expect("lock violations").is_empty());
+}
