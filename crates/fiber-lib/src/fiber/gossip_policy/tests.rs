@@ -2,7 +2,7 @@ use super::*;
 
 impl ChannelUpdateLimiter {
     pub(crate) fn tracked_keys(&self) -> usize {
-        self.buckets.len()
+        self.total_entries
     }
 }
 

@@ -2144,3 +2144,118 @@ async fn test_spawn_query_tasks_skips_channel_updates_with_buffered_announcement
     assert!(store.get_latest_channel_announcement(&op3).is_some());
     assert!(violations.lock().expect("lock violations").is_empty());
 }
+
+#[tokio::test]
+async fn test_active_sync_allows_many_distinct_channels_while_limiting_same_channel_flood() {
+    use crate::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
+    use crate::fiber::types::ChannelUpdateChannelFlags;
+    use crate::tests::gen_utils::ChannelTestContext;
+
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let shared_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let (chain_actor, _chain_handle) =
+        Actor::spawn(None, MockChainActor::new(), (None, shared_state.clone()))
+            .await
+            .expect("spawn mock chain actor");
+    let (gossip_actor, _gossip_handle) = Actor::spawn(None, NoopGossipActor, ())
+        .await
+        .expect("spawn noop gossip actor");
+    let mut state = ExtendedGossipMessageStoreState::new(
+        false,
+        ChannelUpdateRateLimitConfig {
+            interval_ms: 60_000,
+            burst: 2,
+        },
+        store.clone(),
+        gossip_actor,
+        Arc::new(AtomicU64::new(0)),
+        chain_actor,
+        MockCkbChainClient::new(shared_state),
+    );
+    state.channel_update_limiter = ChannelUpdateLimiter::with_limits(
+        ChannelUpdateRateLimitConfig {
+            interval_ms: 60_000,
+            burst: 2,
+        },
+        10,
+        2,
+    );
+
+    // `new_channel_update_unsigned` clears bit 0 for node1 updates, so step by 2ms to ensure
+    // strictly increasing timestamps and a deterministic `expected_cursor`.
+    let now = now_timestamp_as_millis_u64() & !1u64;
+    let ch1 = ChannelTestContext::gen().await;
+    let ch2 = ChannelTestContext::gen().await;
+    let ch3 = ChannelTestContext::gen().await;
+    for ch in [&ch1, &ch2, &ch3] {
+        store.save_channel_announcement(now, ch.channel_announcement.clone());
+    }
+
+    let cu1 = ch1.create_channel_update_of_node1(
+        ChannelUpdateChannelFlags::empty(),
+        42,
+        42,
+        42,
+        Some(now + 2),
+    );
+    let cu2 = ch2.create_channel_update_of_node1(
+        ChannelUpdateChannelFlags::empty(),
+        42,
+        42,
+        42,
+        Some(now + 4),
+    );
+    let cu3 = ch3.create_channel_update_of_node1(
+        ChannelUpdateChannelFlags::empty(),
+        42,
+        42,
+        42,
+        Some(now + 6),
+    );
+    let expected_cursor = cu3.cursor();
+    let peer = gen_rand_fiber_public_key();
+
+    // 3 distinct channels (> max_entries_per_peer = 2) succeed without stalling active sync.
+    let res = state
+        .save_active_sync_messages(
+            &peer,
+            vec![
+                BroadcastMessage::ChannelUpdate(cu1),
+                BroadcastMessage::ChannelUpdate(cu2),
+                BroadcastMessage::ChannelUpdate(cu3),
+            ],
+        )
+        .await;
+    assert!(matches!(
+        res,
+        ActiveSyncSaveMessagesResult::Validated(cursor) if cursor == expected_cursor
+    ));
+    assert_eq!(state.channel_update_limiter.tracked_keys(), 2);
+
+    // Repeated updates for the SAME channel direction in active sync are still rate-limited
+    // once burst (2) is exceeded.
+    let flood1 = ch3.create_channel_update_of_node1(
+        ChannelUpdateChannelFlags::empty(),
+        43,
+        42,
+        42,
+        Some(now + 8),
+    );
+    let flood2 = ch3.create_channel_update_of_node1(
+        ChannelUpdateChannelFlags::empty(),
+        44,
+        42,
+        42,
+        Some(now + 10),
+    );
+    let res = state
+        .save_active_sync_messages(
+            &peer,
+            vec![
+                BroadcastMessage::ChannelUpdate(flood1),
+                BroadcastMessage::ChannelUpdate(flood2),
+            ],
+        )
+        .await;
+    assert!(matches!(res, ActiveSyncSaveMessagesResult::Pending));
+}
