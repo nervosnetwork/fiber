@@ -494,7 +494,14 @@ pub(crate) fn classify_settlement_transition(
             if output0_udt_amount != new_amount {
                 return Err("successor output[0] UDT amount mismatch");
             }
-            if !is_party_settlement && output0.capacity() != input_output.capacity() {
+            // Deployed commitment-lock only enforces exact capacity preservation on HTLC
+            // unlocks while `new_amount > 0`; at `new_amount == 0` an on-chain tx may pay
+            // miner fees from the commitment cell's excess CKB while still emitting a valid
+            // 0-UDT successor cell holding the unsettled party's reserved CKB.
+            if !is_party_settlement
+                && new_amount > 0
+                && output0.capacity() != input_output.capacity()
+            {
                 return Err("successor output[0] UDT capacity mismatch");
             }
         } else {
