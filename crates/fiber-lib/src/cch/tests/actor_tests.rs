@@ -5903,11 +5903,11 @@ async fn test_receive_btc_invalid_invoice_and_concurrency_burst_rejected_before_
     assert!(
         matches!(
             overflow_result,
-            Err(CchError::ReceiveBTCOrderCreationCapacityExceeded(
-                MAX_CONCURRENT_RECEIVE_BTC_CREATIONS
+            Err(CchError::LndInvoiceTrackerCapacityExceeded(
+                MAX_TRACKED_INVOICES
             ))
         ),
-        "expected ReceiveBTCOrderCreationCapacityExceeded, got {:?}",
+        "expected LndInvoiceTrackerCapacityExceeded, got {:?}",
         overflow_result
     );
     assert!(

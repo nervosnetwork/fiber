@@ -1020,22 +1020,26 @@ async fn test_stale_reconcile_does_not_block_other_actor_messages() {
         .await
         .expect("spawn preloaded tracker actor");
 
-    // Fire multiple ReserveInvoiceTracking requests at full capacity to trigger background
-    // stale reconciliation against the hanging TCP listener.
-    let mut reserve_tasks = Vec::new();
-    for value in MAX_TRACKED_INVOICES..(MAX_TRACKED_INVOICES + 4) {
-        let actor = actor_ref.clone();
-        let hash = test_payment_hash(value as u8);
-        reserve_tasks.push(tokio::spawn(async move {
-            reserve_invoice_tracking(&actor, hash).await
-        }));
-    }
+    // Trigger background stale reconciliation at full capacity against the hanging TCP listener.
+    let first_actor = actor_ref.clone();
+    let first_hash = test_payment_hash(MAX_TRACKED_INVOICES as u8);
+    let first_reserve_task =
+        tokio::spawn(async move { reserve_invoice_tracking(&first_actor, first_hash).await });
 
     // Allow the actor to receive ReserveInvoiceTracking and spawn the background pass.
     tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
 
-    // Unrelated actor messages must be handled immediately without head-of-line blocking.
+    // A concurrent 2nd ReserveInvoiceTracking during the pass immediately gets CapacityExceeded
+    // without waiting, and unrelated actor messages are handled without head-of-line blocking.
     let started = tokio::time::Instant::now();
+    assert_eq!(
+        reserve_invoice_tracking(
+            &actor_ref,
+            test_payment_hash((MAX_TRACKED_INVOICES + 1) as u8)
+        )
+        .await,
+        InvoiceTrackingReservationResult::CapacityExceeded
+    );
     assert_eq!(
         reserve_payment_tracking(&actor_ref, test_payment_hash(200)).await,
         PaymentTrackingReservationResult::Reserved
@@ -1057,31 +1061,13 @@ async fn test_stale_reconcile_does_not_block_other_actor_messages() {
     assert_eq!(snapshot.tracked_invoices, MAX_TRACKED_INVOICES - 1);
     assert_eq!(snapshot.reserved_payment_trackers, 1);
 
-    // Queued ReserveInvoiceTracking waiters must also complete promptly once the pass finishes.
-    let results = tokio::time::timeout(tokio::time::Duration::from_secs(2), async {
-        let mut out = Vec::new();
-        for task in reserve_tasks {
-            out.push(task.await.expect("reserve task join"));
-        }
-        out
-    })
-    .await
-    .expect("queued ReserveInvoiceTracking calls timed out");
-    assert_eq!(results.len(), 4);
-    assert_eq!(
-        results
-            .iter()
-            .filter(|&&r| r == InvoiceTrackingReservationResult::Reserved)
-            .count(),
-        1
-    );
-    assert_eq!(
-        results
-            .iter()
-            .filter(|&&r| r == InvoiceTrackingReservationResult::CapacityExceeded)
-            .count(),
-        3
-    );
+    // The 1st ReserveInvoiceTracking waiter resolves promptly once the background pass finishes.
+    let first_result =
+        tokio::time::timeout(tokio::time::Duration::from_secs(2), first_reserve_task)
+            .await
+            .expect("first ReserveInvoiceTracking call timed out")
+            .expect("first reserve task join");
+    assert_eq!(first_result, InvoiceTrackingReservationResult::Reserved);
 
     token.cancel();
     listener_token.cancel();

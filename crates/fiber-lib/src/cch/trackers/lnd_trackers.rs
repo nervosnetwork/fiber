@@ -62,8 +62,6 @@ const MAX_STALE_RECONCILE_LOOKUPS_PER_PASS: usize = 3;
 const STALE_RECONCILE_LOOKUP_TIMEOUT: Duration = Duration::from_millis(200);
 /// Overall time budget for one capacity-reconciliation pass (well below the 1s RPC deadline).
 pub(crate) const STALE_RECONCILE_PASS_BUDGET: Duration = Duration::from_millis(500);
-/// Maximum number of invoice reservation requests queued while a stale-reconciliation pass runs.
-const MAX_PENDING_INVOICE_RESERVATIONS: usize = MAX_TRACKED_INVOICES;
 pub(crate) const LND_NO_INVOICES_CREATED_ERROR: &str = "there are no existing invoices";
 
 pub(crate) fn is_lnd_invoice_not_found(status: &tonic::Status) -> bool {
@@ -260,11 +258,8 @@ pub struct LndTrackerState {
     live_invoice_creators: HashSet<Hash256>,
     /// Rotating cursor for bounded stale-invoice reconciliation passes.
     reconcile_cursor: usize,
-    /// Whether a background stale-invoice reconciliation pass is currently in flight.
-    stale_reconcile_in_flight: bool,
-    /// Bounded queue of reservation requests waiting for the in-flight reconciliation pass.
-    pending_invoice_reservations:
-        VecDeque<(Hash256, RpcReplyPort<InvoiceTrackingReservationResult>)>,
+    /// Single-flight stale-invoice reconciliation waiter; `Some` iff a pass is currently in flight.
+    pending_stale_reconcile: Option<(Hash256, RpcReplyPort<InvoiceTrackingReservationResult>)>,
     next_invoice_tracker_id: u64,
     /// Invoices requested again while their previous tracker is stopping.
     restart_stopping_invoices: HashSet<Hash256>,
@@ -373,8 +368,7 @@ impl Actor for LndTrackerActor {
             accepted_invoices: HashSet::new(),
             live_invoice_creators: HashSet::new(),
             reconcile_cursor: 0,
-            stale_reconcile_in_flight: false,
-            pending_invoice_reservations: VecDeque::new(),
+            pending_stale_reconcile: None,
             next_invoice_tracker_id: 0,
             restart_stopping_invoices: HashSet::new(),
             subscribe_attempts: Arc::new(Semaphore::new(MAX_CONCURRENT_SUBSCRIBE_ATTEMPTS)),
@@ -400,19 +394,13 @@ impl Actor for LndTrackerActor {
                 } else if state.invoice_trackers.len() < MAX_TRACKED_INVOICES {
                     state.insert_invoice_reservation(payment_hash, now_secs);
                     let _ = reply_port.send(InvoiceTrackingReservationResult::Reserved);
-                } else if state.pending_invoice_reservations.len()
-                    >= MAX_PENDING_INVOICE_RESERVATIONS
-                {
-                    let _ = reply_port.send(InvoiceTrackingReservationResult::CapacityExceeded);
-                } else if state.stale_reconcile_in_flight {
-                    state
-                        .pending_invoice_reservations
-                        .push_back((payment_hash, reply_port));
-                } else if let Some((batch, start)) = state.stale_reconcile_candidates(now_secs) {
-                    state
-                        .pending_invoice_reservations
-                        .push_back((payment_hash, reply_port));
-                    state.spawn_stale_reconcile_pass(myself, batch, start);
+                } else if state.pending_stale_reconcile.is_none() {
+                    if let Some((batch, start)) = state.stale_reconcile_candidates(now_secs) {
+                        state.pending_stale_reconcile = Some((payment_hash, reply_port));
+                        state.spawn_stale_reconcile_pass(myself, batch, start);
+                    } else {
+                        let _ = reply_port.send(InvoiceTrackingReservationResult::CapacityExceeded);
+                    }
                 } else {
                     let _ = reply_port.send(InvoiceTrackingReservationResult::CapacityExceeded);
                 }
@@ -543,12 +531,14 @@ impl Actor for LndTrackerActor {
                 Ok(())
             }
             LndTrackerMessage::StaleReconcileCompleted(result) => {
-                state.stale_reconcile_in_flight = false;
+                let pending = state.pending_stale_reconcile.take();
                 if state.apply_stale_reconcile_result(result) {
                     // Drain any queued restored invoice into the newly freed active slot.
                     state.process_invoice_queue(myself).await?;
                 }
-                state.resolve_pending_invoice_reservations();
+                if let Some((payment_hash, reply_port)) = pending {
+                    state.resolve_pending_invoice_reservation(payment_hash, reply_port);
+                }
                 Ok(())
             }
 
@@ -654,7 +644,6 @@ impl LndTrackerState {
         candidates: Vec<(Hash256, u64)>,
         start: usize,
     ) {
-        self.stale_reconcile_in_flight = true;
         let client = self.invoices_client.clone();
         let token = self.token.clone();
         self.tracker.spawn(async move {
@@ -733,27 +722,29 @@ impl LndTrackerState {
         evicted
     }
 
-    fn resolve_pending_invoice_reservations(&mut self) {
-        let now_secs = now_timestamp_as_millis_u64() / 1000;
-        while let Some((payment_hash, reply_port)) = self.pending_invoice_reservations.pop_front() {
-            if reply_port.is_closed() {
-                continue;
+    fn resolve_pending_invoice_reservation(
+        &mut self,
+        payment_hash: Hash256,
+        reply_port: RpcReplyPort<InvoiceTrackingReservationResult>,
+    ) {
+        if reply_port.is_closed() {
+            return;
+        }
+        if self.invoice_trackers.contains_key(&payment_hash) {
+            let _ = reply_port.send(InvoiceTrackingReservationResult::AlreadyTracked);
+        } else if self.invoice_trackers.len() < MAX_TRACKED_INVOICES {
+            let now_secs = now_timestamp_as_millis_u64() / 1000;
+            self.insert_invoice_reservation(payment_hash, now_secs);
+            if reply_port
+                .send(InvoiceTrackingReservationResult::Reserved)
+                .is_err()
+            {
+                self.invoice_trackers.remove(&payment_hash);
+                self.invoice_reserved_at.remove(&payment_hash);
+                self.live_invoice_creators.remove(&payment_hash);
             }
-            if self.invoice_trackers.contains_key(&payment_hash) {
-                let _ = reply_port.send(InvoiceTrackingReservationResult::AlreadyTracked);
-            } else if self.invoice_trackers.len() < MAX_TRACKED_INVOICES {
-                self.insert_invoice_reservation(payment_hash, now_secs);
-                if reply_port
-                    .send(InvoiceTrackingReservationResult::Reserved)
-                    .is_err()
-                {
-                    self.invoice_trackers.remove(&payment_hash);
-                    self.invoice_reserved_at.remove(&payment_hash);
-                    self.live_invoice_creators.remove(&payment_hash);
-                }
-            } else {
-                let _ = reply_port.send(InvoiceTrackingReservationResult::CapacityExceeded);
-            }
+        } else {
+            let _ = reply_port.send(InvoiceTrackingReservationResult::CapacityExceeded);
         }
     }
 
@@ -1034,8 +1025,7 @@ impl LndTrackerState {
             accepted_invoices: HashSet::new(),
             live_invoice_creators: HashSet::new(),
             reconcile_cursor: 0,
-            stale_reconcile_in_flight: false,
-            pending_invoice_reservations: VecDeque::new(),
+            pending_stale_reconcile: None,
             next_invoice_tracker_id: 0,
             restart_stopping_invoices: HashSet::new(),
             subscribe_attempts: Arc::new(Semaphore::new(MAX_CONCURRENT_SUBSCRIBE_ATTEMPTS)),
