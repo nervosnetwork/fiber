@@ -1,8 +1,5 @@
-use std::{
-    collections::{hash_map::Entry, HashMap, HashSet},
-    sync::Arc,
-    time::Duration,
-};
+use fiber_types::collections::{HashMap, HashSet};
+use std::{collections::hash_map::Entry, sync::Arc, time::Duration};
 
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
 use tokio::task::AbortHandle;
@@ -309,8 +306,8 @@ impl LspServiceState {
             .store
             .namespaced(NodeNamespace::hosted_tenant(tenant.tenant_id.as_str()));
         let tenant_active = self.supervisor.is_active(&tenant.tenant_id);
-        let mut pending_ids = HashSet::new();
-        let mut seen_opening_ids = HashSet::new();
+        let mut pending_ids = HashSet::default();
+        let mut seen_opening_ids = HashSet::default();
 
         for opening in tenant_store.list_tenant_channel_openings() {
             let temp_id = opening
@@ -811,17 +808,17 @@ impl Actor for LspService {
             watchtower_store: args.watchtower_store,
             #[cfg(feature = "watchtower")]
             signing_events: args.signing_events,
-            ready_tenants: HashMap::new(),
+            ready_tenants: HashMap::default(),
             token_epochs,
-            reconciling_deliveries: HashMap::new(),
-            scheduled_delivery_retries: HashMap::new(),
-            delivery_retry_attempts: HashMap::new(),
+            reconciling_deliveries: HashMap::default(),
+            scheduled_delivery_retries: HashMap::default(),
+            delivery_retry_attempts: HashMap::default(),
             #[cfg(feature = "watchtower")]
-            pending_unwatched_by_tenant: HashMap::new(),
+            pending_unwatched_by_tenant: HashMap::default(),
             #[cfg(feature = "watchtower")]
             pending_unwatched_total: 0,
             #[cfg(feature = "watchtower")]
-            in_flight_quota_reservations: HashMap::new(),
+            in_flight_quota_reservations: HashMap::default(),
             #[cfg(feature = "watchtower")]
             next_quota_reservation_id: 1,
         };

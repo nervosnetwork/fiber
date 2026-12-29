@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use fiber_types::collections::HashSet;
 
 use ckb_types::packed::Script;
 use serde::{Deserialize, Serialize};

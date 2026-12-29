@@ -1028,7 +1028,7 @@ fn load_wallet_files(
     let state = if session_file.exists() {
         let persisted: PersistedWalletSession =
             serde_json::from_slice(&std::fs::read(session_file)?)?;
-        let mut bindings = std::collections::HashMap::new();
+        let mut bindings = fnn::fiber::collections::HashMap::default();
         for (channel, key) in persisted.bindings {
             bindings.insert(
                 parse_hex_hash(&channel)?,

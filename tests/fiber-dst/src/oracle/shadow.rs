@@ -51,6 +51,15 @@ pub fn is_legal_channel_transition(prev: ChannelState, next: ChannelState) -> bo
             | ChannelState::ShuttingDown(_)
             | ChannelState::Closed(_),
         ) => true,
+        // External-funding V2 transitions from CollaboratingFundingTx into
+        // NegotiatingFunding(AWAITING_EXTERNAL_FUNDING) once TxCompleteV2 finishes.
+        (ChannelState::CollaboratingFundingTx(_), ChannelState::NegotiatingFunding(flags))
+            if flags.contains(
+                fnn::fiber_types::NegotiatingFundingFlags::AWAITING_EXTERNAL_FUNDING,
+            ) =>
+        {
+            true
+        }
         (
             ChannelState::SigningCommitment(_),
             ChannelState::SigningCommitment(_)
@@ -324,9 +333,7 @@ impl ShadowModel {
         // Scan all persisted invoice status rows directly via `CKB_INVOICE_STATUS_PREFIX` so even
         // transient invoice regressions (`Paid -> Open`, `Cancelled -> Received`) are caught.
         let mut invoice_rows: Vec<(Hash256, CkbInvoiceStatus)> = store
-            .prefix_iterator(vec![
-                fnn::fiber_types::schema::CKB_INVOICE_STATUS_PREFIX,
-            ])
+            .prefix_iterator(vec![fnn::fiber_types::schema::CKB_INVOICE_STATUS_PREFIX])
             .filter_map(|(k, _)| {
                 if k.len() == 33 {
                     let mut hash = [0u8; 32];

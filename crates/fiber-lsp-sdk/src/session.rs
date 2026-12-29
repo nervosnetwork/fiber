@@ -3,7 +3,7 @@
 //! Opening uses caller-provided transport, wallet verification and persistence.
 //! For signing, the caller fetches RPC results and submits the returned parameters.
 
-use std::collections::HashMap;
+use fiber_types::collections::HashMap;
 
 use fiber_json_types::{
     ChannelSigningStatus, CreateWatchChannelParams, GetWatchtowerSigningStatusResult,

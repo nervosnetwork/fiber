@@ -221,6 +221,7 @@ impl Driver {
             UDT_RELAY_FEE_PPM,
             udt_script.clone(),
         )?;
+        self.wait_udt_route_visible(sender, &[&ch_up, &ch_down])?;
         self.step()?;
 
         let udt_pay_amount: u128 = 12_500;
@@ -502,6 +503,7 @@ impl Driver {
             UDT_RELAY_FEE_PPM,
             udt_script.clone(),
         )?;
+        self.wait_udt_route_visible(a, &[&ch_ab, &ch_bd])?;
         self.step()?;
         self.coverage.add("udt_channels", 2);
 
@@ -1184,6 +1186,34 @@ impl Driver {
             receive(&mut reply)?.transpose().map_err(Into::into)
         })?;
         Ok(invoice_str)
+    }
+
+    fn wait_udt_route_visible(&mut self, payer: usize, channels: &[&UdtChannel]) -> Result<()> {
+        use fnn::fiber::gossip::GossipMessageStore;
+        let outpoints: Vec<_> = channels
+            .iter()
+            .filter_map(|ch| {
+                self.runtime
+                    .channel(ch.sender, &ch.channel)
+                    .and_then(|st| st.get_funding_transaction_outpoint())
+            })
+            .collect();
+        if outpoints.is_empty() {
+            return Ok(());
+        }
+        for _ in 0..8 {
+            let store = self.runtime.store(payer)?;
+            let all_visible = outpoints.iter().all(|op| {
+                store.get_latest_channel_announcement_timestamp(op).is_some()
+                    && store.get_latest_channel_update_timestamp(op, true).is_some()
+                    && store.get_latest_channel_update_timestamp(op, false).is_some()
+            });
+            if all_visible {
+                return Ok(());
+            }
+            self.runtime.sync_gossip()?;
+        }
+        Ok(())
     }
 
     fn wait_udt_channels_drained(&mut self, channels: &[&UdtChannel]) -> Result<()> {

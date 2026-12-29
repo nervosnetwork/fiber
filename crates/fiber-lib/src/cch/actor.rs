@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Context, Result};
+use fiber_types::collections::{HashMap, HashSet};
 use lightning_invoice::Bolt11Invoice;
 use lightning_invoice::Currency as LnCurrency;
 use lnd_grpc_tonic_client::{invoicesrpc, lnrpc, Uri};
@@ -8,7 +9,6 @@ use ractor::{
 };
 use secp256k1::{PublicKey, SecretKey, SECP256K1};
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 use tentacle::secio::SecioKeyPair;
@@ -419,11 +419,11 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
             scheduler,
             task_tracker: args.tracker,
             currency: args.currency,
-            pending_receive_btc_creation_retries: HashSet::new(),
-            pending_send_btc_creation_retries: HashSet::new(),
-            active_send_btc_creation_workers: HashSet::new(),
-            active_send_btc_requests: HashMap::new(),
-            deferred_send_btc_invoice_statuses: HashMap::new(),
+            pending_receive_btc_creation_retries: HashSet::default(),
+            pending_send_btc_creation_retries: HashSet::default(),
+            active_send_btc_creation_workers: HashSet::default(),
+            active_send_btc_requests: HashMap::default(),
+            deferred_send_btc_invoice_statuses: HashMap::default(),
             startup_recovery_in_progress: true,
         };
 

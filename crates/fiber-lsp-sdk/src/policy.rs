@@ -1,7 +1,7 @@
 //! Signing policies that sit between [`crate::ChannelSigner::prepare`]
 //! and [`crate::ChannelSigner::sign`].
 
-use std::collections::HashSet;
+use fiber_types::collections::HashSet;
 
 use fiber_types::{
     settlement_matches_commitment_tx, Hash256, Pubkey, SettlementData, SigningIntent, TLCId,
