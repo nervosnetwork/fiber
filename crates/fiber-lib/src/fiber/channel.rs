@@ -13333,10 +13333,14 @@ where
             self.flush_deferred_peer_tlc_updates(state)?;
         }
         let verified = state.stage_incoming_v2(&request, flags.is_some())?;
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let musig2_guard = crate::simulation::Musig2PersistGuard::enter();
         let (transaction, settlement, response) =
             match state.accept_commitment_v2(&request, flags.is_some(), verified) {
                 Err(ProcessingChannelError::AwaitingExternalSignature) => {
                     self.checkpoint_external_wait(state);
+                    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                    musig2_guard.commit();
                     // The exit is usable as soon as its funding signature is
                     // complete, even while predecessor revocation approval is
                     // offline. Give the tower the exact durable new settlement.
@@ -13368,6 +13372,8 @@ where
         state.last_was_revoke = response.is_some();
         // Staging/signing is local; commit the accepted session before publishing its results.
         self.store.insert_channel_actor_state(state.clone());
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        musig2_guard.commit();
         crate::sim_mark!("channel:commit_signed_incoming");
         #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
         if response.is_some() {

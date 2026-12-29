@@ -665,13 +665,17 @@ impl TowerClient {
     async fn send_once(&self, envelope: &str) -> Result<String, ClientError> {
         let mut guard = self.conn.lock().await;
         let cur_gen = self.server_generation.load(Ordering::Acquire);
-        if guard.as_ref().is_some_and(|(conn_gen, _)| *conn_gen != cur_gen) {
+        if guard
+            .as_ref()
+            .is_some_and(|(conn_gen, _)| *conn_gen != cur_gen)
+        {
             // Watchtower server restarted while this keep-alive socket was idle; discard before
             // writing so the first post-restart RPC never hits a dead socket.
             *guard = None;
         }
         if let Some((_, socket)) = guard.as_mut() {
-            let write_res = tokio::time::timeout(RPC_TIMEOUT, write_message(socket, envelope)).await;
+            let write_res =
+                tokio::time::timeout(RPC_TIMEOUT, write_message(socket, envelope)).await;
             match write_res {
                 Ok(Ok(())) => {
                     // Request was written on the reused socket; do NOT silently replay if reading
@@ -695,6 +699,7 @@ impl TowerClient {
                         io::ErrorKind::BrokenPipe
                             | io::ErrorKind::ConnectionReset
                             | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::UnexpectedEof
                     ) =>
                 {
                     // Stale idle keep-alive socket closed before request write; reconnect once.
@@ -758,25 +763,31 @@ impl ClientT for TowerClient {
             Some(TowerRpcFault::DropResponseAfterCommit {
                 method: fault_method,
                 once,
-            }) => match self.send_once(&envelope).await {
-                Ok(_) => {
-                    *self.conn.lock().await = None;
-                    self.rpc.responses_dropped.fetch_add(1, Ordering::Relaxed);
-                    Err(ClientError::RequestTimeout)
-                }
-                Err(err) => {
-                    if once {
-                        let mut slot = self.rpc.fault.lock().unwrap();
-                        if slot.is_none() {
-                            *slot = Some(TowerRpcFault::DropResponseAfterCommit {
-                                method: fault_method,
-                                once: true,
-                            });
-                        }
+            }) => {
+                // Drop any cached socket (which may be half-closed after PartialFrameEof or
+                // a watchtower restart) so the request reaches the server cleanly before we
+                // simulate dropping its response after commit.
+                *self.conn.lock().await = None;
+                match self.send_once(&envelope).await {
+                    Ok(_) => {
+                        *self.conn.lock().await = None;
+                        self.rpc.responses_dropped.fetch_add(1, Ordering::Relaxed);
+                        Err(ClientError::RequestTimeout)
                     }
-                    Err(err)
+                    Err(err) => {
+                        if once {
+                            let mut slot = self.rpc.fault.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(TowerRpcFault::DropResponseAfterCommit {
+                                    method: fault_method,
+                                    once: true,
+                                });
+                            }
+                        }
+                        Err(err)
+                    }
                 }
-            },
+            }
             Some(TowerRpcFault::DuplicateRequest { copies, .. }) => {
                 let copies = copies.max(2);
                 let first = self.send_once(&envelope).await;

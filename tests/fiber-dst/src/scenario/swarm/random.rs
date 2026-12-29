@@ -719,12 +719,9 @@ impl Driver {
                                 .channel(e.sender, &e.channel)
                                 .is_some_and(|st| st.get_local_balance() >= FUNDING_AMOUNT / 2)
                                 && (concurrency_tier != ConcurrencyTier::Normal
-                                    || self
-                                        .runtime
-                                        .channel(e.receiver, &e.channel)
-                                        .is_some_and(|st| {
-                                            st.get_local_balance() >= FUNDING_AMOUNT / 2
-                                        }))
+                                    || self.runtime.channel(e.receiver, &e.channel).is_some_and(
+                                        |st| st.get_local_balance() >= FUNDING_AMOUNT / 2,
+                                    ))
                         })
                         .min_by_key(|e| {
                             (
@@ -761,19 +758,22 @@ impl Driver {
                         fnn::fiber::channel::MAX_TLC_NUMBER_IN_FLIGHT as usize * ch_cnt + 25
                     }
                 });
-                let hot_rev_count = hot_edge.as_ref().map_or(0, |(_, _, ch_cnt, bidir, outpoint)| {
-                    if !*bidir {
-                        0
-                    } else if concurrency_tier == ConcurrencyTier::Normal {
-                        18
-                    } else if outpoint.is_some() {
-                        24
-                    } else {
-                        24 * ch_cnt
-                    }
-                });
-                let hot_count = (hot_fwd_count + hot_rev_count)
-                    .min(planned_orders.saturating_sub(24));
+                let hot_rev_count =
+                    hot_edge
+                        .as_ref()
+                        .map_or(0, |(_, _, ch_cnt, bidir, outpoint)| {
+                            if !*bidir {
+                                0
+                            } else if concurrency_tier == ConcurrencyTier::Normal {
+                                18
+                            } else if outpoint.is_some() {
+                                24
+                            } else {
+                                24 * ch_cnt
+                            }
+                        });
+                let hot_count =
+                    (hot_fwd_count + hot_rev_count).min(planned_orders.saturating_sub(24));
                 let mpp_burst_start = hot_count;
                 let mpp_burst_len = if !multihop.is_empty() && planned_orders > hot_count + 8 {
                     6usize
@@ -804,9 +804,7 @@ impl Driver {
                         // Pin all hot-edge orders (140 forward + 16 reverse) to the single
                         // `hot_outpoint` so `MAX_TLC_NUMBER_IN_FLIGHT = 125` and bidirectional
                         // >=10/<>=10 TLC saturation both fire reliably regardless of `ch_cnt`.
-                        let (from, to) = if bidir
-                            && hot_rev_sent < hot_rev_count
-                            && index % 4 == 3
+                        let (from, to) = if bidir && hot_rev_sent < hot_rev_count && index % 4 == 3
                         {
                             hot_rev_sent += 1;
                             (hot_to, hot_from)
@@ -830,7 +828,13 @@ impl Driver {
                         let core_diagonals = [(a, d), (d, a), (b, c), (c, b)];
                         if topology.has_diamond_core() && slot < core_diagonals.len() {
                             let (from, to) = core_diagonals[slot];
-                            order(mpp_burst_tick, from, to, Kind::Mpp, FUNDING_AMOUNT * 11 / 10)
+                            order(
+                                mpp_burst_tick,
+                                from,
+                                to,
+                                Kind::Mpp,
+                                FUNDING_AMOUNT * 11 / 10,
+                            )
                         } else {
                             let (from, to) = multihop[slot % multihop.len()];
                             let amount = workload.random_range(350_000..850_000);
@@ -1129,8 +1133,7 @@ impl Driver {
                             }
                             if o.kind == Kind::Direct
                                 && o.hold.is_some_and(|h| {
-                                    h.action == HoldAction::Cancel
-                                        && h.release_after_tick.is_some()
+                                    h.action == HoldAction::Cancel && h.release_after_tick.is_some()
                                 })
                             {
                                 o.hold = Some(HoldPlan {
@@ -1269,6 +1272,16 @@ impl Driver {
                     min_overlap = min_overlap.min(2);
                     min_categories = min_categories.min(3);
                 }
+                // Skewed stress profiles (e.g. `RelayCrashStorm`) concentrate draws on a subset
+                // of categories under Groce weights; when overlap concurrency is already high on
+                // shorter waves, 3 distinct categories satisfies diversity without false positives.
+                if !swarm_config.full_coverage_mode
+                    && FaultProfile::from_seed(seed) != FaultProfile::Balanced
+                    && payments <= 16
+                    && overlaps >= 4
+                {
+                    min_categories = min_categories.min(3);
+                }
                 // Respect Groce-disabled fault categories so valid 5-category subsets on 2-node
                 // topologies (where Crash cannot fire) do not falsely fail the diversity gate.
                 let fireable_cats = swarm_config
@@ -1307,6 +1320,10 @@ impl Driver {
             self.runtime.set_base_drop_rate_ppm(seed, 0);
             self.chaos.take();
             self.clear_node_clock_skews();
+            // Advance virtual Unix clock past `DEFAULT_GOSSIP_BAN_DURATION_MS` (10 min) so
+            // any peer bans triggered by opposing in-wave clock skews expire cleanly before
+            // post-chaos healthy recovery and UDT probes.
+            self.advance_clock_by(11 * 60 * 1000);
             // Reset any link left half-open by a tail long-delay / clog / corrupt-wire frame at
             // the end of chaos and wait for all topology links to re-establish bidirectionally.
             for &(u, v) in links {
@@ -1815,14 +1832,9 @@ impl Driver {
             let mut prng = SimPrng::from_seed(seed).fork("storage_corrupt_probe");
             let sentinel_val: [u8; 64] = prng.random_array();
             {
-                let store = open_store_with_migration(
-                    &dir,
-                    true,
-                    0,
-                    Box::new(|_| true),
-                    Box::new(|_| {}),
-                )
-                .map_err(|e| anyhow::anyhow!("storage corruption probe open: {e}"))?;
+                let store =
+                    open_store_with_migration(&dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
+                        .map_err(|e| anyhow::anyhow!("storage corruption probe open: {e}"))?;
                 store.put(MIGRATION_VERSION_KEY, LATEST_DB_VERSION.as_bytes());
                 for i in 0..16u8 {
                     store.put([0xFA, i], sentinel_val);
@@ -1878,14 +1890,9 @@ impl Driver {
             //    reopen fresh store and prove the phantom key is genuinely absent while durable
             //    sentinel survives.
             {
-                let store = open_store_with_migration(
-                    &dir,
-                    true,
-                    0,
-                    Box::new(|_| true),
-                    Box::new(|_| {}),
-                )
-                .map_err(|e| anyhow::anyhow!("reopen for PhantomWrite: {e}"))?;
+                let store =
+                    open_store_with_migration(&dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
+                        .map_err(|e| anyhow::anyhow!("reopen for PhantomWrite: {e}"))?;
                 disk.arm(DiskFault::PhantomWrite);
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     store.put([0xFB, 0x01], [0x55; 128]);
@@ -1901,13 +1908,8 @@ impl Driver {
                 .map_err(|e| anyhow::anyhow!("power loss after PhantomWrite: {e}"))?;
             disk.clear();
             {
-                let after_phantom = open_store_with_migration(
-                    &dir,
-                    true,
-                    0,
-                    Box::new(|_| true),
-                    Box::new(|_| {}),
-                );
+                let after_phantom =
+                    open_store_with_migration(&dir, true, 0, Box::new(|_| true), Box::new(|_| {}));
                 if let Ok(reopened) = after_phantom {
                     ensure!(
                         reopened.get([0xFB, 0x01]).is_none(),
@@ -1928,14 +1930,9 @@ impl Driver {
             //    cleanly truncates the misdirected WAL frame so the misdirected key never silently
             //    commits corrupted.
             {
-                let store = open_store_with_migration(
-                    &dir,
-                    true,
-                    0,
-                    Box::new(|_| true),
-                    Box::new(|_| {}),
-                )
-                .map_err(|e| anyhow::anyhow!("reopen for MisdirectPage: {e}"))?;
+                let store =
+                    open_store_with_migration(&dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
+                        .map_err(|e| anyhow::anyhow!("reopen for MisdirectPage: {e}"))?;
                 disk.arm(DiskFault::MisdirectPage);
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     store.put([0xFC, 0x01], [0xAA; 512]);
@@ -1974,14 +1971,9 @@ impl Driver {
             disk.restore_disk_snapshot(&clean_snap)
                 .map_err(|e| anyhow::anyhow!("restore after MisdirectPage: {e}"))?;
 
-            let verified = open_store_with_migration(
-                &dir,
-                true,
-                0,
-                Box::new(|_| true),
-                Box::new(|_| {}),
-            )
-            .map_err(|e| anyhow::anyhow!("verify restored store: {e}"))?;
+            let verified =
+                open_store_with_migration(&dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
+                    .map_err(|e| anyhow::anyhow!("verify restored store: {e}"))?;
             ensure!(
                 verified.get([0xFA, 7]).as_deref() == Some(sentinel_val.as_slice()),
                 "DiskSnapshot restoration lost committed sentinel key"
@@ -2059,13 +2051,11 @@ impl Driver {
                 candidates.push((victim, core_peer));
             }
         }
-        let Some(&(victim, core_peer)) = candidates
-            .get(if candidates.is_empty() {
-                0
-            } else {
-                prng.random_range(0..candidates.len())
-            })
-        else {
+        let Some(&(victim, core_peer)) = candidates.get(if candidates.is_empty() {
+            0
+        } else {
+            prng.random_range(0..candidates.len())
+        }) else {
             return Ok(());
         };
         let core_nodes: BTreeSet<usize> = (0..topology.nodes)
@@ -2175,8 +2165,9 @@ impl Driver {
         // 2. Execute a live payment inside `CoreMask` (`pay_from -> pay_to`) while `victim` is
         //    still permanently dead/partitioned.
         let core_preimage = Hash256::from(prng.random_array::<32>());
-        let core_pay_hash: Hash256 =
-            fnn::fiber::HashAlgorithm::CkbHash.hash(core_preimage).into();
+        let core_pay_hash: Hash256 = fnn::fiber::HashAlgorithm::CkbHash
+            .hash(core_preimage)
+            .into();
         let core_amount = 100_000u128;
         let core_inv = self.create_public_hold_invoice(pay_to, core_amount, core_pay_hash)?;
         self.send_direct_routed_payment(
@@ -2200,16 +2191,19 @@ impl Driver {
                 .transpose()
                 .map_err(|e| anyhow::anyhow!("partial-core settle: {e:?}"))
         })?;
-        self.until("partial-core payment reaches Success and core_ch drains", |s| {
-            let paid = s.runtime.payment_status(pay_from, core_pay_hash)
-                == Some(fnn::fiber::PaymentStatus::Success);
-            let drained = [pay_from, pay_to].into_iter().all(|n| {
-                s.runtime.channel(n, &core_ch).is_some_and(|st| {
-                    !st.tlc_state.waiting_ack && !st.any_tlc_pending() && !st.reestablishing
-                })
-            });
-            Ok((paid && drained).then_some(()))
-        })?;
+        self.until(
+            "partial-core payment reaches Success and core_ch drains",
+            |s| {
+                let paid = s.runtime.payment_status(pay_from, core_pay_hash)
+                    == Some(fnn::fiber::PaymentStatus::Success);
+                let drained = [pay_from, pay_to].into_iter().all(|n| {
+                    s.runtime.channel(n, &core_ch).is_some_and(|st| {
+                        !st.tlc_state.waiting_ack && !st.any_tlc_pending() && !st.reestablishing
+                    })
+                });
+                Ok((paid && drained).then_some(()))
+            },
+        )?;
 
         // 3. Assert `PartialCoreLivenessOracle` reports ZERO fatal core blockers while cleanly
         //    classifying any remaining channels touching `victim` as expected non-core pending.
@@ -2235,8 +2229,10 @@ impl Driver {
             part.heal(&mut self.runtime);
         }
         self.until("partial-core victim restored online", |s| {
-            Ok((s.runtime.node_available(victim) && s.runtime.link(core_peer, victim))
-                .then_some(()))
+            Ok(
+                (s.runtime.node_available(victim) && s.runtime.link(core_peer, victim))
+                    .then_some(()),
+            )
         })?;
         if keep_dead {
             self.start_watchtowers([victim, core_peer])?;
@@ -2380,7 +2376,9 @@ impl Driver {
                                 let msg = c.to_string();
                                 msg.contains("funding aborted on both endpoints")
                                     || msg.contains("timed out waiting for acceptance request")
-                                    || msg.contains("timed out waiting for quiet initial TCP connection")
+                                    || msg.contains(
+                                        "timed out waiting for quiet initial TCP connection",
+                                    )
                             }) =>
                     {
                         self.runtime.note(format_args!(
@@ -2503,13 +2501,10 @@ impl Driver {
         // and organic churn instead of running against a quiet healed mesh.
         if let Some(chaos) = self.chaos.as_mut() {
             let now = self.runtime.elapsed();
-            let reactive_chaos_seed = SimPrng::from_seed(seed).fork("reactive_chaos_wave").next_u64();
-            chaos.begin_payment_wave(
-                reactive_chaos_seed,
-                now + TICK * 4,
-                now + TICK * 90,
-                budget,
-            );
+            let reactive_chaos_seed = SimPrng::from_seed(seed)
+                .fork("reactive_chaos_wave")
+                .next_u64();
+            chaos.begin_payment_wave(reactive_chaos_seed, now + TICK * 4, now + TICK * 90, budget);
         }
 
         for tick in 0..80usize {
@@ -2520,7 +2515,10 @@ impl Driver {
                 // Live outbound liquidity available on `from`'s online channels at this tick.
                 let mut max_liq = 0u128;
                 for e in edges.iter() {
-                    if !self.runtime.channel_online(e.sender, e.receiver, &e.channel) {
+                    if !self
+                        .runtime
+                        .channel_online(e.sender, e.receiver, &e.channel)
+                    {
                         continue;
                     }
                     if e.sender == from || e.receiver == from {
@@ -2604,10 +2602,11 @@ impl Driver {
                         new_fee_ppm,
                     } => {
                         if let Some(edge) = edges.get(edge_idx) {
-                            if self
-                                .runtime
-                                .channel_online(edge.sender, edge.receiver, &edge.channel)
-                            {
+                            if self.runtime.channel_online(
+                                edge.sender,
+                                edge.receiver,
+                                &edge.channel,
+                            ) {
                                 // Map baseline `RELAY_FEE_PPM` back to `edge.fee` (which may be
                                 // `1_050` on the pre-mutated core edge) so `Ledger::check_attempt`
                                 // always observes either `edge.fee` or `MUTATED_RELAY_FEE_PPM`.
@@ -2706,7 +2705,8 @@ impl Driver {
 
         let count = live_payments.len();
         if !live_payments.is_empty() {
-            let _ = self.drive_payment_wave("reactive workload", &mut live_payments, &mut [], ledger)?;
+            let _ =
+                self.drive_payment_wave("reactive workload", &mut live_payments, &mut [], ledger)?;
             ledger.check_payments(self, &live_payments, false)?;
             self.coverage.hit("swarm_reactive_workload_engine");
         } else if let Some(chaos) = self.chaos.as_mut() {

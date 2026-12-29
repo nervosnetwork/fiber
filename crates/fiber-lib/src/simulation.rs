@@ -113,6 +113,8 @@ struct Environment {
     pruned_relay_offered_fulfills:
         BTreeMap<Pubkey, BTreeMap<(Hash256, u64), PrunedRelayOfferedFulfill>>,
     musig2_nonces: BTreeMap<[u8; 66], [u8; 32]>,
+    musig2_staged_nonces: Vec<([u8; 66], [u8; 32])>,
+    musig2_staging_depth: u32,
     musig2_nonce_reuses: Vec<([u8; 66], [u8; 32], [u8; 32])>,
     nonce_rotations: BTreeMap<(Hash256, Pubkey, u64, u8), u64>,
     hold_timers_armed: BTreeMap<(ActorId, Hash256, Hash256, u64), u64>,
@@ -157,6 +159,8 @@ pub fn run<T>(seed: u64, clock: fn() -> Option<u64>, run: impl FnOnce() -> T) ->
             pruned_payer_offered_fulfills: BTreeMap::new(),
             pruned_relay_offered_fulfills: BTreeMap::new(),
             musig2_nonces: BTreeMap::new(),
+            musig2_staged_nonces: Vec::new(),
+            musig2_staging_depth: 0,
             musig2_nonce_reuses: Vec::new(),
             nonce_rotations: BTreeMap::new(),
             hold_timers_armed: BTreeMap::new(),
@@ -899,6 +903,64 @@ pub fn pruned_relay_offered_fulfills(node: Pubkey) -> Vec<PrunedRelayOfferedFulf
     })
 }
 
+/// RAII guard staging MuSig2 partial-sign records until the channel state is durably persisted.
+///
+/// If a simulated disk fault panics `insert_channel_actor_state` before any state is persisted or
+/// any message leaves volatile RAM, dropping the guard without committing discards the aborted
+/// RAM-only signing attempt so post-restart recovery does not report a false nonce reuse.
+pub struct Musig2PersistGuard {
+    committed: bool,
+}
+
+impl Musig2PersistGuard {
+    pub fn enter() -> Self {
+        ENVIRONMENT.with_borrow_mut(|environment| {
+            if let Some(env) = environment.as_mut() {
+                env.musig2_staging_depth = env.musig2_staging_depth.saturating_add(1);
+            }
+        });
+        Self { committed: false }
+    }
+
+    pub fn commit(mut self) {
+        self.committed = true;
+        ENVIRONMENT.with_borrow_mut(|environment| {
+            if let Some(env) = environment.as_mut() {
+                env.musig2_staging_depth = env.musig2_staging_depth.saturating_sub(1);
+                if env.musig2_staging_depth == 0 {
+                    let staged = std::mem::take(&mut env.musig2_staged_nonces);
+                    for (pubnonce, context_digest) in staged {
+                        if let Some(&previous) = env.musig2_nonces.get(&pubnonce) {
+                            if previous != context_digest {
+                                env.musig2_nonce_reuses
+                                    .push((pubnonce, previous, context_digest));
+                            }
+                        } else {
+                            env.musig2_nonces.insert(pubnonce, context_digest);
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+impl Drop for Musig2PersistGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        ENVIRONMENT.with_borrow_mut(|environment| {
+            if let Some(env) = environment.as_mut() {
+                env.musig2_staging_depth = env.musig2_staging_depth.saturating_sub(1);
+                if env.musig2_staging_depth == 0 {
+                    env.musig2_staged_nonces.clear();
+                }
+            }
+        });
+    }
+}
+
 /// Record a production `musig2::sign_partial` invocation under simulation and flag any
 /// reuse of the same public nonce with a conflicting signing context.
 pub fn record_musig2_partial_sign(pubnonce: [u8; 66], context: &[u8]) {
@@ -909,6 +971,21 @@ pub fn record_musig2_partial_sign(pubnonce: [u8; 66], context: &[u8]) {
                 if previous != context_digest {
                     env.musig2_nonce_reuses
                         .push((pubnonce, previous, context_digest));
+                }
+                return;
+            }
+            if env.musig2_staging_depth > 0 {
+                if let Some(&(_, previous)) = env
+                    .musig2_staged_nonces
+                    .iter()
+                    .find(|(nonce, _)| *nonce == pubnonce)
+                {
+                    if previous != context_digest {
+                        env.musig2_nonce_reuses
+                            .push((pubnonce, previous, context_digest));
+                    }
+                } else {
+                    env.musig2_staged_nonces.push((pubnonce, context_digest));
                 }
             } else {
                 env.musig2_nonces.insert(pubnonce, context_digest);
