@@ -845,3 +845,290 @@ async fn test_spawn_query_tasks_deduplicates_globally_breaks_on_timeout_and_limi
         MAX_DEPENDENCY_QUERIES_PER_REQUEST
     );
 }
+
+struct TickCountingGossipActor {
+    ticks: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Actor for TickCountingGossipActor {
+    type Msg = GossipActorMessage;
+    type State = ();
+    type Arguments = ();
+
+    async fn pre_start(&self, _: ActorRef<Self::Msg>, _: ()) -> Result<(), ActorProcessingErr> {
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        _: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        _: &mut (),
+    ) -> Result<(), ActorProcessingErr> {
+        if matches!(message, GossipActorMessage::TickNetworkMaintenance) {
+            self.ticks.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+type MockGossipActor =
+    GossipActor<crate::store::Store, crate::ckb::tests::test_utils::MockCkbChainClient>;
+
+struct SyncSelectionContext {
+    state: GossipActorState<crate::store::Store>,
+    ticks: Arc<std::sync::atomic::AtomicUsize>,
+    next_session_id: usize,
+    // Keeps the receiving side of `state.control` open.
+    _service: tentacle::service::Service<(), tentacle::secio::SecioKeyPair>,
+    // The store directory. There is none on wasm.
+    _dir: Box<dyn std::any::Any>,
+}
+
+impl SyncSelectionContext {
+    async fn new(num_targeted_syncing_peers: usize) -> Self {
+        use crate::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
+
+        let (store, dir) = crate::tests::test_utils::generate_store();
+        let shared_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+        let (chain_actor, _) =
+            Actor::spawn(None, MockChainActor::new(), (None, shared_state.clone()))
+                .await
+                .expect("spawn mock chain actor");
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (gossip_actor, _) = Actor::spawn(
+            None,
+            TickCountingGossipActor {
+                ticks: ticks.clone(),
+            },
+            (),
+        )
+        .await
+        .expect("spawn tick counting gossip actor");
+        let latest_remote_broadcast_timestamp = Arc::new(AtomicU64::new(0));
+        let policy = GossipPolicyConfig::default();
+        let store = ExtendedGossipMessageStore::new(
+            Duration::from_secs(3600),
+            false,
+            policy.inbound_channel_update.clone(),
+            store,
+            gossip_actor.clone(),
+            latest_remote_broadcast_timestamp.clone(),
+            chain_actor,
+            MockCkbChainClient::new(shared_state),
+            gossip_actor.get_cell(),
+        )
+        .await;
+        let service = tentacle::builder::ServiceBuilder::<tentacle::secio::SecioKeyPair>::default()
+            .forever(true)
+            .build(());
+        let state = GossipActorState {
+            store,
+            control: Some(service.control().clone()),
+            network_actor: None,
+            peer_channel_index: PeerChannelIndex::default(),
+            delayed_outbound_messages: DelayedGossipMessageQueue::new(
+                policy.outbound_delay_queue_capacity,
+            ),
+            policy: GossipPolicyState::new(policy),
+            num_targeted_active_syncing_peers: num_targeted_syncing_peers,
+            num_targeted_outbound_passive_syncing_peers: num_targeted_syncing_peers,
+            next_request_id: 0,
+            next_active_sync_id: 0,
+            myself: gossip_actor,
+            next_delayed_flush_at_ms: None,
+            query_reply_ports: HashMap::new(),
+            peer_states: HashMap::new(),
+            latest_remote_broadcast_timestamp,
+        };
+        Self {
+            state,
+            ticks,
+            next_session_id: 1,
+            _service: service,
+            _dir: Box::new(dir),
+        }
+    }
+
+    // Connects a peer that has a channel with us, so that a ban does not disconnect it.
+    fn connect_channel_peer(&mut self, session_type: SessionType) -> Pubkey {
+        let peer = gen_rand_fiber_public_key();
+        self.state
+            .peer_channel_index
+            .add_channel(peer, crate::gen_rand_sha256_hash());
+        self.state.peer_states.insert(
+            peer,
+            PeerState::new(SessionId::new(self.next_session_id), session_type),
+        );
+        self.next_session_id += 1;
+        peer
+    }
+
+    fn set_finished_active_syncing(&mut self, peer: &Pubkey) {
+        let peer_state = self.state.peer_states.get_mut(peer).expect("peer state");
+        let session_id = peer_state.session_id;
+        peer_state.change_sync_status(PeerSyncStatus::FinishedActiveSyncing(
+            FinishedActiveSyncSession {
+                session_id,
+                sync_id: 0,
+                finished_at_ms: now_timestamp_as_millis_u64(),
+                cursor: Cursor::default(),
+            },
+        ));
+    }
+
+    // Records a violation that is enough for a ban, `age_ms` ago.
+    fn ban(&mut self, peer: &Pubkey, age_ms: u64) {
+        assert!(self.state.policy.record_violation(
+            peer,
+            GossipViolation::InvalidBroadcastMessage,
+            now_timestamp_as_millis_u64() - age_ms,
+        ));
+        assert!(!self.state.should_disconnect_for_ban(peer));
+    }
+
+    fn sync_status(&self, peer: &Pubkey) -> &PeerSyncStatus {
+        &self.state.peer_states[peer].sync_status
+    }
+
+    async fn update_peer_filter(&mut self, peer: &Pubkey) {
+        let myself = self.state.myself.clone();
+        MockGossipActor::new()
+            .update_peer_filter(&mut self.state, peer, &Cursor::default(), myself)
+            .await;
+    }
+
+    async fn wait_for_ticks(&self, expected: usize) {
+        for _ in 0..100 {
+            if self.ticks.load(Ordering::Relaxed) >= expected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(self.ticks.load(Ordering::Relaxed), expected);
+    }
+}
+
+#[tokio::test]
+async fn test_banned_channel_peer_is_not_selected_for_active_syncing() {
+    let mut context = SyncSelectionContext::new(3).await;
+    let banned = context.connect_channel_peer(SessionType::Outbound);
+    let healthy = context.connect_channel_peer(SessionType::Outbound);
+    let ban_expired = context.connect_channel_peer(SessionType::Outbound);
+    context.ban(&banned, 0);
+    context.ban(&ban_expired, GossipBanConfig::default().duration_ms);
+
+    let selected: HashSet<_> = context
+        .state
+        .peers_to_start_active_syncing()
+        .into_iter()
+        .collect();
+    assert_eq!(selected, HashSet::from([healthy, ban_expired]));
+}
+
+#[tokio::test]
+async fn test_banned_channel_peer_is_not_selected_for_passive_syncing() {
+    let mut context = SyncSelectionContext::new(3).await;
+    // Passive syncing starts only after active syncing with some peer has finished. The banned
+    // peers can be in that state too.
+    let healthy_outbound = context.connect_channel_peer(SessionType::Outbound);
+    let banned_outbound = context.connect_channel_peer(SessionType::Outbound);
+    context.set_finished_active_syncing(&healthy_outbound);
+    context.set_finished_active_syncing(&banned_outbound);
+    context.ban(&banned_outbound, 0);
+    assert_eq!(
+        context.state.new_outbound_peers_to_start_passive_syncing(),
+        vec![healthy_outbound]
+    );
+
+    // Inbound peers are selected only when they have subscribed to us.
+    let healthy_inbound = context.connect_channel_peer(SessionType::Inbound);
+    let banned_inbound = context.connect_channel_peer(SessionType::Inbound);
+    for peer in [healthy_inbound, banned_inbound] {
+        context.update_peer_filter(&peer).await;
+        context
+            .state
+            .peer_states
+            .get_mut(&peer)
+            .expect("peer state")
+            .change_sync_status(PeerSyncStatus::NotSyncing());
+    }
+    context.ban(&banned_inbound, 0);
+    assert_eq!(
+        context.state.peers_to_start_mutual_passive_syncing(),
+        vec![healthy_inbound]
+    );
+}
+
+#[tokio::test]
+async fn test_ban_stops_active_syncing_and_frees_the_slot() {
+    let mut context = SyncSelectionContext::new(1).await;
+    let malicious = context.connect_channel_peer(SessionType::Outbound);
+    context.state.start_new_active_syncer(&malicious).await;
+    let healthy = context.connect_channel_peer(SessionType::Outbound);
+    let PeerSyncStatus::ActiveGet(session) = context.sync_status(&malicious) else {
+        unreachable!("active syncing should have started");
+    };
+    let sync_actor = session.actor.clone();
+    assert!(context.state.peers_to_start_active_syncing().is_empty());
+
+    // A violation below the ban threshold does not stop the syncing.
+    context
+        .state
+        .handle_malicious_peer_found(&malicious, GossipViolation::PolicyRejectedMessage)
+        .await;
+    assert!(context.sync_status(&malicious).is_active_syncing());
+
+    for _ in 0..2 {
+        context
+            .state
+            .handle_malicious_peer_found(&malicious, GossipViolation::InvalidSyncResponse)
+            .await;
+        assert!(matches!(
+            context.sync_status(&malicious),
+            PeerSyncStatus::NotSyncing()
+        ));
+    }
+    sync_actor
+        .wait(Some(Duration::from_secs(5)))
+        .await
+        .expect("active syncing actor should stop");
+    assert_eq!(context.state.peers_to_start_active_syncing(), vec![healthy]);
+    // Only the first violation freed a slot, so only that one asks for a new selection.
+    context.wait_for_ticks(1).await;
+}
+
+#[tokio::test]
+async fn test_ban_stops_passive_syncing_and_frees_the_slot() {
+    let mut context = SyncSelectionContext::new(1).await;
+    let malicious = context.connect_channel_peer(SessionType::Outbound);
+    context.state.start_passive_syncer(&malicious).await;
+    assert!(context.sync_status(&malicious).is_passive_syncing());
+    let healthy = context.connect_channel_peer(SessionType::Outbound);
+    context.set_finished_active_syncing(&healthy);
+    assert!(context.state.peers_to_start_passive_syncing().is_empty());
+
+    context
+        .state
+        .handle_malicious_peer_found(&malicious, GossipViolation::InvalidBroadcastMessage)
+        .await;
+    assert_eq!(
+        context.state.peers_to_start_passive_syncing(),
+        vec![healthy]
+    );
+    context.wait_for_ticks(1).await;
+}
+
+#[tokio::test]
+async fn test_filter_update_does_not_start_passive_syncing_with_banned_peer() {
+    let mut context = SyncSelectionContext::new(1).await;
+    let healthy = context.connect_channel_peer(SessionType::Inbound);
+    let banned = context.connect_channel_peer(SessionType::Inbound);
+    context.ban(&banned, 0);
+
+    context.update_peer_filter(&healthy).await;
+    context.update_peer_filter(&banned).await;
+    assert!(context.sync_status(&healthy).is_passive_syncing());
+    assert!(!context.sync_status(&banned).is_passive_syncing());
+}
