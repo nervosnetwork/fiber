@@ -954,12 +954,10 @@ fn test_udt_reserve_exposure_with_long_shutdown_script() {
 #[tokio::test]
 async fn test_tx_complete_persists_bootstrap_settlement_for_watchtower_replay_before_commitment_signed(
 ) {
-    use std::sync::{Arc, Mutex};
-
-    type RecordedRegistrations = Arc<Mutex<Vec<(Hash256, SettlementData, ChannelFeatures)>>>;
+    type RecordedRegistration = (Hash256, SettlementData, ChannelFeatures);
 
     struct RecordingNetworkActor {
-        recorded: RecordedRegistrations,
+        tx: tokio::sync::mpsc::UnboundedSender<RecordedRegistration>,
     }
 
     #[async_trait::async_trait]
@@ -987,25 +985,18 @@ async fn test_tx_complete_persists_bootstrap_settlement_for_watchtower_replay_be
                 channel_features,
             )) = message
             {
-                self.recorded
-                    .lock()
-                    .unwrap()
-                    .push((channel_id, settlement_data, channel_features));
+                let _ = self
+                    .tx
+                    .send((channel_id, settlement_data, channel_features));
             }
             Ok(())
         }
     }
 
-    let recorded: RecordedRegistrations = Arc::new(Mutex::new(Vec::new()));
-    let (network, net_task) = Actor::spawn(
-        None,
-        RecordingNetworkActor {
-            recorded: Arc::clone(&recorded),
-        },
-        (),
-    )
-    .await
-    .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (network, net_task) = Actor::spawn(None, RecordingNetworkActor { tx }, ())
+        .await
+        .unwrap();
     let (myself, channel_task) = Actor::spawn(None, NoticeChannelMailbox, ()).await.unwrap();
     let (store, _dir) = crate::tests::test_utils::generate_store();
 
@@ -1046,14 +1037,13 @@ async fn test_tx_complete_persists_bootstrap_settlement_for_watchtower_replay_be
         .await
         .expect("TxComplete should succeed");
 
-    // Flush RecordingNetworkActor and capture the original watchtower registration.
-    tokio::task::yield_now().await;
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    let original = recorded.lock().unwrap().clone();
-    assert_eq!(
-        original.len(),
-        1,
-        "TxComplete must emit initial RemoteTxComplete watchtower registration"
+    let original = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+        .await
+        .expect("timed out waiting for initial RemoteTxComplete")
+        .expect("TxComplete must emit initial RemoteTxComplete watchtower registration");
+    assert!(
+        rx.try_recv().is_err(),
+        "TxComplete must emit exactly one initial RemoteTxComplete"
     );
 
     // Persist immediately after TxComplete and reload from store (simulating crash & restart
@@ -1067,7 +1057,6 @@ async fn test_tx_complete_persists_bootstrap_settlement_for_watchtower_replay_be
         "bootstrap_settlement must be persisted on TxComplete"
     );
 
-    recorded.lock().unwrap().clear();
     let actor = ChannelActor::new(
         restored.local_pubkey,
         restored.remote_pubkey,
@@ -1077,12 +1066,17 @@ async fn test_tx_complete_persists_bootstrap_settlement_for_watchtower_replay_be
     );
     actor.replay_effects_v2(&restored);
 
-    tokio::task::yield_now().await;
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    let replayed = recorded.lock().unwrap().clone();
+    let replayed = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+        .await
+        .expect("timed out waiting for replayed RemoteTxComplete")
+        .expect("replay_effects_v2 must emit RemoteTxComplete after restart");
     assert_eq!(
         replayed, original,
         "replayed watchtower registration after restart before CommitmentSignedV2 must match original"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "replay_effects_v2 must emit exactly one RemoteTxComplete"
     );
 
     myself.stop(None);
