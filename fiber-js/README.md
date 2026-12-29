@@ -7,7 +7,7 @@ This is a JavaScript wrapper over Fiber wasm, to make Fiber wasm usable in JavaS
 In the root of fiber, run:
 ```
 npm install
-npm build -ws
+npm run build -ws
 ```
 After that, `fiber-js` will be ready to use in npm.
 
