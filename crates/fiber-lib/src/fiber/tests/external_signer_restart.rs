@@ -2,7 +2,7 @@ use crate::tests::TestChannelMessage;
 use ckb_types::{
     core::FeeRate,
     packed::{Script, Transaction},
-    prelude::{AsTransactionBuilder, Entity},
+    prelude::{AsTransactionBuilder, Entity, Pack},
 };
 use fiber_json_types::{
     ChannelSigningStatus, ChannelSigningTransition, GetChannelSigningStatusParams,
@@ -76,7 +76,7 @@ impl RestartableExternalSigner {
 fn mock_sign_external_funding_tx(unsigned_tx: &Transaction) -> Transaction {
     unsigned_tx
         .as_advanced_builder()
-        .set_witnesses(vec![ckb_types::packed::Bytes::default()])
+        .set_witnesses(vec![[9u8; 65].pack()])
         .build()
         .data()
 }

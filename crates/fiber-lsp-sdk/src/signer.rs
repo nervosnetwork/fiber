@@ -1137,7 +1137,7 @@ impl<S: SignerStore> ChannelSigner<S> {
             .as_ref()
             .ok_or_else(|| crate::commitment::invalid("missing opening terms"))?;
         let record = commitment.lifecycle.find(&authorization.source)?;
-        crate::onchain::validate(&content, &authorization, record, chain).await?;
+        crate::onchain::validate(&content, &authorization, record, commitment, chain).await?;
         Ok(PreparedSigning {
             data: prepared,
             validation: PreparedValidation::Onchain { authorization },
@@ -1171,6 +1171,7 @@ impl<S: SignerStore> ChannelSigner<S> {
             content,
             authorization,
             commitment.lifecycle.find(&authorization.source)?,
+            commitment,
             chain,
         )
         .await?;

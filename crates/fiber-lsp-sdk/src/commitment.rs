@@ -56,7 +56,7 @@ impl CommitmentParameters {
                 "invalid relative epoch delay or network epoch duration",
             ));
         }
-        let epoch = ckb_types::core::EpochNumberWithFraction::from_full_value(
+        let epoch = ckb_types::core::EpochNumberWithFraction::from_full_value_unchecked(
             since & 0x00ff_ffff_ffff_ffff,
         );
         if epoch.length() == 0 || epoch.index() >= epoch.length() {
