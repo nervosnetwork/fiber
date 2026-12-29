@@ -194,6 +194,165 @@ fn channel_ready_retry_debounce_coalesces_pending_trailing_scan() {
 }
 
 #[test]
+fn mpp_recovery_scan_coalesces_up_events_without_losing_trailing_retry() {
+    let mut last_scan = None;
+    let mut trailing_scheduled = false;
+
+    assert_eq!(
+        decide_mpp_recovery_scan(&mut last_scan, &mut trailing_scheduled, 1_000),
+        ChannelReadyRetryScanDecision::ScanNow
+    );
+    assert_eq!(last_scan, Some(1_000));
+
+    assert_eq!(
+        decide_mpp_recovery_scan(&mut last_scan, &mut trailing_scheduled, 2_000),
+        ChannelReadyRetryScanDecision::ScheduleTrailing(Duration::from_millis(9_000))
+    );
+    assert_eq!(
+        decide_mpp_recovery_scan(&mut last_scan, &mut trailing_scheduled, 3_000),
+        ChannelReadyRetryScanDecision::AlreadyScheduled
+    );
+    assert_eq!(last_scan, Some(1_000));
+
+    assert_eq!(
+        decide_mpp_recovery_scan(&mut last_scan, &mut trailing_scheduled, 11_000),
+        ChannelReadyRetryScanDecision::AlreadyScheduled
+    );
+    assert_eq!(last_scan, Some(1_000));
+
+    trailing_scheduled = false;
+    assert_eq!(
+        decide_mpp_recovery_scan(&mut last_scan, &mut trailing_scheduled, 11_000),
+        ChannelReadyRetryScanDecision::ScanNow
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn repeated_unrelated_channel_up_does_not_repeat_mpp_pathfinding() {
+    use crate::fiber::graph::ChannelInfo;
+    use crate::fiber::payment::SendPaymentDataBuilder;
+    use crate::gen_rand_sha256_hash;
+    use crate::tests::test_utils::{create_n_nodes_network, MIN_RESERVED_CKB};
+    use fiber_types::PaymentHopData;
+
+    let funding = (100_000_000_000, MIN_RESERVED_CKB);
+    let (nodes, channels) =
+        create_n_nodes_network(&[((0, 1), funding), ((0, 2), funding)], 4).await;
+    let [mut payer, mut first_hop, mut unrelated, mut payee] =
+        nodes.try_into().expect("four nodes");
+    let unrelated_channel = ChannelInfo::try_from(&payer.get_channel_actor_state(channels[1]))
+        .expect("ready unrelated channel");
+    let payment_hash = gen_rand_sha256_hash();
+    let request = SendPaymentDataBuilder::new(payee.pubkey, 1_000, payment_hash)
+        .max_fee_amount(Some(100))
+        .allow_mpp(true)
+        .max_parts(Some(2))
+        .build()
+        .expect("MPP request");
+    let mut session = PaymentSession::new_session(&payer.store, request, 12);
+    session.set_inflight_status();
+    let mut attempt = session.new_attempt(
+        1,
+        payer.pubkey,
+        payee.pubkey,
+        vec![
+            PaymentHopData {
+                amount: 500,
+                next_hop: Some(first_hop.pubkey),
+                funding_tx_hash: payer
+                    .get_channel_funding_tx(&channels[0])
+                    .expect("first-hop funding tx"),
+                ..Default::default()
+            },
+            PaymentHopData {
+                amount: 500,
+                ..Default::default()
+            },
+        ],
+    );
+    attempt.tried_times = attempt.try_limit + 1;
+    attempt.set_failed_status("first hop was unavailable", true);
+    payer.store.insert_payment_session(session);
+    payer.store.insert_attempt(attempt);
+    assert!(can_recover_failed_mpp_part(
+        &payer.store.get_payment_session(payment_hash).unwrap(),
+        &payer.store
+    ));
+    assert!(payer
+        .store
+        .get_payment_hashes_with_channel_index()
+        .contains(&payment_hash));
+    first_hop.stop().await;
+    unrelated.stop().await;
+    payee.stop().await;
+    payer.restart().await;
+    assert!(payer
+        .store
+        .get_payment_hashes_with_channel_index()
+        .contains(&payment_hash));
+
+    let up = || {
+        NetworkActorMessage::Fiber(FiberActorMessage::Event(
+            FiberActorEvent::OwnedChannelUpdateEvent(OwnedChannelUpdateEvent::Up(
+                unrelated_channel.clone(),
+            )),
+        ))
+    };
+    let baseline = payer
+        .get_payment_find_path_count(payment_hash)
+        .await
+        .unwrap_or(0);
+    payer.network_actor.send_message(up()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if payer
+                .get_payment_find_path_count(payment_hash)
+                .await
+                .unwrap_or(0)
+                > baseline
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first recovery searched for a route");
+    let first_scan_count = payer
+        .get_payment_find_path_count(payment_hash)
+        .await
+        .expect("first pathfind count");
+    for _ in 0..3 {
+        payer.network_actor.send_message(up()).unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        payer.get_payment_find_path_count(payment_hash).await,
+        Some(first_scan_count),
+        "repeated unrelated Up must not repeat MPP pathfinding immediately"
+    );
+
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            if payer.get_payment_find_path_count(payment_hash).await == Some(first_scan_count + 1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("one trailing recovery scan after the debounce interval");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        payer.get_payment_find_path_count(payment_hash).await,
+        Some(first_scan_count + 1),
+        "three repeated Up events must schedule only one trailing scan"
+    );
+    payer.stop().await;
+}
+
+#[test]
 fn completed_force_closed_channel_does_not_need_offline_reconciliation() {
     let waiting = ChannelState::Closed(
         CloseFlags::UNCOOPERATIVE_REMOTE | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
