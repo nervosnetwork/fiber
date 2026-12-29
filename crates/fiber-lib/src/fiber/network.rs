@@ -3760,7 +3760,7 @@ where
                     }
                 }
 
-                self.retry_hold_tlc_sets(&myself);
+                self.retry_hold_tlc_sets(&myself, false);
             }
             FiberActorCommand::OpenChannel(open_channel, reply) => {
                 let network_graph = self.network_graph.clone();
@@ -5397,7 +5397,7 @@ where
         SettleOnChainFulfilledInvoiceCommand::new(payment_hash, &self.store).run();
     }
 
-    fn retry_hold_tlc_sets(&self, myself: &FiberActorRef) {
+    fn retry_hold_tlc_sets(&self, myself: &FiberActorRef, rearm_timeouts: bool) {
         let current_time = now_timestamp_as_millis_u64();
         for (payment_hash, hold_tlcs) in self.store.get_node_hold_tlcs() {
             if self.store.get_preimage(&payment_hash).is_some() {
@@ -5406,6 +5406,9 @@ where
                         FiberActorCommand::SettleReceivedHoldTlcSet(payment_hash),
                     ))
                     .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+            }
+
+            if self.store.get_invoice_status(&payment_hash) == Some(CkbInvoiceStatus::Received) {
                 continue;
             }
 
@@ -5425,6 +5428,18 @@ where
                         ))
                         .expect(ASSUME_NETWORK_MYSELF_ALIVE);
                 }
+            } else if rearm_timeouts {
+                for hold_tlc in hold_tlcs {
+                    let delay =
+                        Duration::from_millis(hold_tlc.hold_expire_at.saturating_sub(current_time));
+                    myself.send_after(delay, move || {
+                        FiberActorMessage::new_command(FiberActorCommand::TimeoutHoldTlc(
+                            payment_hash,
+                            hold_tlc.channel_id,
+                            hold_tlc.tlc_id,
+                        ))
+                    });
+                }
             }
         }
     }
@@ -5436,7 +5451,7 @@ where
         payment_hashes: HashSet<PaymentSessionKey>,
     ) {
         // Trigger hold tlc fulfill retry and timeout checks at startup.
-        self.retry_hold_tlc_sets(myself);
+        self.retry_hold_tlc_sets(myself, true);
         // Recover only channel-owned work and indexed attempts. Scanning payment
         // history here makes every restart grow with the node's lifetime traffic.
         for payment_hash in payment_hashes {
