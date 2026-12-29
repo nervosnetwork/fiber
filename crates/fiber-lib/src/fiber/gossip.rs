@@ -2224,6 +2224,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         );
 
         let mut verified_sorted_messages = Vec::with_capacity(complete_messages.len());
+        let mut newly_persisted_channel_outpoints = HashSet::new();
 
         // Clone data for concurrent verification, so we don't hold &mut self
         // while futures are in-flight (CAs need slow CKB RPCs).
@@ -2269,6 +2270,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                     if let BroadcastMessage::ChannelAnnouncement(ca) = &message {
                         self.verified_spent_channel_outpoints
                             .remove(&ca.channel_outpoint);
+                        newly_persisted_channel_outpoints.insert(ca.channel_outpoint.clone());
                     }
                     if is_newly_applied {
                         self.latest_remote_broadcast_timestamp
@@ -2329,62 +2331,70 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         }
 
         // After concurrent verification, some CUs may now have their CAs
-        // available (just verified above). Re-check and process remaining.
-        let mut recheck_complete = HashMap::<BroadcastMessage, Vec<Pubkey>>::new();
-        for (peer, msgs) in &self.messages_to_be_saved {
-            for msg in msgs {
-                if self.has_dependencies_available(msg) {
-                    recheck_complete.entry(msg.clone()).or_default().push(*peer);
-                }
-            }
-        }
-        let mut recheck_complete = recheck_complete.into_iter().collect::<Vec<_>>();
-        recheck_complete.sort_unstable_by(|(lhs, _), (rhs, _)| lhs.cmp(rhs));
-        for (message, peers) in recheck_complete {
-            if self.should_defer_message_verification(&message) {
-                continue;
-            }
-            match verify_and_save_broadcast_message(
-                &message,
-                &self.store,
-                &self.chain_actor,
-                &self.chain_client,
-            )
-            .await
-            {
-                Ok((verified_message, is_newly_applied)) => {
-                    self.remove_pending_message(&message, &peers);
-                    if is_newly_applied {
-                        self.latest_remote_broadcast_timestamp
-                            .fetch_max(verified_message.cursor().timestamp, Ordering::AcqRel);
-                        observe_applied_broadcast_message();
-                        observe_applied_propagation_latency(&verified_message);
-                    } else {
-                        observe_duplicate_broadcast_message();
+        // available (just persisted above). Re-check only those CUs so deferred
+        // CAs are never re-verified synchronously in the same tick and CUs whose
+        // CAs were not persisted are never verified against an absent CA.
+        if !newly_persisted_channel_outpoints.is_empty() {
+            let mut recheck_complete = HashMap::<BroadcastMessage, Vec<Pubkey>>::new();
+            for (peer, msgs) in &self.messages_to_be_saved {
+                for msg in msgs {
+                    if let BroadcastMessage::ChannelUpdate(cu) = msg {
+                        if newly_persisted_channel_outpoints.contains(&cu.channel_outpoint)
+                            && self
+                                .store
+                                .get_latest_channel_announcement(&cu.channel_outpoint)
+                                .is_some()
+                        {
+                            recheck_complete.entry(msg.clone()).or_default().push(*peer);
+                        }
                     }
-                    verified_sorted_messages.push(verified_message);
                 }
-                Err(VerifyBroadcastMessageError::DeferredChannelAnnouncementVerification(_, _)) => {
-                }
-                Err(error) => {
-                    self.remove_pending_message(&message, &peers);
-                    observe_rejected_broadcast_message(error.rejected_broadcast_metrics_reason());
-                    trace!(
-                        "Failed to verify and save message {:?} from peers {:?}: {:?}",
-                        message,
-                        peers,
-                        error
-                    );
-                    if let Some(violation) =
-                        classify_verify_and_save_broadcast_message_error(&message, &error)
-                    {
-                        for peer in peers {
-                            self.gossip_actor
-                                .send_message(GossipActorMessage::MaliciousPeerFound {
-                                    peer,
-                                    violation,
-                                })
-                                .expect("gossip actor alive");
+            }
+            let mut recheck_complete = recheck_complete.into_iter().collect::<Vec<_>>();
+            recheck_complete.sort_unstable_by(|(lhs, _), (rhs, _)| lhs.cmp(rhs));
+            for (message, peers) in recheck_complete {
+                match verify_and_save_broadcast_message(
+                    &message,
+                    &self.store,
+                    &self.chain_actor,
+                    &self.chain_client,
+                )
+                .await
+                {
+                    Ok((verified_message, is_newly_applied)) => {
+                        self.remove_pending_message(&message, &peers);
+                        if is_newly_applied {
+                            self.latest_remote_broadcast_timestamp
+                                .fetch_max(verified_message.cursor().timestamp, Ordering::AcqRel);
+                            observe_applied_broadcast_message();
+                            observe_applied_propagation_latency(&verified_message);
+                        } else {
+                            observe_duplicate_broadcast_message();
+                        }
+                        verified_sorted_messages.push(verified_message);
+                    }
+                    Err(error) => {
+                        self.remove_pending_message(&message, &peers);
+                        observe_rejected_broadcast_message(
+                            error.rejected_broadcast_metrics_reason(),
+                        );
+                        trace!(
+                            "Failed to verify and save message {:?} from peers {:?}: {:?}",
+                            message,
+                            peers,
+                            error
+                        );
+                        if let Some(violation) =
+                            classify_verify_and_save_broadcast_message_error(&message, &error)
+                        {
+                            for peer in peers {
+                                self.gossip_actor
+                                    .send_message(GossipActorMessage::MaliciousPeerFound {
+                                        peer,
+                                        violation,
+                                    })
+                                    .expect("gossip actor alive");
+                            }
                         }
                     }
                 }
@@ -2458,18 +2468,41 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         if MAX_NUM_CONCURRENT_QUERY_TASKS == self.num_query_tasks_running {
             return;
         }
-        let peers_to_query =
-            self.messages_to_be_saved
-                .keys()
-                .filter(|peer| {
-                    !self.in_flight_query_peers.contains(*peer)
-                        && self.messages_to_be_saved.get(peer).is_some_and(|messages| {
-                            messages.iter().any(Self::message_requires_query)
-                        })
-                })
-                .take(MAX_NUM_CONCURRENT_QUERY_TASKS - self.num_query_tasks_running)
-                .cloned()
-                .collect::<Vec<_>>();
+        // Snapshot in-memory ChannelAnnouncement outpoints before removing any peer entries so
+        // ChannelUpdates waiting on a deferred ChannelAnnouncement stay buffered and are not
+        // redundantly queried or re-submitted through the passive ChannelUpdate rate limiter.
+        let in_memory_channel_outpoints: HashSet<OutPoint> = self
+            .messages_to_be_saved
+            .values()
+            .flatten()
+            .filter_map(|message| match message {
+                BroadcastMessage::ChannelAnnouncement(ca) => Some(ca.channel_outpoint.clone()),
+                _ => None,
+            })
+            .collect();
+        let store = &self.store;
+        let needs_dependency_query = |message: &BroadcastMessage| match message {
+            BroadcastMessage::ChannelUpdate(cu) => {
+                !in_memory_channel_outpoints.contains(&cu.channel_outpoint)
+                    && store
+                        .get_latest_channel_announcement(&cu.channel_outpoint)
+                        .is_none()
+            }
+            _ => false,
+        };
+        let peers_to_query = self
+            .messages_to_be_saved
+            .keys()
+            .filter(|peer| {
+                !self.in_flight_query_peers.contains(*peer)
+                    && self
+                        .messages_to_be_saved
+                        .get(peer)
+                        .is_some_and(|messages| messages.iter().any(&needs_dependency_query))
+            })
+            .take(MAX_NUM_CONCURRENT_QUERY_TASKS - self.num_query_tasks_running)
+            .cloned()
+            .collect::<Vec<_>>();
         self.num_query_tasks_running += peers_to_query.len();
 
         for peer in peers_to_query {
@@ -2483,7 +2516,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             let (messages_requiring_query, retained_messages): (Vec<_>, Vec<_>) =
                 incomplete_messages
                     .into_iter()
-                    .partition(Self::message_requires_query);
+                    .partition(&needs_dependency_query);
             if !retained_messages.is_empty() {
                 self.messages_to_be_saved
                     .insert(peer, retained_messages.into_iter().collect());
