@@ -41,7 +41,9 @@ use turmoil::net::{TcpListener, TcpStream};
 use crate::host::{record, Trace, NAMES};
 
 const RPC_PORT: u16 = 7200;
-const RPC_TIMEOUT: Duration = Duration::from_millis(150);
+// Must exceed 4x `wan_max_latency_ms` (up to 250ms one-way) so fresh TCP connect + RPC
+// round-trips do not spuriously time out on high-latency WAN profiles.
+const RPC_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_RPC_FRAME: usize = 1 << 20;
 
 #[derive(Serialize, Deserialize)]
