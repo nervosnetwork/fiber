@@ -501,8 +501,6 @@ pub(super) fn channel_immutable_key(id: &Hash256) -> Vec<u8> {
 }
 
 /// Queue the two channel records plus their indexes into one atomic batch.
-// `store` is only read by the debug assertion.
-#[cfg_attr(not(debug_assertions), allow(unused_variables))]
 pub(super) fn stage_channel_actor_state(
     store: &Store,
     batch: &mut impl BatchWriter,
@@ -513,6 +511,22 @@ pub(super) fn stage_channel_actor_state(
     let channel_state = state.state;
     let remote_pubkey = state.get_remote_pubkey();
     let funding_outpoint = state.get_funding_transaction_outpoint();
+    if write_immutable {
+        // Funding collaboration can replace the transaction. Retire the previous
+        // outpoint in the same transaction that publishes its replacement.
+        let previous_outpoint = store
+            .get(channel_immutable_key(&id))
+            .and_then(|record| {
+                deserialize_from::<ChannelImmutableData>(&record, "ChannelImmutableState")
+                    .funding_tx
+            })
+            .map(|tx| OutPoint::new(tx.calc_tx_hash(), 0));
+        if let Some(previous) =
+            previous_outpoint.filter(|old| Some(old) != funding_outpoint.as_ref())
+        {
+            batch.delete(KeyValue::OutPointChannelId(previous, id).key());
+        }
+    }
 
     let kv = KeyValue::PubkeyChannelId((remote_pubkey, id), channel_state);
     batch.put(kv.key(), kv.value());
@@ -2414,6 +2428,62 @@ impl NetworkGraphStateStore for Store {
         batch.commit();
         if is_public {
             self.publish_payment_result(payment_hash);
+        }
+    }
+
+    fn insert_payment_session_and_attempt(&self, session: PaymentSession, attempt: Attempt) {
+        assert_ne!(attempt.id, 0, "Attempt ID should not be zero");
+        assert_eq!(
+            session.session_key(),
+            attempt.session_key(),
+            "Payment session and attempt must belong to the same session"
+        );
+
+        let payment_hash = session.payment_hash();
+        let is_public = session.request.upstream_tlc_key.is_none();
+        let first_hop_outpoint = attempt.first_hop_channel_outpoint().cloned();
+        let previous = self.get_attempt(attempt.session_key(), attempt.id);
+        let previous_outpoint = previous
+            .as_ref()
+            .and_then(|a| a.first_hop_channel_outpoint());
+
+        let mut batch = self.batch();
+
+        let session_kv = KeyValue::PaymentSession(session.session_key(), session);
+        batch.put(session_kv.key(), session_kv.value());
+
+        let attempt_kv = KeyValue::Attempt((attempt.session_key(), attempt.id), attempt.clone());
+        batch.put(attempt_kv.key(), attempt_kv.value());
+
+        // Keep session creation, first attempt, and wake-up index in one atomic batch
+        // so a crash cannot leave an unindexed `Created` session that restart skips.
+        if previous.is_none() || previous_outpoint != first_hop_outpoint.as_ref() {
+            if let Some(outpoint) = previous_outpoint {
+                batch.delete(
+                    KeyValue::AttemptChannelIndex((
+                        outpoint.clone(),
+                        attempt.session_key(),
+                        attempt.id,
+                    ))
+                    .key(),
+                );
+            }
+            if let Some(outpoint) = first_hop_outpoint {
+                let index_kv =
+                    KeyValue::AttemptChannelIndex((outpoint, attempt.session_key(), attempt.id));
+                batch.put(index_kv.key(), index_kv.value());
+            }
+        }
+
+        batch.commit();
+        if is_public {
+            self.publish_payment_result(payment_hash);
+        }
+        if attempt.upstream_tlc_key.is_none() {
+            self.notify(StoreChange::PutAttempt {
+                payment_hash: attempt.payment_hash,
+                attempt_status: attempt.status,
+            });
         }
     }
 

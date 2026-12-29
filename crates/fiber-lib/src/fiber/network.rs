@@ -5358,6 +5358,40 @@ where
                         FiberActorCommand::PaymentTlcUpdated(session.session_key()),
                     ))
                     .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+                // If an attempt's first-hop channel is already closed or missing and does not
+                // own the attempt, that channel will never come back online to trigger
+                // `retry_pending_payments_for_channel`. Retry it directly so orphan `Created`
+                // / `Retrying` attempts cannot remain stuck forever.
+                if !session.status.is_final() {
+                    for attempt in session.attempts() {
+                        if matches!(
+                            attempt.status,
+                            fiber_types::AttemptStatus::Created
+                                | fiber_types::AttemptStatus::Retrying
+                        ) {
+                            let first_hop_unavailable = attempt
+                                .first_hop_channel_outpoint()
+                                .map(|outpoint| {
+                                    self.store
+                                        .get_channel_state_by_outpoint(outpoint)
+                                        .is_none_or(|ch| {
+                                            ch.is_closed() && !ch.owns_payment_attempt(attempt)
+                                        })
+                                })
+                                .unwrap_or(true);
+                            if first_hop_unavailable {
+                                myself
+                                    .send_message(FiberActorMessage::new_event(
+                                        FiberActorEvent::RetrySendPayment(
+                                            session.session_key(),
+                                            Some(attempt.id),
+                                        ),
+                                    ))
+                                    .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+                            }
+                        }
+                    }
+                }
             } else {
                 // A crash may leave only the index after all work and the final
                 // result were committed. Retire that stale recovery entry.
@@ -6743,7 +6777,11 @@ where
         session_key: PaymentSessionKey,
         init_command: PaymentActorMessage,
     ) -> Result<(), String> {
-        if state.inflight_payments.contains_key(&session_key) {
+        let is_dry_run = matches!(
+            init_command,
+            PaymentActorMessage::SendPayment(ref data, _) if data.dry_run
+        );
+        if !is_dry_run && state.inflight_payments.contains_key(&session_key) {
             error!("Already had a payment actor with the same hash {session_key:?}");
 
             if let PaymentActorMessage::SendPayment(_, reply) = init_command {
@@ -6761,12 +6799,17 @@ where
             session_key,
             init_command,
         };
-        match Actor::spawn_linked(
+        let actor_name = if is_dry_run {
+            None
+        } else {
             Some(format!(
                 "Payment-{} Node({:?})",
                 session_key,
                 myself.get_name(),
-            )),
+            ))
+        };
+        match Actor::spawn_linked(
+            actor_name,
             PaymentActor::new(
                 self.store.clone(),
                 self.network_graph.clone(),
@@ -6784,7 +6827,9 @@ where
                     state.network,
                     format!("payment actor start: {session_key:?}")
                 );
-                state.inflight_payments.insert(session_key, actor);
+                if !is_dry_run {
+                    state.inflight_payments.insert(session_key, actor);
+                }
                 Ok(())
             }
             Err(err) => {
@@ -6837,6 +6882,15 @@ where
             request.funding_fee_rate,
             request.udt_type_script.is_some(),
         );
+        if !state.channels.contains_key(&channel_id)
+            || state.store.get_channel_actor_state(&channel_id).is_none()
+        {
+            debug!(
+                "Skipping do_update_channel_funding: channel {:?} no longer exists (likely aborted)",
+                channel_id
+            );
+            return Ok(());
+        }
         let prev_funding_tx_hash = state
             .store
             .get_channel_actor_state(&channel_id)
@@ -6908,7 +6962,7 @@ where
             let tx_json = serde_json::to_string(&tx_json).unwrap_or_default();
             debug!(target: "fnn::fiber::network::funding", "Funding transaction updated on our part (attempt {}/{}): {}", retry_count + 1, FUNDING_RETRY_MAX_TOTAL_ATTEMPTS, tx_json);
         }
-        state
+        if let Err(err) = state
             .send_command_to_channel(
                 channel_id,
                 ChannelCommand::TxCollaborationCommand(TxCollaborationCommand::TxUpdate(
@@ -6917,7 +6971,13 @@ where
                     },
                 )),
             )
-            .await?;
+            .await
+        {
+            let _ = self
+                .chain_actor
+                .send_message(CkbChainMessage::RemoveFundingTx(tx.hash().into()));
+            return Err(err);
+        }
         Ok(())
     }
 
