@@ -1009,19 +1009,22 @@ pub(crate) fn expire_channel_external_signing_requests<S: WatchtowerStore>(
 /// Reconciles watchtower-held cells against current chain/mempool state, releasing holds for
 /// transactions that are neither in the mempool (`Pending`/`Proposed`) nor `Committed` on chain.
 fn reconcile_watchtower_held_cells(ckb_client: &CkbRpcClient, now_ms: u64) {
-    for tx_hash in crate::ckb::held_cells::watchtower_held_tx_hashes(now_ms) {
+    crate::ckb::held_cells::reconcile_watchtower_holds(now_ms, |tx_hash| {
         match ckb_client.get_transaction(tx_hash.into()) {
             Ok(Some(resp))
                 if matches!(
                     resp.tx_status.status,
                     Status::Pending | Status::Proposed | Status::Committed
-                ) => {}
+                ) =>
+            {
+                Some(true)
+            }
             Ok(_) => {
                 info!(
                     %tx_hash,
                     "Watchtower transaction no longer on chain or in pool; releasing held cells"
                 );
-                crate::ckb::held_cells::release_for_watchtower_tx(tx_hash);
+                Some(false)
             }
             Err(err) => {
                 debug!(
@@ -1029,16 +1032,17 @@ fn reconcile_watchtower_held_cells(ckb_client: &CkbRpcClient, now_ms: u64) {
                     "Failed to query watchtower transaction status while reconciling held cells: {:?}",
                     err
                 );
+                None
             }
         }
-    }
+    });
 }
 
 /// Holds the cells `tx` spends (`held_cells`), and locks them in `cell_collector` for the rest of
 /// this round.
 fn hold_sent(tx: &TransactionView, cell_collector: &mut dyn CellCollector) {
     let cells: Vec<OutPoint> = tx.input_pts_iter().collect();
-    crate::ckb::held_cells::hold_for_watchtower_tx(
+    crate::ckb::held_cells::hold_for_watchtower(
         tx.hash().into(),
         cells.iter().cloned(),
         crate::now_timestamp_as_millis_u64(),
@@ -2739,21 +2743,27 @@ fn build_settlement_tx<S: WatchtowerStore>(
     let is_udt_channel = channel_data.funding_udt_type_script.is_some();
     let self_fundable_min =
         fiber_types::watchtower::EXTERNAL_SELF_FUNDABLE_CKB_MIN_CAPACITY as u128;
+    // Field declaration order defines the derived `Ord` ranking (highest to lowest priority).
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    struct TlcPriority {
+        self_fundable: bool,
+        with_preimage: bool,
+        rev_expiry: std::cmp::Reverse<u64>,
+        amount: u128,
+    }
+
     // Rank eligible TLC candidates so raced preimage claims always outrank non-raced timeouts
     // (earliest expiry first), while preserving self-fundable CKB priority for externally funded
     // channels so a wallet without spare cells does not starve behind a smaller or timeout TLC.
-    let tlc_candidate_priority = |with_preimage: bool,
-                                  expiry: u64,
-                                  amount: u128|
-     -> (bool, bool, std::cmp::Reverse<u64>, u128) {
+    let tlc_candidate_priority = |with_preimage: bool, expiry: u64, amount: u128| -> TlcPriority {
         let self_fundable =
             external_signer && !is_udt_channel && with_preimage && amount >= self_fundable_min;
-        (
+        TlcPriority {
             self_fundable,
             with_preimage,
-            std::cmp::Reverse(expiry),
+            rev_expiry: std::cmp::Reverse(expiry),
             amount,
-        )
+        }
     };
     let is_unlock_pending = |base_settlement_witness: &[u8], unlock: &Unlock| -> bool {
         let Some(ext) = existing_external_state.as_ref() else {
@@ -2787,154 +2797,58 @@ fn build_settlement_tx<S: WatchtowerStore>(
         .lock(fee_provider_lock_script.clone())
         .build();
 
-    let mut two_parties_all_settled = false;
-    let (unlock, mut unlock_amount, unlock_key, new_settlement_witness) = match settlement_witness {
-        Some(mut sw) => {
-            if sw.update() {
-                if sw.pending_htlcs.len() != tracked_tlcs.len()
-                    || sw.pending_htlcs.iter().zip(tracked_tlcs).any(
-                        |(witness_tlc, tracked_tlc)| {
-                            witness_tlc.to_witness() != tracked_tlc.witness
-                        },
-                    )
-                {
-                    warn!(
+    let (unlock, mut unlock_amount, unlock_key, new_settlement_witness, other_party_settled) =
+        match settlement_witness {
+            Some(mut sw) => {
+                if sw.update() {
+                    if sw.pending_htlcs.len() != tracked_tlcs.len()
+                        || sw.pending_htlcs.iter().zip(tracked_tlcs).any(
+                            |(witness_tlc, tracked_tlc)| {
+                                witness_tlc.to_witness() != tracked_tlc.witness
+                            },
+                        )
+                    {
+                        warn!(
                         "Current settlement witness does not match the verified TLC identity mapping for channel {:?}",
                         channel_data.channel_id
                     );
-                    return Ok(None);
-                }
-                let local_pubkey_hash = channel_data_local_settlement_pubkey_hash(&channel_data);
-                debug!("channel_data local_settlement_key pubkey hash: {:?}，sw settlement_remote_pubkey_hash: {:?}, sw settlement_local_pubkey_hash: {:?}, for_remote: {}",
-                    local_pubkey_hash, sw.settlement_remote_pubkey_hash, sw.settlement_local_pubkey_hash, for_remote);
-                let (
-                    our_slot,
-                    other_slot,
-                    our_balance_amount,
-                    other_balance_amount,
-                    balance_unlock_type,
-                ) = if for_remote {
-                    (
-                        sw.settlement_local_pubkey_hash,
-                        sw.settlement_remote_pubkey_hash,
-                        sw.settlement_local_amount,
-                        sw.settlement_remote_amount,
-                        0xFFu8,
-                    )
-                } else {
-                    (
-                        sw.settlement_remote_pubkey_hash,
-                        sw.settlement_local_pubkey_hash,
-                        sw.settlement_remote_amount,
-                        sw.settlement_local_amount,
-                        0xFEu8,
-                    )
-                };
-                let local_balance_unsettled = our_slot == local_pubkey_hash;
-                if !local_balance_unsettled && our_slot != [0u8; 20] {
-                    return Ok(None);
-                }
-                let other_party_settled = other_slot == [0u8; 20] && other_balance_amount == 0;
-                let immediate_terminal_sweep =
-                    local_balance_unsettled && other_party_settled && sw.pending_htlcs.is_empty();
-                if immediate_terminal_sweep {
-                    two_parties_all_settled = true;
-                    (
-                        Unlock {
-                            unlock_type: balance_unlock_type,
-                            with_preimage: false,
-                            signature: [0u8; 65],
-                            preimage: None,
-                        },
-                        our_balance_amount,
-                        channel_data.local_settlement_key.clone(),
-                        sw.to_witness(),
-                    )
-                } else {
-                    let mut pending_tlcs_count = sw.pending_htlcs.len();
-                    let mut all_tlcs_expired = true;
-                    let mut unlock_option: Option<(Unlock, u128, Option<Privkey>)> = None;
-                    let mut best_priority: Option<(bool, bool, std::cmp::Reverse<u64>, u128)> =
-                        None;
-                    for (i, tlc) in sw.pending_htlcs.iter().enumerate() {
-                        let expiry = match tlc.absolute_expiry() {
-                            Some(expiry) => expiry,
-                            None => {
-                                all_tlcs_expired = false;
-                                continue;
-                            }
-                        };
-                        if current_time <= expiry {
-                            all_tlcs_expired = false;
-                        }
-
-                        let candidate = if tlc.is_offered() == for_remote {
-                            if current_time > expiry {
-                                Some((
-                                    Unlock {
-                                        unlock_type: i as u8,
-                                        with_preimage: false,
-                                        signature: [0u8; 65],
-                                        preimage: None,
-                                    },
-                                    tlc.payment_amount,
-                                    None,
-                                ))
-                            } else {
-                                None
-                            }
-                        } else if let Some(preimage) =
-                            verified_watch_preimage(store, self_node_id, &tracked_tlcs[i])
-                        {
-                            Some((
-                                Unlock {
-                                    unlock_type: i as u8,
-                                    with_preimage: true,
-                                    signature: [0u8; 65],
-                                    preimage: Some(preimage),
-                                },
-                                tlc.payment_amount,
-                                None,
-                            ))
-                        } else {
-                            if current_time > expiry {
-                                pending_tlcs_count =
-                                    checked_sub_usize(pending_tlcs_count, 1, "pending TLC count")?;
-                            }
-                            None
-                        };
-                        if let Some(cand) = candidate {
-                            let priority =
-                                tlc_candidate_priority(cand.0.with_preimage, expiry, cand.1);
-                            if best_priority.is_none_or(|best| priority > best) {
-                                best_priority = Some(priority);
-                                unlock_option = Some(cand);
-                            }
-                        }
+                        return Ok(None);
                     }
-
-                    let base_witness = sw.to_witness();
-                    let self_fundable_balance_beats_tlc = external_signer
-                        && !is_udt_channel
-                        && local_balance_unsettled
-                        && !other_party_settled
-                        && all_tlcs_expired
-                        && our_balance_amount >= self_fundable_min
-                        && (best_priority.is_none_or(|(self_fundable, _, _, _)| !self_fundable)
-                            || unlock_option.as_ref().is_some_and(
-                                |(cand_unlock, cand_amount, _)| {
-                                    our_balance_amount > *cand_amount
-                                        && is_unlock_pending(&base_witness, cand_unlock)
-                                },
-                            ));
-                    if local_balance_unsettled
-                        && ((unlock_option.is_none() && pending_tlcs_count == 0)
-                            || self_fundable_balance_beats_tlc)
+                    let local_pubkey_hash =
+                        channel_data_local_settlement_pubkey_hash(&channel_data);
+                    debug!("channel_data local_settlement_key pubkey hash: {:?}，sw settlement_remote_pubkey_hash: {:?}, sw settlement_local_pubkey_hash: {:?}, for_remote: {}",
+                    local_pubkey_hash, sw.settlement_remote_pubkey_hash, sw.settlement_local_pubkey_hash, for_remote);
+                    let (
+                        our_slot,
+                        other_slot,
+                        our_balance_amount,
+                        other_balance_amount,
+                        balance_unlock_type,
+                    ) = if for_remote {
+                        (
+                            sw.settlement_local_pubkey_hash,
+                            sw.settlement_remote_pubkey_hash,
+                            sw.settlement_local_amount,
+                            sw.settlement_remote_amount,
+                            0xFFu8,
+                        )
+                    } else {
+                        (
+                            sw.settlement_remote_pubkey_hash,
+                            sw.settlement_local_pubkey_hash,
+                            sw.settlement_remote_amount,
+                            sw.settlement_local_amount,
+                            0xFEu8,
+                        )
+                    };
+                    let local_balance_unsettled = our_slot == local_pubkey_hash;
+                    if !local_balance_unsettled && our_slot != [0u8; 20] {
+                        return Ok(None);
+                    }
+                    let other_party_settled = other_slot == [0u8; 20] && other_balance_amount == 0;
+                    if local_balance_unsettled && other_party_settled && sw.pending_htlcs.is_empty()
                     {
-                        if other_party_settled {
-                            two_parties_all_settled = true;
-                        }
-                        unlock_option = Some((
+                        (
                             Unlock {
                                 unlock_type: balance_unlock_type,
                                 with_preimage: false,
@@ -2943,82 +2857,42 @@ fn build_settlement_tx<S: WatchtowerStore>(
                             },
                             our_balance_amount,
                             channel_data.local_settlement_key.clone(),
-                        ));
-                    }
-
-                    if let Some((unlock, unlock_amount, private_key)) = unlock_option {
-                        debug!("unlock: {:?}, unlock_amount: {:?}", unlock, unlock_amount);
-                        (unlock, unlock_amount, private_key, base_witness)
+                            sw.to_witness(),
+                            other_party_settled,
+                        )
                     } else {
-                        return Ok(None);
-                    }
-                }
-            } else {
-                return Err(Box::new(RpcError::Other(anyhow!(
-                    "Found an invalid witness commitment cell {:?}",
-                    commitment_cell
-                ))));
-            }
-        }
-        None => {
-            if settlement_data.tlcs.len() != tracked_tlcs.len()
-                || settlement_data.tlcs.iter().zip(tracked_tlcs).any(
-                    |(settlement_tlc, tracked_tlc)| {
-                        settlement_tlc_to_witness(settlement_tlc, for_remote) != tracked_tlc.witness
-                    },
-                )
-            {
-                warn!(
-                    "Initial settlement data does not match the verified TLC identity mapping for channel {:?}",
-                    channel_data.channel_id
-                );
-                return Ok(None);
-            }
-            let mut pending_tlcs_count = settlement_data.tlcs.len();
-            let mut all_tlcs_expired = true;
-            let mut unlock_option: Option<(
-                Unlock,
-                u128,
-                Option<Privkey>,
-                EpochNumberWithFraction,
-            )> = None;
-            let mut best_priority: Option<(bool, bool, std::cmp::Reverse<u64>, u128)> = None;
-            for (i, tlc) in settlement_data.tlcs.iter().enumerate() {
-                if current_time <= tlc.expiry {
-                    all_tlcs_expired = false;
-                }
-                let candidate = match (tlc.tlc_id.is_offered(), for_remote) {
-                    (true, true) | (false, false) => {
-                        let delay = mul(delay_epoch, 2, 3).ok_or_else(|| {
-                            ArithmeticError::new("delay epoch calculation overflows".to_string())
-                        })?;
-                        if cell_header_epoch.to_rational() + delay.to_rational()
-                            <= current_epoch.to_rational()
-                            && current_time > tlc.expiry
-                        {
-                            Some((
-                                Unlock {
-                                    unlock_type: i as u8,
-                                    with_preimage: false,
-                                    signature: [0u8; 65],
-                                    preimage: None,
-                                },
-                                tlc.payment_amount,
-                                tlc.local_key.clone(),
-                                delay,
-                            ))
-                        } else {
-                            None
-                        }
-                    }
-                    _ => {
-                        let delay = mul(delay_epoch, 1, 3).ok_or_else(|| {
-                            ArithmeticError::new("delay epoch calculation overflows".to_string())
-                        })?;
-                        if cell_header_epoch.to_rational() + delay.to_rational()
-                            <= current_epoch.to_rational()
-                        {
-                            if let Some(preimage) =
+                        let mut pending_tlcs_count = sw.pending_htlcs.len();
+                        let mut all_tlcs_expired = true;
+                        let mut unlock_option: Option<(Unlock, u128, Option<Privkey>)> = None;
+                        let mut best_priority: Option<TlcPriority> = None;
+                        for (i, tlc) in sw.pending_htlcs.iter().enumerate() {
+                            let expiry = match tlc.absolute_expiry() {
+                                Some(expiry) => expiry,
+                                None => {
+                                    all_tlcs_expired = false;
+                                    continue;
+                                }
+                            };
+                            if current_time <= expiry {
+                                all_tlcs_expired = false;
+                            }
+
+                            let candidate = if tlc.is_offered() == for_remote {
+                                if current_time > expiry {
+                                    Some((
+                                        Unlock {
+                                            unlock_type: i as u8,
+                                            with_preimage: false,
+                                            signature: [0u8; 65],
+                                            preimage: None,
+                                        },
+                                        tlc.payment_amount,
+                                        None,
+                                    ))
+                                } else {
+                                    None
+                                }
+                            } else if let Some(preimage) =
                                 verified_watch_preimage(store, self_node_id, &tracked_tlcs[i])
                             {
                                 Some((
@@ -3029,14 +2903,10 @@ fn build_settlement_tx<S: WatchtowerStore>(
                                         preimage: Some(preimage),
                                     },
                                     tlc.payment_amount,
-                                    tlc.local_key.clone(),
-                                    delay,
+                                    None,
                                 ))
                             } else {
-                                if cell_header_epoch.to_rational() + delay_epoch.to_rational()
-                                    <= current_epoch.to_rational()
-                                    && current_time > tlc.expiry
-                                {
+                                if current_time > expiry {
                                     pending_tlcs_count = checked_sub_usize(
                                         pending_tlcs_count,
                                         1,
@@ -3044,73 +2914,226 @@ fn build_settlement_tx<S: WatchtowerStore>(
                                     )?;
                                 }
                                 None
+                            };
+                            if let Some(cand) = candidate {
+                                let priority =
+                                    tlc_candidate_priority(cand.0.with_preimage, expiry, cand.1);
+                                if best_priority.is_none_or(|best| priority > best) {
+                                    best_priority = Some(priority);
+                                    unlock_option = Some(cand);
+                                }
                             }
+                        }
+
+                        let base_witness = sw.to_witness();
+                        let self_fundable_balance_beats_tlc = external_signer
+                            && !is_udt_channel
+                            && local_balance_unsettled
+                            && !other_party_settled
+                            && all_tlcs_expired
+                            && our_balance_amount >= self_fundable_min
+                            && (best_priority.is_none_or(|p| !p.self_fundable)
+                                || unlock_option.as_ref().is_some_and(
+                                    |(cand_unlock, cand_amount, _)| {
+                                        our_balance_amount > *cand_amount
+                                            && is_unlock_pending(&base_witness, cand_unlock)
+                                    },
+                                ));
+                        if local_balance_unsettled
+                            && ((unlock_option.is_none() && pending_tlcs_count == 0)
+                                || self_fundable_balance_beats_tlc)
+                        {
+                            unlock_option = Some((
+                                Unlock {
+                                    unlock_type: balance_unlock_type,
+                                    with_preimage: false,
+                                    signature: [0u8; 65],
+                                    preimage: None,
+                                },
+                                our_balance_amount,
+                                channel_data.local_settlement_key.clone(),
+                            ));
+                        }
+
+                        if let Some((unlock, unlock_amount, private_key)) = unlock_option {
+                            debug!("unlock: {:?}, unlock_amount: {:?}", unlock, unlock_amount);
+                            (
+                                unlock,
+                                unlock_amount,
+                                private_key,
+                                base_witness,
+                                other_party_settled,
+                            )
                         } else {
-                            None
+                            return Ok(None);
                         }
                     }
-                };
-                if let Some(cand) = candidate {
-                    let priority = tlc_candidate_priority(cand.0.with_preimage, tlc.expiry, cand.1);
-                    if best_priority.is_none_or(|best| priority > best) {
-                        best_priority = Some(priority);
-                        unlock_option = Some(cand);
-                    }
+                } else {
+                    return Err(Box::new(RpcError::Other(anyhow!(
+                        "Found an invalid witness commitment cell {:?}",
+                        commitment_cell
+                    ))));
                 }
             }
-
-            let full_delay_matured = cell_header_epoch.to_rational() + delay_epoch.to_rational()
-                <= current_epoch.to_rational();
-            let base_witness = settlement_data_to_witness(
-                settlement_data,
-                for_remote,
-                channel_data.local_settlement_pubkey(),
-                channel_data.remote_settlement_key,
-            );
-            let self_fundable_balance_beats_tlc = external_signer
-                && !is_udt_channel
-                && full_delay_matured
-                && all_tlcs_expired
-                && settlement_data.local_amount >= self_fundable_min
-                && (best_priority.is_none_or(|(self_fundable, _, _, _)| !self_fundable)
-                    || unlock_option
-                        .as_ref()
-                        .is_some_and(|(cand_unlock, cand_amount, _, _)| {
-                            settlement_data.local_amount > *cand_amount
-                                && is_unlock_pending(&base_witness, cand_unlock)
-                        }));
-            if (unlock_option.is_none() && pending_tlcs_count == 0)
-                || self_fundable_balance_beats_tlc
-            {
-                if !full_delay_matured {
-                    debug!(
-                        "Commitment cell: {:?} is not ready to settle local",
-                        commitment_cell.out_point.tx_hash
-                    );
+            None => {
+                if settlement_data.tlcs.len() != tracked_tlcs.len()
+                    || settlement_data.tlcs.iter().zip(tracked_tlcs).any(
+                        |(settlement_tlc, tracked_tlc)| {
+                            settlement_tlc_to_witness(settlement_tlc, for_remote)
+                                != tracked_tlc.witness
+                        },
+                    )
+                {
+                    warn!(
+                    "Initial settlement data does not match the verified TLC identity mapping for channel {:?}",
+                    channel_data.channel_id
+                );
                     return Ok(None);
                 }
-                unlock_option = Some((
-                    Unlock {
-                        unlock_type: if for_remote { 0xFF } else { 0xFE },
-                        with_preimage: false,
-                        signature: [0u8; 65],
-                        preimage: None,
-                    },
-                    settlement_data.local_amount,
-                    channel_data.local_settlement_key.clone(),
-                    delay_epoch,
-                ));
-            }
+                let mut pending_tlcs_count = settlement_data.tlcs.len();
+                let mut all_tlcs_expired = true;
+                let mut unlock_option: Option<(
+                    Unlock,
+                    u128,
+                    Option<Privkey>,
+                    EpochNumberWithFraction,
+                )> = None;
+                let mut best_priority: Option<TlcPriority> = None;
+                for (i, tlc) in settlement_data.tlcs.iter().enumerate() {
+                    if current_time <= tlc.expiry {
+                        all_tlcs_expired = false;
+                    }
+                    let candidate = match (tlc.tlc_id.is_offered(), for_remote) {
+                        (true, true) | (false, false) => {
+                            let delay = mul(delay_epoch, 2, 3).ok_or_else(|| {
+                                ArithmeticError::new(
+                                    "delay epoch calculation overflows".to_string(),
+                                )
+                            })?;
+                            if cell_header_epoch.to_rational() + delay.to_rational()
+                                <= current_epoch.to_rational()
+                                && current_time > tlc.expiry
+                            {
+                                Some((
+                                    Unlock {
+                                        unlock_type: i as u8,
+                                        with_preimage: false,
+                                        signature: [0u8; 65],
+                                        preimage: None,
+                                    },
+                                    tlc.payment_amount,
+                                    tlc.local_key.clone(),
+                                    delay,
+                                ))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => {
+                            let delay = mul(delay_epoch, 1, 3).ok_or_else(|| {
+                                ArithmeticError::new(
+                                    "delay epoch calculation overflows".to_string(),
+                                )
+                            })?;
+                            if cell_header_epoch.to_rational() + delay.to_rational()
+                                <= current_epoch.to_rational()
+                            {
+                                if let Some(preimage) =
+                                    verified_watch_preimage(store, self_node_id, &tracked_tlcs[i])
+                                {
+                                    Some((
+                                        Unlock {
+                                            unlock_type: i as u8,
+                                            with_preimage: true,
+                                            signature: [0u8; 65],
+                                            preimage: Some(preimage),
+                                        },
+                                        tlc.payment_amount,
+                                        tlc.local_key.clone(),
+                                        delay,
+                                    ))
+                                } else {
+                                    if cell_header_epoch.to_rational() + delay_epoch.to_rational()
+                                        <= current_epoch.to_rational()
+                                        && current_time > tlc.expiry
+                                    {
+                                        pending_tlcs_count = checked_sub_usize(
+                                            pending_tlcs_count,
+                                            1,
+                                            "pending TLC count",
+                                        )?;
+                                    }
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(cand) = candidate {
+                        let priority =
+                            tlc_candidate_priority(cand.0.with_preimage, tlc.expiry, cand.1);
+                        if best_priority.is_none_or(|best| priority > best) {
+                            best_priority = Some(priority);
+                            unlock_option = Some(cand);
+                        }
+                    }
+                }
 
-            if let Some((unlock, unlock_amount, private_key, selected_delay)) = unlock_option {
-                delay_epoch = selected_delay;
-                debug!("unlock: {:?}, unlock_amount: {:?}", unlock, unlock_amount);
-                (unlock, unlock_amount, private_key, base_witness)
-            } else {
-                return Ok(None);
+                let full_delay_matured = cell_header_epoch.to_rational()
+                    + delay_epoch.to_rational()
+                    <= current_epoch.to_rational();
+                let base_witness = settlement_data_to_witness(
+                    settlement_data,
+                    for_remote,
+                    channel_data.local_settlement_pubkey(),
+                    channel_data.remote_settlement_key,
+                );
+                let self_fundable_balance_beats_tlc = external_signer
+                    && !is_udt_channel
+                    && full_delay_matured
+                    && all_tlcs_expired
+                    && settlement_data.local_amount >= self_fundable_min
+                    && (best_priority.is_none_or(|p| !p.self_fundable)
+                        || unlock_option.as_ref().is_some_and(
+                            |(cand_unlock, cand_amount, _, _)| {
+                                settlement_data.local_amount > *cand_amount
+                                    && is_unlock_pending(&base_witness, cand_unlock)
+                            },
+                        ));
+                if (unlock_option.is_none() && pending_tlcs_count == 0)
+                    || self_fundable_balance_beats_tlc
+                {
+                    if !full_delay_matured {
+                        debug!(
+                            "Commitment cell: {:?} is not ready to settle local",
+                            commitment_cell.out_point.tx_hash
+                        );
+                        return Ok(None);
+                    }
+                    unlock_option = Some((
+                        Unlock {
+                            unlock_type: if for_remote { 0xFF } else { 0xFE },
+                            with_preimage: false,
+                            signature: [0u8; 65],
+                            preimage: None,
+                        },
+                        settlement_data.local_amount,
+                        channel_data.local_settlement_key.clone(),
+                        delay_epoch,
+                    ));
+                }
+
+                if let Some((unlock, unlock_amount, private_key, selected_delay)) = unlock_option {
+                    delay_epoch = selected_delay;
+                    debug!("unlock: {:?}, unlock_amount: {:?}", unlock, unlock_amount);
+                    (unlock, unlock_amount, private_key, base_witness, false)
+                } else {
+                    return Ok(None);
+                }
             }
-        }
-    };
+        };
+    let two_parties_all_settled = other_party_settled && matches!(unlock.unlock_type, 0xFF | 0xFE);
 
     let (key_purpose, unlock_key) = if unlock.unlock_type < 0xFE {
         tracked_tlcs
@@ -3151,6 +3174,30 @@ fn build_settlement_tx<S: WatchtowerStore>(
     new_commitment_lock_script_args.extend_from_slice(&new_script_hash);
     new_commitment_lock_script_args.extend_from_slice(&[0x01]);
     new_commitment_lock_script_args.push(ChannelFeatures::V2.bits());
+
+    let finalize_settlement_tx =
+        |tx: TransactionView,
+         input_output_data: &[u8],
+         unlock_key: Option<Privkey>,
+         required_expiry_since: Option<u64>|
+         -> Result<Option<TransactionView>, Box<dyn std::error::Error>> {
+            if !two_parties_all_settled {
+                validate_non_terminal_settlement_tx(&cell_output, input_output_data, &tx)?;
+            }
+            build_signed_settlement_tx(
+                events,
+                store,
+                self_node_id,
+                channel_data.channel_id,
+                tx,
+                key_purpose,
+                unlock.with_preimage,
+                unlock_key,
+                signer,
+                None,
+                required_expiry_since,
+            )
+        };
 
     let placeholder_witness_for_change = WitnessArgs::new_builder()
         .lock(Some(ckb_types::bytes::Bytes::from(vec![0u8; 65])).pack())
@@ -3344,22 +3391,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                 .output_data(Bytes::default())
                 .witness(witness_for_commitment_cell.pack())
                 .build();
-            if !two_parties_all_settled {
-                validate_non_terminal_settlement_tx(&cell_output, &[], &template_tx)?;
-            }
-            return build_signed_settlement_tx(
-                events,
-                store,
-                self_node_id,
-                channel_data.channel_id,
-                template_tx,
-                key_purpose,
-                unlock.with_preimage,
-                unlock_key,
-                signer,
-                None,
-                required_expiry_since,
-            );
+            return finalize_settlement_tx(template_tx, &[], unlock_key, required_expiry_since);
         }
 
         let settlement_output_occupied_capacity = settlement_output
@@ -3455,22 +3487,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                     vec![new_commitment_output, adjusted_settlement_output]
                 };
                 let tx = tx_builder.set_outputs(outputs).build();
-                if !two_parties_all_settled {
-                    validate_non_terminal_settlement_tx(&cell_output, &[], &tx)?;
-                }
-                return build_signed_settlement_tx(
-                    events,
-                    store,
-                    self_node_id,
-                    channel_data.channel_id,
-                    tx,
-                    key_purpose,
-                    unlock.with_preimage,
-                    unlock_key,
-                    signer,
-                    None,
-                    None,
-                );
+                return finalize_settlement_tx(tx, &[], unlock_key, None);
             }
         }
 
@@ -3636,24 +3653,10 @@ fn build_settlement_tx<S: WatchtowerStore>(
                 .output_data(settlement_output_data)
                 .witness(witness_for_commitment_cell.pack())
                 .build();
-            if !two_parties_all_settled {
-                validate_non_terminal_settlement_tx(
-                    &cell_output,
-                    output_data.as_bytes(),
-                    &template_tx,
-                )?;
-            }
-            return build_signed_settlement_tx(
-                events,
-                store,
-                self_node_id,
-                channel_data.channel_id,
+            return finalize_settlement_tx(
                 template_tx,
-                key_purpose,
-                unlock.with_preimage,
+                output_data.as_bytes(),
                 unlock_key,
-                signer,
-                None,
                 required_expiry_since,
             );
         }
@@ -3783,26 +3786,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                         .set_outputs(outputs)
                         .set_outputs_data(outputs_data)
                         .build();
-                    if !two_parties_all_settled {
-                        validate_non_terminal_settlement_tx(
-                            &cell_output,
-                            output_data.as_bytes(),
-                            &tx,
-                        )?;
-                    }
-                    return build_signed_settlement_tx(
-                        events,
-                        store,
-                        self_node_id,
-                        channel_data.channel_id,
-                        tx,
-                        key_purpose,
-                        unlock.with_preimage,
-                        unlock_key,
-                        signer,
-                        None,
-                        None,
-                    );
+                    return finalize_settlement_tx(tx, output_data.as_bytes(), unlock_key, None);
                 }
             }
             if !added_new_cell {

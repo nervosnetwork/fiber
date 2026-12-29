@@ -1214,6 +1214,59 @@ fn test_store_watchtower_superseded_preserved_and_cleared_on_revocation() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn test_store_update_revocation_advances_pending_remote_settlement_when_snapshots_empty() {
+    let path = TempDir::new("test-watchtower-revocation-empty-snapshots");
+    let store = open_store(path).expect("created store failed");
+    let node_id = NodeId::from_bytes(PeerId::random().into_bytes());
+    let channel_id = gen_rand_sha256_hash();
+    let initial = SettlementData {
+        local_amount: 100,
+        remote_amount: 200,
+        tlcs: vec![],
+    };
+    let latest = SettlementData {
+        local_amount: 150,
+        remote_amount: 150,
+        tlcs: vec![],
+    };
+
+    store.insert_watch_channel(
+        node_id.clone(),
+        channel_id,
+        None,
+        WatchChannelKeys {
+            local_settlement: SettlementKey::external(Privkey::from(&[1; 32]).pubkey()),
+            remote_settlement: Privkey::from(&[2; 32]).pubkey(),
+            local_funding: Privkey::from(&[3; 32]).pubkey(),
+            remote_funding: Privkey::from(&[4; 32]).pubkey(),
+        },
+        initial,
+        fiber_types::ChannelFeatures::V2,
+    );
+    store.update_revocation(
+        node_id.clone(),
+        channel_id,
+        RevocationData {
+            commitment_number: 1,
+            aggregated_signature: CompactSignature::from_bytes(&[0u8; 64]).unwrap(),
+            output: CellOutput::default(),
+            output_data: Bytes::default(),
+        },
+        latest.clone(),
+    );
+
+    let channel = store
+        .get_watch_channel(&node_id, &channel_id)
+        .expect("watch channel exists");
+    assert_eq!(channel.remote_settlement_data, latest);
+    assert_eq!(
+        channel.pending_remote_settlement_data, latest,
+        "pending_remote_settlement_data must advance when numbered snapshots are empty"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn test_store_watchtower_v2_registration_and_legacy_superseded_round_trip() {
     let path = TempDir::new("test-watchtower-v2-store");
     let store = open_store(path).expect("created store failed");

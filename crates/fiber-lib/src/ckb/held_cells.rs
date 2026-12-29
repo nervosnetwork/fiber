@@ -66,63 +66,60 @@ pub(crate) fn hold_funding(holder: u64, cells: Vec<OutPoint>) {
     }
 }
 
-/// The cells of a transaction the watchtower sent, held until `WATCHTOWER_HOLD_MS` after `now_ms`.
-#[cfg(all(test, feature = "watchtower"))]
-pub(crate) fn hold_for_watchtower(cells: impl IntoIterator<Item = OutPoint>, now_ms: u64) {
-    hold_for_watchtower_with_tx(None, cells, now_ms);
-}
-
 /// The cells of a specific transaction `tx_hash` the watchtower sent, held until
 /// `WATCHTOWER_HOLD_MS` after `now_ms` or until `tx_hash` disappears from chain and mempool.
 #[cfg(feature = "watchtower")]
-pub(crate) fn hold_for_watchtower_tx(
+pub(crate) fn hold_for_watchtower(
     tx_hash: crate::fiber_types::Hash256,
-    cells: impl IntoIterator<Item = OutPoint>,
-    now_ms: u64,
-) {
-    hold_for_watchtower_with_tx(Some(tx_hash), cells, now_ms);
-}
-
-#[cfg(feature = "watchtower")]
-fn hold_for_watchtower_with_tx(
-    tx_hash: Option<crate::fiber_types::Hash256>,
     cells: impl IntoIterator<Item = OutPoint>,
     now_ms: u64,
 ) {
     if let Ok(mut held) = HELD.lock() {
         let until = now_ms.saturating_add(WATCHTOWER_HOLD_MS);
         for cell in cells {
-            held.watchtower
-                .insert(cell, WatchtowerHold { until, tx_hash });
+            held.watchtower.insert(
+                cell,
+                WatchtowerHold {
+                    until,
+                    tx_hash: Some(tx_hash),
+                },
+            );
         }
     }
 }
 
-/// Returns the sorted, deduplicated set of watchtower transaction hashes currently holding
-/// unexpired cells.
+/// Reconciles watchtower-held cells against current chain/mempool state, releasing holds for
+/// transactions for which `is_live(tx_hash)` returns `Some(false)`. `Some(true)` and `None`
+/// (e.g. transient RPC errors) conservatively preserve the hold.
 #[cfg(feature = "watchtower")]
-pub(crate) fn watchtower_held_tx_hashes(now_ms: u64) -> Vec<crate::fiber_types::Hash256> {
-    let Ok(mut held) = HELD.lock() else {
-        return Vec::new();
+pub(crate) fn reconcile_watchtower_holds(
+    now_ms: u64,
+    mut is_live: impl FnMut(crate::fiber_types::Hash256) -> Option<bool>,
+) {
+    let hashes: Vec<_> = {
+        let Ok(mut held) = HELD.lock() else {
+            return;
+        };
+        held.watchtower.retain(|_, hold| hold.until > now_ms);
+        let mut hashes: Vec<_> = held
+            .watchtower
+            .values()
+            .filter_map(|hold| hold.tx_hash)
+            .collect();
+        hashes.sort_unstable();
+        hashes.dedup();
+        hashes
     };
-    held.watchtower.retain(|_, hold| hold.until > now_ms);
-    let mut hashes: Vec<_> = held
-        .watchtower
-        .values()
-        .filter_map(|hold| hold.tx_hash)
+    let evicted: HashSet<_> = hashes
+        .into_iter()
+        .filter(|tx_hash| is_live(*tx_hash) == Some(false))
         .collect();
-    hashes.sort_unstable();
-    hashes.dedup();
-    hashes
-}
-
-/// Releases all cells currently held on behalf of `tx_hash` (e.g. after a reorg or mempool
-/// eviction dropped `tx_hash`).
-#[cfg(feature = "watchtower")]
-pub(crate) fn release_for_watchtower_tx(tx_hash: crate::fiber_types::Hash256) {
+    if evicted.is_empty() {
+        return;
+    }
     if let Ok(mut held) = HELD.lock() {
         held.watchtower
-            .retain(|_, hold| hold.tx_hash != Some(tx_hash));
+            .retain(|_, hold| !hold.tx_hash.is_some_and(|h| evicted.contains(&h)));
     }
 }
 

@@ -63,7 +63,11 @@ fn an_openings_inputs_are_locked_until_it_lets_them_go() {
 fn the_watchtowers_cells_are_locked_for_their_hold() {
     let _serial = SERIAL.blocking_lock();
     let (c, d) = (cell(211), cell(212));
-    hold_for_watchtower([c.clone(), d.clone()], 1_000);
+    hold_for_watchtower(
+        crate::fiber_types::Hash256::from([0x01; 32]),
+        [c.clone(), d.clone()],
+        1_000,
+    );
     assert_eq!(
         locked(&[c.clone(), d.clone()], 1_000),
         vec![c.clone(), d.clone()]
@@ -341,30 +345,37 @@ async fn a_peek_still_skips_a_cell_another_opening_holds() {
 
 #[cfg(feature = "watchtower")]
 #[test]
-fn watchtower_tx_hold_released_only_for_evicted_tx() {
+fn reconcile_watchtower_holds_releases_only_evicted_txs() {
     let _serial = SERIAL.blocking_lock();
-    let tx_a = crate::fiber_types::Hash256::from([0x11; 32]);
-    let tx_b = crate::fiber_types::Hash256::from([0x22; 32]);
-    let (c1, c2, c3) = (cell(231), cell(232), cell(233));
+    let tx_evicted = crate::fiber_types::Hash256::from([0x11; 32]);
+    let tx_live = crate::fiber_types::Hash256::from([0x22; 32]);
+    let tx_rpc_err = crate::fiber_types::Hash256::from([0x33; 32]);
+    let (c1, c2, c3, c4) = (cell(231), cell(232), cell(233), cell(234));
 
-    hold_for_watchtower_tx(tx_a, [c1.clone(), c2.clone()], 1_000);
-    hold_for_watchtower_tx(tx_b, [c2.clone(), c3.clone()], 1_000);
-    let hashes = watchtower_held_tx_hashes(1_000);
-    assert!(hashes.contains(&tx_a) && hashes.contains(&tx_b));
+    hold_for_watchtower(tx_evicted, [c1.clone(), c2.clone()], 1_000);
+    hold_for_watchtower(tx_live, [c2.clone(), c3.clone()], 1_000);
+    hold_for_watchtower(tx_rpc_err, [c4.clone()], 1_000);
     assert_eq!(
-        locked(&[c1.clone(), c2.clone(), c3.clone()], 1_000),
-        vec![c1.clone(), c2.clone(), c3.clone()]
+        locked(&[c1.clone(), c2.clone(), c3.clone(), c4.clone()], 1_000),
+        vec![c1.clone(), c2.clone(), c3.clone(), c4.clone()]
     );
 
-    // Releasing tx_a frees c1 immediately, while c2 (re-held by tx_b) and c3 stay held.
-    release_for_watchtower_tx(tx_a);
+    // Reconciling frees c1 (evicted), while c2 (re-held by live tx), c3 (live), and c4 (transient
+    // RPC error) remain held.
+    reconcile_watchtower_holds(1_000, |tx_hash| {
+        if tx_hash == tx_evicted {
+            Some(false)
+        } else if tx_hash == tx_live {
+            Some(true)
+        } else {
+            None
+        }
+    });
     assert_eq!(
-        locked(&[c1.clone(), c2.clone(), c3.clone()], 1_000),
-        vec![c2.clone(), c3.clone()]
+        locked(&[c1.clone(), c2.clone(), c3.clone(), c4.clone()], 1_000),
+        vec![c2.clone(), c3.clone(), c4.clone()]
     );
-    assert!(!watchtower_held_tx_hashes(1_000).contains(&tx_a));
-    assert!(watchtower_held_tx_hashes(1_000).contains(&tx_b));
 
-    release_for_watchtower_tx(tx_b);
-    assert!(locked(&[c1, c2, c3], 1_000).is_empty());
+    reconcile_watchtower_holds(1_000, |_| Some(false));
+    assert!(locked(&[c1, c2, c3, c4], 1_000).is_empty());
 }

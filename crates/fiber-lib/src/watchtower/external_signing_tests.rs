@@ -2569,7 +2569,11 @@ fn external_funding_watchtower_request_never_touches_operator_held_cells() {
     let operator_utxo = OutPoint::new(Byte32::from([0xd1; 32]), 0);
     let unheld_utxo = OutPoint::new(Byte32::from([0xd2; 32]), 0);
     crate::ckb::held_cells::release_for_watchtower([operator_utxo.clone(), unheld_utxo.clone()]);
-    crate::ckb::held_cells::hold_for_watchtower([operator_utxo.clone()], now_ms);
+    crate::ckb::held_cells::hold_for_watchtower(
+        Hash256::from([0xd0; 32]),
+        [operator_utxo.clone()],
+        now_ms,
+    );
 
     let funded_tx = fund_wallet_tx(
         &pending.content.transaction,
