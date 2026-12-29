@@ -11295,6 +11295,31 @@ where
     }
 }
 
+#[cfg(unix)]
+fn configure_listen_tcp_socket(
+    socket: tentacle::service::TcpSocket,
+    context: tentacle::service::TransformerContext,
+) -> std::io::Result<tentacle::service::TcpSocket> {
+    if context.state == tentacle::service::SocketState::Listen {
+        // Tentacle 0.7.8 stopped enabling SO_REUSEADDR by default on listening sockets.
+        // Re-enable it on Unix so node restarts can rebind their configured P2P port while
+        // previous connections remain in TIME_WAIT / FIN_WAIT1.
+        socket2::SockRef::from(&socket).set_reuse_address(true)?;
+    }
+    Ok(socket)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn configure_tentacle_service_builder<K: tentacle::secio::KeyProvider>(
+    builder: ServiceBuilder<K>,
+) -> ServiceBuilder<K> {
+    #[cfg(unix)]
+    let builder = builder
+        .tcp_config(configure_listen_tcp_socket)
+        .tcp_config_on_ws(configure_listen_tcp_socket);
+    builder
+}
+
 #[async_trait::async_trait]
 impl<S, C> Actor for NetworkActor<S, C>
 where
@@ -11388,7 +11413,7 @@ where
         // Build service with or without gossip protocol based on configuration
         #[cfg(not(target_arch = "wasm32"))]
         let mut service = {
-            let mut builder = ServiceBuilder::default()
+            let mut builder = configure_tentacle_service_builder(ServiceBuilder::default())
                 .insert_protocol(fiber_handle.create_meta())
                 .handshake_type(secio_kp.into());
             if let Some(gossip_handle) = gossip_handle_opt {
