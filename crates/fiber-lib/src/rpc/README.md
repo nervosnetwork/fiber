@@ -1908,7 +1908,8 @@ The channel data structure.
 * `offered_tlc_balance` - <em>`u128`</em>, The offered balance of the channel
 * `remote_balance` - <em>`u128`</em>, The remote balance of the channel
 * `received_tlc_balance` - <em>`u128`</em>, The received balance of the channel
-* `pending_tlcs` - <em>Vec<[Htlc](#type-htlc)></em>, The list of pending tlcs
+* `pending_tlcs` - <em>Vec<[Htlc](#type-htlc)></em>, TLCs whose removal has not yet been applied locally. This includes removals
+ awaiting confirmation, but excludes failed TLCs retained only for cleanup.
 * `latest_commitment_transaction_hash` - <em>`Option<H256>`</em>, The hash of the latest commitment transaction
 * `created_at` - <em>`u64`</em>, The time the channel was created at, in milliseconds from UNIX epoch
 * `enabled` - <em>`bool`</em>, Whether the channel is enabled
