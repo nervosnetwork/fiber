@@ -182,7 +182,12 @@ where
     }
 }
 
-fn signed_node_announcement(seed: u8, timestamp: u64, feature_padding: usize) -> NodeAnnouncement {
+fn signed_node_announcement_with_ip(
+    seed: u8,
+    timestamp: u64,
+    feature_padding: usize,
+    ip: &str,
+) -> NodeAnnouncement {
     use fiber_types::{FeatureVector, Privkey};
 
     let mut privkey_bytes = [0u8; 32];
@@ -191,9 +196,9 @@ fn signed_node_announcement(seed: u8, timestamp: u64, feature_padding: usize) ->
     let pubkey = privkey.pubkey();
     let peer_id = PeerId::from_public_key(&crate::fiber::types::pubkey_to_tentacle(pubkey));
     let addr: tentacle::multiaddr::Multiaddr =
-        format!("/ip4/1.2.3.4/tcp/8228/p2p/{}", peer_id.to_base58())
+        format!("/ip4/{ip}/tcp/8228/p2p/{}", peer_id.to_base58())
             .parse()
-            .expect("valid public multiaddr");
+            .expect("valid multiaddr");
     NodeAnnouncement::new_signed(
         "test-node".into(),
         FeatureVector::from(vec![0u8; feature_padding]),
@@ -205,6 +210,18 @@ fn signed_node_announcement(seed: u8, timestamp: u64, feature_padding: usize) ->
         Default::default(),
         "0.11.0".to_string(),
     )
+}
+
+fn signed_node_announcement(seed: u8, timestamp: u64, feature_padding: usize) -> NodeAnnouncement {
+    signed_node_announcement_with_ip(seed, timestamp, feature_padding, "1.2.3.4")
+}
+
+fn signed_private_node_announcement(
+    seed: u8,
+    timestamp: u64,
+    feature_padding: usize,
+) -> NodeAnnouncement {
+    signed_node_announcement_with_ip(seed, timestamp, feature_padding, "127.0.0.1")
 }
 
 fn oversized_channel_announcement(seed: u8, script_args_len: usize) -> ChannelAnnouncement {
@@ -245,6 +262,48 @@ fn oversized_channel_announcement(seed: u8, script_args_len: usize) -> ChannelAn
     announcement.node2_signature = Some(sk2.sign(msg));
     announcement.ckb_signature = Some(SchnorrSignature::from_slice(&[1u8; 64]).unwrap());
     announcement
+}
+
+struct RecordingGossipActor;
+
+#[async_trait::async_trait]
+impl Actor for RecordingGossipActor {
+    type Msg = GossipActorMessage;
+    type State = Arc<std::sync::Mutex<Vec<(Pubkey, GossipViolation)>>>;
+    type Arguments = Self::State;
+
+    async fn pre_start(
+        &self,
+        _: ActorRef<Self::Msg>,
+        violations: Self::Arguments,
+    ) -> Result<Self::State, ActorProcessingErr> {
+        Ok(violations)
+    }
+
+    async fn handle(
+        &self,
+        _: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        state: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        match message {
+            GossipActorMessage::MaliciousPeerFound { peer, violation } => {
+                state
+                    .lock()
+                    .expect("lock violations")
+                    .push((peer, violation));
+            }
+            GossipActorMessage::QueryBroadcastMessages(_, _, reply) => {
+                let _ = reply.send(Ok(QueryBroadcastMessagesResult {
+                    id: 0,
+                    messages: Vec::new(),
+                    missing_queries: Vec::new(),
+                }));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 struct NoopGossipActor;
@@ -380,7 +439,7 @@ async fn test_insert_rejects_oversized_announcements_before_queueing() {
     let valid_msg = BroadcastMessage::NodeAnnouncement(valid_oversized.clone());
     assert!(broadcast_message_encoded_len(&valid_msg) > MAX_NODE_ANNOUNCEMENT_BYTES);
     let err = state
-        .insert_message_to_be_saved_list(&peer, &valid_msg, false)
+        .insert_message_to_be_saved_list(&peer, &valid_msg, false, false)
         .await
         .expect_err("oversized passive node announcement must be rejected before queueing");
     assert!(matches!(
@@ -396,7 +455,7 @@ async fn test_insert_rejects_oversized_announcements_before_queueing() {
     // Requested active sync advances past a validly signed legacy oversized NodeAnnouncement
     // without banning, while rejecting duplicate replays within the same page.
     let err = state
-        .insert_message_to_be_saved_list(&peer, &valid_msg, true)
+        .insert_message_to_be_saved_list(&peer, &valid_msg, true, true)
         .await
         .expect_err("oversized active node announcement must be skipped before queueing");
     assert!(matches!(
@@ -427,7 +486,7 @@ async fn test_insert_rejects_oversized_announcements_before_queueing() {
     assert!(!bad_sig.verify());
     let bad_sig_msg = BroadcastMessage::NodeAnnouncement(bad_sig);
     let err = state
-        .insert_message_to_be_saved_list(&peer, &bad_sig_msg, true)
+        .insert_message_to_be_saved_list(&peer, &bad_sig_msg, true, true)
         .await
         .expect_err("bad-signature oversized announcement must fail");
     assert!(matches!(
@@ -451,6 +510,7 @@ async fn test_insert_rejects_oversized_announcements_before_queueing() {
             &peer,
             &BroadcastMessage::NodeAnnouncement(future_oversized),
             true,
+            true,
         )
         .await
         .expect_err("future oversized announcement must fail");
@@ -468,7 +528,7 @@ async fn test_insert_rejects_oversized_announcements_before_queueing() {
     let oversized_ca_msg = BroadcastMessage::ChannelAnnouncement(oversized_ca);
     assert!(broadcast_message_encoded_len(&oversized_ca_msg) > MAX_CHANNEL_ANNOUNCEMENT_BYTES);
     let err = state
-        .insert_message_to_be_saved_list(&peer, &oversized_ca_msg, true)
+        .insert_message_to_be_saved_list(&peer, &oversized_ca_msg, true, true)
         .await
         .expect_err("oversized channel announcement must be rejected before queueing");
     assert!(matches!(
@@ -480,6 +540,304 @@ async fn test_insert_rejects_oversized_announcements_before_queueing() {
         Some(GossipViolation::InvalidBroadcastMessage)
     );
     assert!(state.messages_to_be_saved.is_empty());
+
+    // 5. Oversized private-only NodeAnnouncement must hit size enforcement before the
+    //    private-address filter when `announce_private_addr = false`.
+    let oversized_private = signed_private_node_announcement(5, now, MAX_NODE_ANNOUNCEMENT_BYTES);
+    assert!(oversized_private.verify());
+    let oversized_private_msg = BroadcastMessage::NodeAnnouncement(oversized_private.clone());
+    assert!(broadcast_message_encoded_len(&oversized_private_msg) > MAX_NODE_ANNOUNCEMENT_BYTES);
+
+    let err = state
+        .insert_message_to_be_saved_list(&peer, &oversized_private_msg, false, false)
+        .await
+        .expect_err("oversized passive private announcement must fail size check");
+    assert!(matches!(
+        err,
+        GossipMessageProcessingError::MessageTooLarge(_, _)
+    ));
+    assert_eq!(
+        err.violation(),
+        Some(GossipViolation::InvalidBroadcastMessage)
+    );
+
+    let err = state
+        .insert_message_to_be_saved_list(&peer, &oversized_private_msg, true, true)
+        .await
+        .expect_err("oversized active valid private announcement must return legacy skip");
+    assert!(matches!(
+        err,
+        GossipMessageProcessingError::OversizedLegacyNodeAnnouncement(_, _)
+    ));
+    assert_eq!(err.violation(), None);
+
+    let mut bad_sig_oversized_private =
+        signed_private_node_announcement(6, now, MAX_NODE_ANNOUNCEMENT_BYTES);
+    bad_sig_oversized_private.signature = oversized_private.signature;
+    assert!(!bad_sig_oversized_private.verify());
+    let err = state
+        .insert_message_to_be_saved_list(
+            &peer,
+            &BroadcastMessage::NodeAnnouncement(bad_sig_oversized_private),
+            true,
+            true,
+        )
+        .await
+        .expect_err("oversized active bad-signature private announcement must fail size check");
+    assert!(matches!(
+        err,
+        GossipMessageProcessingError::MessageTooLarge(_, _)
+    ));
+    assert_eq!(
+        err.violation(),
+        Some(GossipViolation::InvalidBroadcastMessage)
+    );
+    assert!(state.messages_to_be_saved.is_empty());
+}
+
+#[tokio::test]
+async fn test_private_address_node_announcement_passive_cache_and_budget() {
+    use crate::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
+
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let shared_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let (chain_actor, _chain_handle) =
+        Actor::spawn(None, MockChainActor::new(), (None, shared_state.clone()))
+            .await
+            .expect("spawn mock chain actor");
+    let violations = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (gossip_actor, _gossip_handle) =
+        Actor::spawn(None, RecordingGossipActor, Arc::clone(&violations))
+            .await
+            .expect("spawn recording gossip actor");
+    let mut state = ExtendedGossipMessageStoreState::new(
+        false,
+        ChannelUpdateRateLimitConfig::default(),
+        store.clone(),
+        gossip_actor.clone(),
+        Arc::new(AtomicU64::new(0)),
+        chain_actor,
+        MockCkbChainClient::new(shared_state),
+    );
+    let now = now_timestamp_as_millis_u64();
+
+    // 1. Passive pushes ignore private-only announcements without penalty or signature verification.
+    let passive_peer = gen_rand_fiber_public_key();
+    let private_na = signed_private_node_announcement(10, now - 2_000, 0);
+    let private_msg = BroadcastMessage::NodeAnnouncement(private_na.clone());
+    for _ in 0..50 {
+        let err = state
+            .insert_message_to_be_saved_list(&passive_peer, &private_msg, false, false)
+            .await
+            .expect_err("passive private-only announcement must be ignored");
+        assert!(matches!(
+            err,
+            GossipMessageProcessingError::PrivateAddressNodeAnnouncement(ref cursor)
+                if *cursor == private_na.cursor()
+        ));
+        assert_eq!(
+            err.violation(),
+            None,
+            "passive private-only announcement must not incur a gossip violation"
+        );
+    }
+    assert_eq!(
+        state
+            .private_node_announcement_verifications
+            .get(&passive_peer)
+            .copied()
+            .unwrap_or(0),
+        0,
+        "passive private-only announcements must not trigger signature verification"
+    );
+    assert!(
+        !state
+            .verified_private_node_announcements
+            .contains(&private_node_announcement_digest(&private_na)),
+        "passive private-only announcements must not populate the active-sync verification cache"
+    );
+    assert!(store
+        .get_latest_node_announcement(&private_na.node_id)
+        .is_none());
+
+    // 2. Repeated copies of the same signed private-only announcement during active sync verify
+    //    only once (intra-batch and across batches) while still advancing the cursor.
+    let active_peer = gen_rand_fiber_public_key();
+    let repeated_active = vec![private_msg.clone(); 25];
+    let res = state
+        .save_active_sync_messages(&active_peer, repeated_active.clone())
+        .await;
+    assert!(matches!(
+        res,
+        ActiveSyncSaveMessagesResult::Validated(cursor) if cursor == private_na.cursor()
+    ));
+    let res_again = state
+        .save_active_sync_messages(&active_peer, repeated_active)
+        .await;
+    assert!(matches!(
+        res_again,
+        ActiveSyncSaveMessagesResult::Validated(cursor) if cursor == private_na.cursor()
+    ));
+    assert_eq!(
+        state
+            .private_node_announcement_verifications
+            .get(&active_peer)
+            .copied()
+            .unwrap_or(0),
+        1,
+        "cached private-only announcement must be verified only once"
+    );
+
+    // 3. Distinct uncached private-only announcements stop verifying at the per-peer window cap
+    //    and defer without penalizing an honest peer.
+    let flood_peer = gen_rand_fiber_public_key();
+    let mut batch = Vec::with_capacity(MAX_PENDING_GOSSIP_MESSAGES_PER_PEER + 1);
+    for i in 0..=(MAX_PENDING_GOSSIP_MESSAGES_PER_PEER as u64) {
+        let na = signed_private_node_announcement(11, now - 50_000 + i, 0);
+        batch.push(BroadcastMessage::NodeAnnouncement(na));
+    }
+    let res = state
+        .save_active_sync_messages(&flood_peer, batch.clone())
+        .await;
+    assert!(
+        matches!(res, ActiveSyncSaveMessagesResult::Pending),
+        "exhausting per-peer uncached private announcement budget must defer as Pending"
+    );
+    assert_eq!(
+        state
+            .private_node_announcement_verifications
+            .get(&flood_peer)
+            .copied()
+            .unwrap_or(0),
+        MAX_PENDING_GOSSIP_MESSAGES_PER_PEER,
+        "verification must stop once the per-peer maintenance-window cap is reached"
+    );
+    let err = state
+        .insert_message_to_be_saved_list(
+            &flood_peer,
+            &batch[MAX_PENDING_GOSSIP_MESSAGES_PER_PEER],
+            true,
+            false,
+        )
+        .await
+        .expect_err("announcement beyond budget must be deferred");
+    assert!(matches!(
+        err,
+        GossipMessageProcessingError::PrivateAddressVerificationBudgetExceeded
+    ));
+    assert_eq!(err.violation(), None);
+
+    // Synchronize with RecordingGossipActor to confirm no violation was reported.
+    let _ = ractor::call!(gossip_actor, |reply| {
+        GossipActorMessage::QueryBroadcastMessages(flood_peer, Vec::new(), reply)
+    })
+    .expect("barrier rpc");
+    assert!(
+        violations.lock().expect("lock violations").is_empty(),
+        "passive ignores and budget exhaustion must not report any peer violations"
+    );
+}
+
+#[tokio::test]
+async fn test_private_address_node_announcement_actor_passive_non_penalty_and_tick_reset() {
+    use crate::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
+
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let shared_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let (chain_actor, _chain_handle) =
+        Actor::spawn(None, MockChainActor::new(), (None, shared_state.clone()))
+            .await
+            .expect("spawn mock chain actor");
+    let violations = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (gossip_actor, _gossip_handle) =
+        Actor::spawn(None, RecordingGossipActor, Arc::clone(&violations))
+            .await
+            .expect("spawn recording gossip actor");
+    let (store_actor, _store_handle) = Actor::spawn(
+        None,
+        ExtendedGossipMessageStoreActor::new(),
+        (
+            Duration::from_secs(3_600),
+            false,
+            ChannelUpdateRateLimitConfig::default(),
+            store,
+            gossip_actor.clone(),
+            Arc::new(AtomicU64::new(0)),
+            chain_actor,
+            MockCkbChainClient::new(shared_state),
+        ),
+    )
+    .await
+    .expect("spawn extended gossip store actor");
+
+    let now = now_timestamp_as_millis_u64();
+
+    // 1. Repeated passive SaveMessages pushes of private-only announcements must not report any
+    //    MaliciousPeerFound violation via error.violation().
+    let passive_peer = gen_rand_fiber_public_key();
+    let private_na = signed_private_node_announcement(20, now - 2_000, 0);
+    for _ in 0..5 {
+        store_actor
+            .send_message(ExtendedGossipMessageStoreMessage::SaveMessages(
+                passive_peer,
+                vec![BroadcastMessage::NodeAnnouncement(private_na.clone()); 10],
+            ))
+            .expect("send SaveMessages");
+    }
+
+    // 2. Exhaust the per-peer active-sync private verification budget -> returns Pending without
+    //    reporting a violation.
+    let active_peer = gen_rand_fiber_public_key();
+    let mut batch = Vec::with_capacity(MAX_PENDING_GOSSIP_MESSAGES_PER_PEER + 1);
+    for i in 0..=(MAX_PENDING_GOSSIP_MESSAGES_PER_PEER as u64) {
+        let na = signed_private_node_announcement(21, now - 50_000 + i, 0);
+        batch.push(BroadcastMessage::NodeAnnouncement(na));
+    }
+    let last_announcement = batch[MAX_PENDING_GOSSIP_MESSAGES_PER_PEER].clone();
+    let last_cursor = match &last_announcement {
+        BroadcastMessage::NodeAnnouncement(na) => na.cursor(),
+        _ => unreachable!(),
+    };
+    let res = ractor::call!(
+        store_actor,
+        ExtendedGossipMessageStoreMessage::SaveActiveSyncMessages,
+        active_peer,
+        batch
+    )
+    .expect("save active sync batch");
+    assert!(
+        matches!(res, ActiveSyncSaveMessagesResult::Pending),
+        "exceeding per-peer verification budget must defer as Pending"
+    );
+
+    // 3. Triggering Tick must reset `private_node_announcement_verifications` so a subsequent
+    //    uncached private-only announcement advances the active-sync cursor.
+    store_actor
+        .send_message(ExtendedGossipMessageStoreMessage::Tick)
+        .expect("send Tick");
+    let res_after_tick = ractor::call!(
+        store_actor,
+        ExtendedGossipMessageStoreMessage::SaveActiveSyncMessages,
+        active_peer,
+        vec![last_announcement]
+    )
+    .expect("save active sync after tick");
+    assert!(
+        matches!(
+            res_after_tick,
+            ActiveSyncSaveMessagesResult::Validated(cursor) if cursor == last_cursor
+        ),
+        "Tick must clear private_node_announcement_verifications and allow subsequent cursor advancement"
+    );
+
+    let _ = ractor::call!(gossip_actor, |reply| {
+        GossipActorMessage::QueryBroadcastMessages(passive_peer, Vec::new(), reply)
+    })
+    .expect("barrier rpc");
+    assert!(
+        violations.lock().expect("lock violations").is_empty(),
+        "passive SaveMessages and active-sync budget defer must not report any peer violations"
+    );
 }
 
 #[test]
