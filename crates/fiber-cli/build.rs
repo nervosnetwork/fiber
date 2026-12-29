@@ -508,8 +508,9 @@ fn process_source_file(
 struct SubcommandDef {
     name: String,
     about: String,
-    params_type: String, // "()" means no params
-    result_type: String, // "()" means raw Value
+    long_about: Option<String>, // `None` if `about` is the whole description
+    params_type: String,        // "()" means no params
+    result_type: String,        // "()" means raw Value
 }
 
 /// What happens when no subcommand is given.
@@ -557,6 +558,51 @@ fn clean_about_text(s: &str) -> String {
         first.make_ascii_uppercase();
     }
     result
+}
+
+/// Join wrapped doc comment lines, keeping paragraphs and list items separate.
+fn join_doc_lines(lines: &[String]) -> String {
+    let mut text = String::new();
+    let mut new_paragraph = false;
+    for line in lines {
+        if line.is_empty() {
+            new_paragraph = true;
+            continue;
+        }
+        if !text.is_empty() {
+            text.push_str(if new_paragraph {
+                "\n\n"
+            } else if is_list_item(line) {
+                "\n"
+            } else {
+                " "
+            });
+        }
+        text.push_str(line);
+        new_paragraph = false;
+    }
+    text
+}
+
+/// Check if a doc comment line starts with a `-`, `*` or `1.` list marker.
+fn is_list_item(line: &str) -> bool {
+    line.split_once(' ').is_some_and(|(marker, _)| {
+        marker == "-"
+            || marker == "*"
+            || marker
+                .strip_suffix('.')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+/// Return the first sentence of a text created by `join_doc_lines`. A period ends
+/// the sentence unless the next word is in lowercase, like after "e.g.".
+fn first_sentence(text: &str) -> &str {
+    let paragraph = text.split('\n').next().unwrap_or(text);
+    paragraph
+        .match_indices(". ")
+        .find(|(pos, _)| !paragraph[pos + 2..].starts_with(|c: char| c.is_lowercase()))
+        .map_or(paragraph, |(pos, _)| &paragraph[..=pos])
 }
 
 /// Override the default `NoneAction::Help` for specific groups.
@@ -705,11 +751,14 @@ fn discover_command_defs(rpc_dir: &Path) -> Vec<CommandGroupDef> {
                     None => continue,
                 };
 
-                let method_docs = extract_doc_comments(&method.attrs);
-                let method_about = method_docs
-                    .first()
-                    .map(|s| s.trim_end_matches('.').to_string())
-                    .unwrap_or_else(|| method_name.clone());
+                let description = join_doc_lines(&extract_doc_comments(&method.attrs));
+                let (method_about, method_long_about) = if description.is_empty() {
+                    (method_name.clone(), None)
+                } else {
+                    let summary = first_sentence(&description);
+                    let long_about = (summary != description).then(|| description.clone());
+                    (summary.trim_end_matches('.').to_string(), long_about)
+                };
 
                 // Extract params type: only consider types ending with "Params"
                 // (skips `&self` and injected types like `RpcContext`).
@@ -739,6 +788,7 @@ fn discover_command_defs(rpc_dir: &Path) -> Vec<CommandGroupDef> {
                 subcommands.push(SubcommandDef {
                     name: method_name,
                     about: method_about,
+                    long_about: method_long_about,
                     params_type,
                     result_type,
                 });
@@ -784,19 +834,21 @@ fn gen_command_module(group: &CommandGroupDef) -> proc_macro2::TokenStream {
         .map(|sub| {
             let name = &sub.name;
             let about = &sub.about;
+            let long_about = sub.long_about.iter();
+            let command = quote! {
+                ::clap::Command::new(#name).about(#about)#(.long_about(#long_about))*
+            };
             if sub.params_type == "()" {
                 // No params — plain Command
                 quote! {
-                    .subcommand(::clap::Command::new(#name).about(#about))
+                    .subcommand(#command)
                 }
             } else {
                 // Has params — augment with CliArgs
                 let params_ident =
                     syn::Ident::new(&sub.params_type, proc_macro2::Span::call_site());
                 quote! {
-                    .subcommand(#params_ident::augment_command(
-                        ::clap::Command::new(#name).about(#about),
-                    ))
+                    .subcommand(#params_ident::augment_command(#command))
                 }
             }
         })
