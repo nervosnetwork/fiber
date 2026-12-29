@@ -1577,3 +1577,602 @@ async fn test_closed_local_add_payment_tlc_updated_triggers_mpp_recovery() {
     b.stop().await;
     c.stop().await;
 }
+
+/// Counts onion dispatches and drops their replies, so none is ever admitted.
+struct CountDispatches(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+#[async_trait::async_trait]
+impl Actor for CountDispatches {
+    type Msg = crate::fiber::NetworkActorMessage;
+    type State = ();
+    type Arguments = ();
+
+    async fn pre_start(&self, _: ActorRef<Self::Msg>, _: ()) -> Result<(), ActorProcessingErr> {
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        _: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        _: &mut (),
+    ) -> Result<(), ActorProcessingErr> {
+        if format!("{message:?}").contains("SendPaymentOnionPacket") {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+/// Deliver a due retry to a payment created 10 seconds ago with the given timeout.
+/// Returns the number of dispatches and the resulting persisted session.
+async fn deliver_due_retry(
+    timeout: Option<u64>,
+    add_result_pending: bool,
+) -> (usize, fiber_types::PaymentSession) {
+    use crate::fiber::PaymentStatus;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let (a, b, _) = create_nodes_with_established_channel(100000000000, 11800000000, false).await;
+    let hash = a
+        .send_payment_keysend(&b, 1000, false)
+        .await
+        .unwrap()
+        .payment_hash;
+    a.wait_until_payment_finished(hash).await;
+    a.wait_until_no_inflight_payments().await;
+    let mut attempt = a.store.get_attempts(hash).pop().unwrap();
+    attempt.status = AttemptStatus::Retrying;
+    attempt.preimage = None;
+    attempt.last_error = None;
+    let attempt_id = attempt.id;
+    let mut queued = attempt.clone();
+    queued.id = attempt_id + 1;
+    queued.status = AttemptStatus::Created;
+    a.store.insert_attempt(attempt);
+    let mut session = a.store.get_payment_session(hash).unwrap();
+    session.status = PaymentStatus::Created;
+    session.request.timeout = timeout;
+    if add_result_pending {
+        // Another part of the same payment is still queued in its channel's mailbox.
+        session.request.keysend = false;
+        session.request.allow_mpp = true;
+        session.request.amount *= 2;
+        a.store.insert_attempt(queued.clone());
+    }
+    session.created_at = crate::now_timestamp_as_millis_u64() - 10_000;
+    a.store.insert_payment_session(session);
+
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let (network, network_task) = Actor::spawn(None, CountDispatches(dispatches.clone()), ())
+        .await
+        .unwrap();
+    let actor = PaymentActor::new(
+        a.store.clone(),
+        a.network_graph.clone(),
+        FiberActorRef::from_network(&network),
+    );
+    let mut state = PaymentActorState::new(PaymentActorArguments {
+        session_key: hash.into(),
+        init_command: PaymentActorMessage::TlcUpdated,
+    });
+    if add_result_pending {
+        state.pending_add_results.insert(queued.id);
+    }
+    let (myself, task) = Actor::spawn(None, RetryMailbox, ()).await.unwrap();
+    actor
+        .handle_command(
+            myself.clone(),
+            &mut state,
+            PaymentActorMessage::RetrySendPayment(Some(attempt_id)),
+        )
+        .await
+        .unwrap();
+    myself.stop(None);
+    task.await.unwrap();
+    network.stop(None);
+    network_task.await.unwrap();
+    (
+        dispatches.load(Ordering::SeqCst),
+        a.store.get_payment_session(hash).unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn test_retry_due_after_timeout_is_not_dispatched() {
+    use crate::fiber::PaymentStatus;
+
+    let (dispatches, session) = deliver_due_retry(Some(5), false).await;
+    assert_eq!(dispatches, 0, "a retry was sent after the deadline");
+    assert_eq!(session.status, PaymentStatus::Failed);
+    assert_eq!(
+        session.last_error,
+        Some(super::payment_timed_out().to_string())
+    );
+}
+
+#[tokio::test]
+async fn test_retry_is_dispatched_without_timeout_or_before_it() {
+    for timeout in [None, Some(3600), Some(u64::MAX)] {
+        let (dispatches, session) = deliver_due_retry(timeout, false).await;
+        assert_eq!(dispatches, 1, "timeout {timeout:?} must not block a retry");
+        assert!(!session.status.is_final());
+    }
+}
+
+#[tokio::test]
+async fn test_timeout_does_not_report_failure_while_an_add_is_queued() {
+    let (dispatches, session) = deliver_due_retry(Some(5), true).await;
+    assert_eq!(dispatches, 0, "a retry was sent after the deadline");
+    assert!(
+        !session.status.is_final(),
+        "a queued Add can still be sent, so the payment is not over"
+    );
+}
+
+#[tokio::test]
+async fn test_timeout_keeps_issued_tlc_inflight_until_it_settles() {
+    use super::SendPaymentCommand;
+    use crate::{
+        fiber::PaymentStatus, gen_rand_sha256_hash, tests::test_utils::wait_until_timeout,
+    };
+
+    let (a, b, _) = create_nodes_with_established_channel(100000000000, 11800000000, false).await;
+    let preimage = gen_rand_sha256_hash();
+    let invoice = b.build_basic_invoice(1000, preimage);
+    let hash = *invoice.payment_hash();
+    b.insert_invoice(invoice.clone(), None);
+    a.send_payment(SendPaymentCommand {
+        invoice: Some(invoice.to_string()),
+        timeout: Some(20),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    a.wait_until_inflight(hash).await;
+    assert_eq!(
+        a.store.get_payment_session(hash).unwrap().status,
+        PaymentStatus::Inflight
+    );
+
+    // Only the deadline timer can record this: no channel event is due, and the
+    // periodic status check first runs after 60 seconds.
+    wait_until_timeout(45_000, || {
+        a.store.get_persisted_payment_status(hash) == Some(PaymentStatus::Failed)
+    })
+    .await;
+    let session = a.store.get_payment_session(hash).unwrap();
+    assert_eq!(
+        session.last_error,
+        Some(super::payment_timed_out().to_string())
+    );
+    assert_eq!(
+        session.effective_status(&a.store),
+        PaymentStatus::Inflight,
+        "callers must not be told to pay again while the TLC can still settle"
+    );
+
+    b.settle_invoice(&hash, preimage).await.unwrap();
+    a.wait_until_success(hash).await;
+}
+
+#[tokio::test]
+async fn test_timeout_survives_payer_restart() {
+    use super::SendPaymentCommand;
+    use crate::{
+        fiber::PaymentStatus, gen_rand_sha256_hash, tests::test_utils::wait_until_timeout,
+    };
+
+    let (mut a, b, _) =
+        create_nodes_with_established_channel(100000000000, 11800000000, false).await;
+    let invoice = b.build_basic_invoice(1000, gen_rand_sha256_hash());
+    let hash = *invoice.payment_hash();
+    b.insert_invoice(invoice.clone(), None);
+    a.send_payment(SendPaymentCommand {
+        invoice: Some(invoice.to_string()),
+        timeout: Some(25),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    a.wait_until_inflight(hash).await;
+    let deadline = a.store.get_payment_session(hash).unwrap().deadline();
+
+    a.restart().await;
+    let recovered = a.store.get_payment_session(hash).unwrap();
+    assert_eq!(recovered.deadline(), deadline);
+    assert_eq!(recovered.status, PaymentStatus::Inflight);
+    wait_until_timeout(50_000, || {
+        a.store.get_persisted_payment_status(hash) == Some(PaymentStatus::Failed)
+    })
+    .await;
+    assert_eq!(
+        a.store
+            .get_payment_session(hash)
+            .unwrap()
+            .effective_status(&a.store),
+        PaymentStatus::Inflight
+    );
+}
+
+#[tokio::test]
+async fn test_timed_out_payment_can_be_sent_again() {
+    use super::SendPaymentCommand;
+    use crate::fiber::PaymentStatus;
+
+    let (a, b, _) = create_nodes_with_established_channel(100000000000, 11800000000, false).await;
+    let (invoice, _) = b.gen_basic_invoice(1000);
+    let hash = *invoice.payment_hash();
+    let command = |timeout| SendPaymentCommand {
+        invoice: Some(invoice.to_string()),
+        timeout: Some(timeout),
+        ..Default::default()
+    };
+    let error = a.send_payment(command(0)).await.unwrap_err();
+    assert_eq!(error, super::payment_timed_out().to_string());
+    assert!(a.store.get_attempts(hash).is_empty());
+    assert_eq!(
+        a.store.get_persisted_payment_status(hash),
+        Some(PaymentStatus::Failed)
+    );
+
+    // The new session gets its own deadline, including one that never arrives.
+    a.send_payment(command(u64::MAX)).await.unwrap();
+    a.wait_until_success(hash).await;
+}
+
+/// A route search can outlive the deadline, after every earlier check has passed.
+#[tokio::test]
+async fn test_attempt_built_before_timeout_is_not_dispatched_after_it() {
+    use crate::fiber::PaymentStatus;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let (a, b, _) = create_nodes_with_established_channel(100000000000, 11800000000, false).await;
+    let hash = a
+        .send_payment_keysend(&b, 1000, false)
+        .await
+        .unwrap()
+        .payment_hash;
+    a.wait_until_payment_finished(hash).await;
+    a.wait_until_no_inflight_payments().await;
+    let mut attempt = a.store.get_attempts(hash).pop().unwrap();
+    attempt.status = AttemptStatus::Created;
+    attempt.preimage = None;
+    a.store.insert_attempt(attempt.clone());
+    let mut session = a.store.get_payment_session(hash).unwrap();
+    session.status = PaymentStatus::Created;
+    session.request.timeout = Some(5);
+    session.created_at = crate::now_timestamp_as_millis_u64() - 10_000;
+    a.store.insert_payment_session(session.clone());
+
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let (network, network_task) = Actor::spawn(None, CountDispatches(dispatches.clone()), ())
+        .await
+        .unwrap();
+    let actor = PaymentActor::new(
+        a.store.clone(),
+        a.network_graph.clone(),
+        FiberActorRef::from_network(&network),
+    );
+    let mut state = PaymentActorState::new(PaymentActorArguments {
+        session_key: hash.into(),
+        init_command: PaymentActorMessage::TlcUpdated,
+    });
+    let (myself, task) = Actor::spawn(None, RetryMailbox, ()).await.unwrap();
+    let result = actor
+        .send_attempt(myself.clone(), &mut state, &mut session, &mut attempt)
+        .await;
+    myself.stop(None);
+    task.await.unwrap();
+    network.stop(None);
+    network_task.await.unwrap();
+
+    assert!(result.is_err());
+    assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+    assert!(state.pending_add_results.is_empty());
+    assert_eq!(
+        a.store.get_attempt(hash, attempt.id).unwrap().status,
+        AttemptStatus::Failed
+    );
+    // Only the attempt failed. The payment follows once no Add is queued.
+    let status = || a.store.get_payment_session(hash).unwrap().status;
+    assert_eq!(status(), PaymentStatus::Created);
+    state.pending_add_results.insert(attempt.id + 1);
+    actor.advance_payment_result(&state);
+    assert_eq!(status(), PaymentStatus::Created);
+    state.pending_add_results.clear();
+    actor.advance_payment_result(&state);
+    assert_eq!(status(), PaymentStatus::Failed);
+    assert_eq!(
+        a.store.get_payment_session(hash).unwrap().last_error,
+        Some(super::payment_timed_out().to_string())
+    );
+}
+
+/// A resent payment must start even though its old session expired without any attempt,
+/// as after a crash before the first one was stored.
+#[tokio::test]
+async fn test_expired_session_without_attempts_can_be_sent_again() {
+    use super::SendPaymentCommand;
+
+    let (a, b, _) = create_nodes_with_established_channel(100000000000, 11800000000, false).await;
+    for _ in 0..3 {
+        let (invoice, _) = b.gen_basic_invoice(1000);
+        let hash = *invoice.payment_hash();
+        let request = SendPaymentDataBuilder::new(b.pubkey, 1000, hash)
+            .timeout(Some(5))
+            .max_fee_amount(Some(100))
+            .build()
+            .unwrap();
+        let mut expired = PaymentSession::new_session(&a.store, request, 5);
+        expired.created_at = crate::now_timestamp_as_millis_u64() - 10_000;
+        a.store.insert_payment_session(expired);
+
+        a.send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("the expired session must not block or drop the new payment");
+        a.wait_until_success(hash).await;
+    }
+}
+
+/// Let the deadline pass during a route search while another part's Add is queued.
+async fn cross_deadline_during_route_search(retry_failed_part: bool) {
+    use std::{
+        future::{poll_fn, Future},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        task::Poll,
+    };
+
+    let (a, b, _) = create_nodes_with_established_channel(100000000000, 11800000000, false).await;
+    let hash = a
+        .send_payment_keysend(&b, 1000, false)
+        .await
+        .unwrap()
+        .payment_hash;
+    a.wait_until_payment_finished(hash).await;
+    a.wait_until_no_inflight_payments().await;
+    let mut queued = a.store.get_attempts(hash).pop().unwrap();
+    queued.status = AttemptStatus::Created;
+    queued.preimage = None;
+    a.store.insert_attempt(queued.clone());
+    let mut session = a.store.get_payment_session(hash).unwrap();
+    session.status = PaymentStatus::Created;
+    session.request.keysend = false;
+    session.request.allow_mpp = true;
+    session.request.max_parts = Some(4);
+    session.try_limit = 100;
+    let retry_id = if retry_failed_part {
+        let mut retrying = queued.clone();
+        retrying.id += 1;
+        retrying.status = AttemptStatus::Retrying;
+        retrying.last_error = Some("temporary failure".to_owned());
+        a.store.insert_attempt(retrying.clone());
+        session.request.amount = 2000;
+        Some(retrying.id)
+    } else {
+        // More than the channel holds, so planning the remaining parts fails.
+        session.request.amount = 1_000_000_000_000;
+        None
+    };
+    session.request.timeout = Some(10);
+    session.created_at = crate::now_timestamp_as_millis_u64() - 5_000;
+    a.store.insert_payment_session(session.clone());
+    let attempts_before = a.store.get_attempts(hash).len();
+
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let (network, network_task) = Actor::spawn(None, CountDispatches(dispatches.clone()), ())
+        .await
+        .unwrap();
+    let actor = PaymentActor::new(
+        a.store.clone(),
+        a.network_graph.clone(),
+        FiberActorRef::from_network(&network),
+    );
+    let mut state = PaymentActorState::new(PaymentActorArguments {
+        session_key: hash.into(),
+        init_command: PaymentActorMessage::TlcUpdated,
+    });
+    state.pending_add_results.insert(queued.id);
+    let (myself, task) = Actor::spawn(None, RetryMailbox, ()).await.unwrap();
+
+    // The graph lock is fair: the actor refreshes the graph and passes its deadline check,
+    // then its route search waits here until the deadline is over.
+    let held = a.network_graph.write().await;
+    let retry = actor.handle_command(
+        myself.clone(),
+        &mut state,
+        PaymentActorMessage::RetrySendPayment(retry_id),
+    );
+    let block_search = async {
+        let mut next = Box::pin(a.network_graph.write());
+        poll_fn(|cx| {
+            assert!(next.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(held);
+        let blocked = next.await;
+        assert!(!session.is_timed_out(), "the search must start in time");
+        while !session.is_timed_out() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        drop(blocked);
+    };
+    let (result, ()) = tokio::join!(retry, block_search);
+    result.unwrap();
+
+    assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        a.store.get_attempts(hash).len(),
+        attempts_before,
+        "no replacement part may be planned after the deadline"
+    );
+    let stored = a.store.get_payment_session(hash).unwrap();
+    assert_ne!(
+        stored.effective_status(&a.store),
+        PaymentStatus::Failed,
+        "the queued Add can still be sent, so the payment is not over"
+    );
+
+    // Once that Add has its result, the timeout decides.
+    state.pending_add_results.clear();
+    actor
+        .handle_command(myself.clone(), &mut state, PaymentActorMessage::TlcUpdated)
+        .await
+        .unwrap();
+    let stored = a.store.get_payment_session(hash).unwrap();
+    assert_eq!(stored.status, PaymentStatus::Failed);
+    assert_eq!(
+        stored.last_error,
+        Some(super::payment_timed_out().to_string())
+    );
+    myself.stop(None);
+    task.await.unwrap();
+    network.stop(None);
+    network_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_mpp_retry_crossing_timeout_keeps_queued_part_pending() {
+    cross_deadline_during_route_search(true).await;
+}
+
+#[tokio::test]
+async fn test_mpp_planning_crossing_timeout_keeps_queued_part_pending() {
+    cross_deadline_during_route_search(false).await;
+}
+
+/// Nothing else would wake an idle payment at its deadline, so its actor must stay.
+#[tokio::test]
+async fn test_status_check_keeps_idle_payment_until_timeout() {
+    let mut node = NetworkNode::new_with_node_name("idle-payment-timeout").await;
+    let actor = PaymentActor::new(
+        node.store.clone(),
+        node.network_graph.clone(),
+        FiberActorRef::from_network(&node.network_actor),
+    );
+    for (timeout, keeps_running) in [(Some(3600), true), (None, false)] {
+        let target = Privkey::from(&[14; 32]).pubkey();
+        let request = SendPaymentDataBuilder::new(target, 1000, crate::gen_rand_sha256_hash())
+            .timeout(timeout)
+            .max_fee_amount(Some(100))
+            .build()
+            .unwrap();
+        let session_key = request.session_key();
+        let session = PaymentSession::new_session(&node.store, request, 5);
+        node.store.insert_payment_session(session);
+        let mut state = PaymentActorState::new(PaymentActorArguments {
+            session_key,
+            init_command: PaymentActorMessage::TlcUpdated,
+        });
+        let (mailbox, mut task) = Actor::spawn(None, RetryMailbox, ()).await.unwrap();
+        actor
+            .handle_command(
+                mailbox.clone(),
+                &mut state,
+                PaymentActorMessage::CheckPaymentStatus,
+            )
+            .await
+            .unwrap();
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(1), &mut task)
+            .await
+            .is_ok();
+        assert_eq!(!stopped, keeps_running, "timeout {timeout:?}");
+        if !stopped {
+            mailbox.stop(None);
+            task.await.unwrap();
+        }
+    }
+    node.stop().await;
+}
+
+/// Reports the first message it receives.
+#[cfg(not(target_arch = "wasm32"))]
+struct FirstMessage;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[async_trait::async_trait]
+impl Actor for FirstMessage {
+    type Msg = PaymentActorMessage;
+    type State = Option<tokio::sync::oneshot::Sender<String>>;
+    type Arguments = tokio::sync::oneshot::Sender<String>;
+
+    async fn pre_start(
+        &self,
+        _: ActorRef<Self::Msg>,
+        first: Self::Arguments,
+    ) -> Result<Self::State, ActorProcessingErr> {
+        Ok(Some(first))
+    }
+
+    async fn handle(
+        &self,
+        _: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        first: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        if let Some(first) = first.take() {
+            let _ = first.send(message.as_ref().to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// The timer of an expired session is due at once. If it were handled first, the actor
+/// would stop and drop the command it was started for.
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_start_command_is_queued_before_an_expired_deadline() {
+    let mut node = NetworkNode::new_with_node_name("expired-start-order").await;
+    let target = Privkey::from(&[15; 32]).pubkey();
+    let request = SendPaymentDataBuilder::new(target, 1000, crate::gen_rand_sha256_hash())
+        .timeout(Some(5))
+        .max_fee_amount(Some(100))
+        .build()
+        .unwrap();
+    let session_key = request.session_key();
+    let mut session = PaymentSession::new_session(&node.store, request, 5);
+    session.created_at = crate::now_timestamp_as_millis_u64() - 10_000;
+    node.store.insert_payment_session(session.clone());
+    // Startup looks up the channel of every attempt before it queues the command.
+    // Many attempts give a timer armed too early ample time to fire first.
+    for id in 1..=500 {
+        let hop = PaymentHopData {
+            amount: 1,
+            next_hop: Some(target),
+            funding_tx_hash: crate::gen_rand_sha256_hash(),
+            ..Default::default()
+        };
+        let attempt = session.new_attempt(id, node.pubkey, target, vec![hop.clone(), hop]);
+        node.store.insert_attempt(attempt);
+    }
+
+    let actor = PaymentActor::new(
+        node.store.clone(),
+        node.network_graph.clone(),
+        FiberActorRef::from_network(&node.network_actor),
+    );
+    let mut state = PaymentActorState::new(PaymentActorArguments {
+        session_key,
+        init_command: PaymentActorMessage::RetrySendPayment(None),
+    });
+    let (send, first) = tokio::sync::oneshot::channel();
+    let (mailbox, task) = Actor::spawn(None, FirstMessage, send).await.unwrap();
+    actor.post_start(mailbox.clone(), &mut state).await.unwrap();
+    assert_eq!(first.await.unwrap(), "RetrySendPayment");
+    mailbox.stop(None);
+    task.await.unwrap();
+    node.stop().await;
+}

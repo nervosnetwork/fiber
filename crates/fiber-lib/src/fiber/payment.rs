@@ -811,7 +811,7 @@ pub struct SendPaymentCommand {
     pub final_tlc_expiry_delta: Option<u64>,
     // the TLC expiry for whole payment, in milliseconds
     pub tlc_expiry_limit: Option<u64>,
-    // the payment timeout in seconds, if the payment is not completed within this time, it will be cancelled
+    // the payment timeout in seconds, after which no new attempt is dispatched; issued TLCs are not cancelled
     pub timeout: Option<u64>,
     // the maximum fee amounts in shannons that the sender is willing to pay, default is 0.5% * amount.
     pub max_fee_amount: Option<u128>,
@@ -946,6 +946,11 @@ impl SendPaymentWithRouterCommand {
 /// The interval at which to check payment status for timeout detection
 const PAYMENT_STATUS_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Returned and recorded when the caller's `timeout` elapses before the payment completes.
+fn payment_timed_out() -> Error {
+    Error::SendPaymentError("Payment timed out".to_string())
+}
+
 /// Source identity and attempt binding for acknowledging a persisted TLC removal.
 #[derive(Clone, Debug)]
 pub struct PaymentTlcRemoveContext {
@@ -1079,7 +1084,12 @@ pub struct PaymentActorState {
     // Avoid stopping the actor on periodic checks while an MPP resplit retry
     // timer is already armed.
     pending_resplit_retries: usize,
+    // Pending wake-up at the payment deadline, aborted when the actor stops.
+    deadline_timer: Option<DeadlineTimer>,
 }
+
+type DeadlineTimer =
+    ractor::concurrency::JoinHandle<Result<(), ractor::MessagingErr<PaymentActorMessage>>>;
 
 impl PaymentActorState {
     pub fn new(args: PaymentActorArguments) -> Self {
@@ -1097,6 +1107,7 @@ impl PaymentActorState {
             attempts_with_retry_work: HashSet::new(),
             pending_add_results: HashSet::new(),
             pending_resplit_retries: 0,
+            deadline_timer: None,
         }
     }
 }
@@ -1156,7 +1167,15 @@ where
             .init_command
             .take()
             .ok_or_else(|| Error::InternalError(anyhow::anyhow!("No init command provided")))?;
-        myself.send_message(init_msg).map_err(Into::into)
+        myself.send_message(init_msg)?;
+
+        // A resumed payment already has a session; a new one arms this when it is stored.
+        // Arm it after queueing the command: the timer of an expired session fires at once,
+        // and handling it first would stop the actor before a new SendPayment is read.
+        if let Some(session) = self.store.get_payment_session(state.session_key) {
+            Self::schedule_payment_deadline(&myself, state, &session);
+        }
+        Ok(())
     }
 
     async fn post_stop(
@@ -1165,6 +1184,9 @@ where
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
         debug!("Payment actor is stopped {:?}", myself.get_name());
+        if let Some(timer) = state.deadline_timer.take() {
+            timer.abort();
+        }
         self.network
             .send_message(FiberActorMessage::Event(
                 FiberActorEvent::PaymentActorStopped(
@@ -1498,6 +1520,14 @@ where
                 if !state.pending_add_results.is_empty() || state.pending_resplit_retries > 0 {
                     return;
                 }
+                // Nothing would resume an idle payment at its deadline, so keep its timer.
+                // A payment with issued TLCs is resumed by their outcome instead.
+                if session.deadline().is_some()
+                    && !session.is_timed_out()
+                    && !session.has_outstanding_channel_work(&self.store)
+                {
+                    return;
+                }
                 // The tlc may stuck due to the channel is down
                 // we stop the actor, the actor will be resumed once tlc is processed
                 myself.stop(Some(
@@ -1598,8 +1628,33 @@ where
         {
             session.set_failed_status("Can not send payment with limited attempts");
         }
+        // A queued Add may still be admitted by its channel. Wait for that result, so
+        // the payment is never reported as Failed while such an Add can still be sent.
+        if session.can_retry() && session.is_timed_out() && state.pending_add_results.is_empty() {
+            session.set_failed_status(&payment_timed_out().to_string());
+        }
         if persisted != Some(session.status) && !session.is_dry_run() {
             self.store.insert_payment_session(session);
+        }
+    }
+
+    /// Wake the actor at the deadline, in case no other event is due by then.
+    fn schedule_payment_deadline(
+        myself: &ActorRef<PaymentActorMessage>,
+        state: &mut PaymentActorState,
+        session: &PaymentSession,
+    ) {
+        let Some(deadline) = session.deadline() else {
+            return;
+        };
+        if session.can_retry() {
+            let delay = deadline.saturating_sub(now_timestamp_as_millis_u64());
+            let timer = myself.send_after(Duration::from_millis(delay), || {
+                PaymentActorMessage::TlcUpdated
+            });
+            if let Some(previous) = state.deadline_timer.replace(timer) {
+                previous.abort();
+            }
         }
     }
 
@@ -2253,6 +2308,15 @@ where
         session: &mut PaymentSession,
         attempt: &mut Attempt,
     ) -> Result<(), Error> {
+        // Every dispatch passes here, including one whose route search outlived the deadline.
+        if session.is_timed_out() {
+            // Fail only this attempt. Another part's Add may still be queued, so
+            // advance_payment_result decides when the payment itself has failed.
+            let error = payment_timed_out();
+            attempt.set_failed_status(&error.to_string(), false);
+            self.store.insert_attempt(attempt.clone());
+            return Err(error);
+        }
         if let Err(err) = self.send_payment_onion_packet(session, attempt).await {
             if matches!(err, Error::PaymentAdmissionInterrupted(_)) {
                 // Losing a reply does not prove that the channel rejected the Add.
@@ -2292,6 +2356,10 @@ where
         if !session.can_retry() {
             return Ok(());
         }
+        // Do not search for routes that could not be used.
+        if session.is_timed_out() {
+            return Err(payment_timed_out());
+        }
 
         self.retry_payment_attempt(myself.clone(), state, &mut session, attempt_id)
             .await?;
@@ -2306,6 +2374,9 @@ where
         // and no attempts be stored in the payment session and db.
         let mut attempts = match self.build_payment_routes(&mut session).await {
             Ok(attempts) => attempts,
+            // The search outlived the deadline. Another part's Add may still be queued, so
+            // leave the result to advance_payment_result.
+            Err(_) if session.is_timed_out() => return Err(payment_timed_out()),
             Err(error) => {
                 let unavailable_route = defer_unavailable_route
                     && match &error {
@@ -3038,6 +3109,7 @@ where
             .attempts()
             .all(|attempt| attempt.is_success()));
         self.store.insert_payment_session(payment_session.clone());
+        Self::schedule_payment_deadline(&myself, state, &payment_session);
 
         let dispatch = self
             .resume_payment_session(myself, state, None, false)
