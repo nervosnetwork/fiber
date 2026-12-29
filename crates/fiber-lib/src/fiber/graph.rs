@@ -300,9 +300,9 @@ impl ChannelStatElem {
     pub fn new_attempt(&mut self, send_node: SentNode, amount: u128) {
         self.pending_count += 1;
         if send_node == SentNode::Node1 {
-            self.node1_sent_amount += amount;
+            self.node1_sent_amount = self.node1_sent_amount.saturating_add(amount);
         } else {
-            self.node2_sent_amount += amount;
+            self.node2_sent_amount = self.node2_sent_amount.saturating_add(amount);
         }
     }
 
@@ -344,10 +344,11 @@ impl GraphChannelStat {
         self.base
             .as_ref()
             .map_or(0, |base| base.lock().get_channel_count(channel_outpoint))
-            + self
-                .inner
-                .get(channel_outpoint)
-                .map_or(0, |stat| stat.pending_count)
+            .saturating_add(
+                self.inner
+                    .get(channel_outpoint)
+                    .map_or(0, |stat| stat.pending_count),
+            )
     }
 
     pub fn get_channel_sent_amount(
@@ -355,17 +356,21 @@ impl GraphChannelStat {
         channel_outpoint: &OutPoint,
         sent_node: SentNode,
     ) -> u128 {
-        self.base.as_ref().map_or(0, |base| {
-            base.lock()
-                .get_channel_sent_amount(channel_outpoint, sent_node)
-        }) + self
-            .inner
-            .get(channel_outpoint)
-            .map(|stat| match sent_node {
-                SentNode::Node1 => stat.node1_sent_amount,
-                SentNode::Node2 => stat.node2_sent_amount,
+        self.base
+            .as_ref()
+            .map_or(0, |base| {
+                base.lock()
+                    .get_channel_sent_amount(channel_outpoint, sent_node)
             })
-            .unwrap_or(0)
+            .saturating_add(
+                self.inner
+                    .get(channel_outpoint)
+                    .map(|stat| match sent_node {
+                        SentNode::Node1 => stat.node1_sent_amount,
+                        SentNode::Node2 => stat.node2_sent_amount,
+                    })
+                    .unwrap_or(0),
+            )
     }
 
     pub fn add_channel(&mut self, channel_outpoint: &OutPoint, sent_node: SentNode, amount: u128) {
@@ -459,6 +464,12 @@ pub struct NetworkGraph<S> {
     hosted_lsp: Option<Pubkey>,
     // All the channels in the network.
     pub(crate) channels: HashMap<OutPoint, ChannelInfo>,
+    // Owned local channels currently known to be offline (at startup before reestablish,
+    // or after `OwnedChannelUpdateEvent::Down`). Kept separately from `channels` so
+    // `load_from_store()` reloading public gossip announcements cannot resurrect offline
+    // local channels as routable, while leaving static-graph tests with no `FiberActor`
+    // unaffected.
+    offline_owned_channels: HashSet<OutPoint>,
     // Index: node_id -> set of channel outpoints involving this node
     // This accelerates queries like get_node_inbounds/get_channels_by_peer
     node_channels: HashMap<Pubkey, HashSet<OutPoint>>,
@@ -581,6 +592,7 @@ where
             scope,
             hosted_lsp: None,
             channels: HashMap::new(),
+            offline_owned_channels: HashSet::new(),
             node_channels: HashMap::new(),
             channel_stats: Default::default(),
             nodes: HashMap::new(),
@@ -664,9 +676,15 @@ where
     }
 
     // Process the events that are relevant for our own channels, and update the graph accordingly.
+    pub(crate) fn mark_owned_channel_offline(&mut self, channel_outpoint: OutPoint) {
+        self.offline_owned_channels.insert(channel_outpoint);
+    }
+
     pub(crate) fn process_owned_channel_update_event(&mut self, event: OwnedChannelUpdateEvent) {
         match event {
             OwnedChannelUpdateEvent::Up(channel_info) => {
+                self.offline_owned_channels
+                    .remove(&channel_info.channel_outpoint);
                 // Normally the channel_info passed here is the latest channel info,
                 // so we can just overwrite the old channel info.
                 self.history
@@ -684,6 +702,7 @@ where
                     .insert(channel_info.channel_outpoint.clone(), channel_info);
             }
             OwnedChannelUpdateEvent::Down(channel_outpoint) => {
+                self.offline_owned_channels.insert(channel_outpoint.clone());
                 // Remove from node_channels index
                 if let Some(channel) = self.channels.get(&channel_outpoint) {
                     if let Some(set) = self.node_channels.get_mut(&channel.node1()) {
@@ -1081,6 +1100,7 @@ where
         node_id: Pubkey,
     ) -> impl Iterator<Item = (Pubkey, &ChannelInfo, &ChannelUpdateInfo)> {
         self.get_channels_by_peer(node_id)
+            .filter(|channel| !self.offline_owned_channels.contains(channel.out_point()))
             .filter_map(move |channel| {
                 let (_, to, update) = channel.direction(channel.get_send_node(node_id)?);
                 Some((to, channel, update.filter(|u| u.enabled)?))
@@ -1093,6 +1113,7 @@ where
     ) -> impl Iterator<Item = (Pubkey, Pubkey, &ChannelInfo, &ChannelUpdateInfo)> {
         let mut channels: Vec<_> = self
             .get_channels_by_peer(node_id)
+            .filter(|channel| !self.offline_owned_channels.contains(channel.out_point()))
             .filter_map(|channel| {
                 let sender = match channel.get_send_node(node_id)? {
                     SentNode::Node1 => SentNode::Node2,
@@ -1248,6 +1269,7 @@ where
     pub fn reset(&mut self) {
         self.latest_cursor = Cursor::default();
         self.channels.clear();
+        self.offline_owned_channels.clear();
         self.node_channels.clear();
         self.nodes.clear();
         self.history.reset();
