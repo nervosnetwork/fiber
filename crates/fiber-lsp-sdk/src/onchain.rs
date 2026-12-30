@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 
 use crate::{
-    commitment::invalid, OnchainKeyPurpose, OnchainSigningContent, RecoveryRecord, SignerError,
+    commitment::{invalid, CommitmentState, Resolution},
+    OnchainKeyPurpose, OnchainSigningContent, RecoveryRecord, SignerError,
 };
 
 /// Cell resolved by a wallet-controlled chain source, never by the LSP signing response.
@@ -68,6 +69,7 @@ pub(crate) async fn validate<C: ChainVerifier>(
     content: &OnchainSigningContent,
     authorization: &OnchainSpendAuthorization,
     record: &RecoveryRecord,
+    commitment: &CommitmentState,
     chain: &C,
 ) -> Result<(), SignerError> {
     let tx = &content.transaction;
@@ -168,6 +170,7 @@ pub(crate) async fn validate<C: ChainVerifier>(
     }
     let now = chain.median_time_ms().await?;
     let local_offset = if record.reference.for_remote { 36 } else { 0 };
+    let remote_offset = 36 - local_offset;
     let mut next = body.to_vec();
     let (amount, fraction) = if unlock[0] >= 0xfe {
         let expected = if record.reference.for_remote {
@@ -178,16 +181,42 @@ pub(crate) async fn validate<C: ChainVerifier>(
         if content.key_purpose != OnchainKeyPurpose::Settlement
             || unlock[0] != expected
             || unlock[1] != 0
-            || balances[local_offset..local_offset + 20] == [0; 20]
+            || balances[local_offset..local_offset + 36] == [0; 36]
         {
             return Err(invalid("settlement unlock does not belong to signer"));
         }
-        if remaining.iter().any(|t| {
-            let expiry = u64::from_le_bytes(t[tlc_len - 8..tlc_len].try_into().unwrap())
-                & 0x00ff_ffff_ffff_ffff;
-            now / 1000 <= expiry
-        }) {
-            return Err(invalid("settlement attempted with unexpired TLCs"));
+        if balances[remote_offset..remote_offset + 36] != [0; 36] {
+            if remaining.iter().any(|t| {
+                let expiry = u64::from_le_bytes(t[tlc_len - 8..tlc_len].try_into().unwrap())
+                    & 0x00ff_ffff_ffff_ffff;
+                now / 1000 <= expiry
+            }) {
+                return Err(invalid("settlement attempted with unexpired TLCs"));
+            }
+            for entry in &remaining {
+                let original_index = original_tlcs
+                    .iter()
+                    .position(|t| t == entry)
+                    .ok_or_else(|| invalid("untracked TLC"))?;
+                let tlc = &record.settlement.data.tlcs[original_index];
+                let inbound = tlc.tlc_id.is_received() == record.reference.for_remote;
+                if !inbound {
+                    return Err(invalid(
+                        "settlement attempted with signer-refundable TLCs while counterparty balance is unsettled",
+                    ));
+                }
+                let claimable_inbound =
+                    commitment.payments.iter().any(|p| {
+                        p.terms.payment_hash == tlc.payment_hash
+                            && p.terms.inbound
+                            && p.resolution == Resolution::Fulfill
+                    }) || commitment.lifecycle.released.contains(&tlc.payment_hash);
+                if claimable_inbound {
+                    return Err(invalid(
+                        "settlement attempted with signer-claimable inbound TLCs while counterparty balance is unsettled",
+                    ));
+                }
+            }
         }
         let amount = u128::from_le_bytes(
             balances[local_offset + 20..local_offset + 36]
@@ -222,6 +251,15 @@ pub(crate) async fn validate<C: ChainVerifier>(
                 || tlc.hash_algorithm.hash(&unlock[67..99]) != *tlc.payment_hash.as_ref()
             {
                 return Err(invalid("invalid TLC fulfillment preimage"));
+            }
+            if inputs
+                .iter()
+                .map(|input| Unpack::<u64>::unpack(&input.since()))
+                .any(|since| since >> 56 == 0x40)
+            {
+                return Err(invalid(
+                    "TLC preimage fulfillment must not carry an absolute timestamp input",
+                ));
             }
         } else if unlock[1] != 0 || now / 1000 <= tlc.expiry / 1000 {
             return Err(invalid("TLC timeout has not matured"));
@@ -282,13 +320,13 @@ pub(crate) async fn validate<C: ChainVerifier>(
     }
     let udt = source.output.type_().to_opt().is_some();
     let source_capacity: u64 = source.output.capacity().unpack();
-    let remote_offset = 36 - local_offset;
-    let final_party = unlock[0] >= 0xfe && balances[remote_offset..remote_offset + 20] == [0; 20];
+    let final_party = unlock[0] >= 0xfe && balances[remote_offset..remote_offset + 36] == [0; 36];
     let source_tokens = if udt {
+        if source.data.len() < 16 {
+            return Err(invalid("invalid token data"));
+        }
         u128::from_le_bytes(
-            source
-                .data
-                .as_slice()
+            source.data[0..16]
                 .try_into()
                 .map_err(|_| invalid("invalid token data"))?,
         )

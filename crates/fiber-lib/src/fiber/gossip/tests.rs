@@ -182,7 +182,12 @@ where
     }
 }
 
-fn signed_node_announcement(seed: u8, timestamp: u64, feature_padding: usize) -> NodeAnnouncement {
+fn signed_node_announcement_with_ip(
+    seed: u8,
+    timestamp: u64,
+    feature_padding: usize,
+    ip: &str,
+) -> NodeAnnouncement {
     use fiber_types::{FeatureVector, Privkey};
 
     let mut privkey_bytes = [0u8; 32];
@@ -191,9 +196,9 @@ fn signed_node_announcement(seed: u8, timestamp: u64, feature_padding: usize) ->
     let pubkey = privkey.pubkey();
     let peer_id = PeerId::from_public_key(&crate::fiber::types::pubkey_to_tentacle(pubkey));
     let addr: tentacle::multiaddr::Multiaddr =
-        format!("/ip4/1.2.3.4/tcp/8228/p2p/{}", peer_id.to_base58())
+        format!("/ip4/{ip}/tcp/8228/p2p/{}", peer_id.to_base58())
             .parse()
-            .expect("valid public multiaddr");
+            .expect("valid multiaddr");
     NodeAnnouncement::new_signed(
         "test-node".into(),
         FeatureVector::from(vec![0u8; feature_padding]),
@@ -205,6 +210,18 @@ fn signed_node_announcement(seed: u8, timestamp: u64, feature_padding: usize) ->
         Default::default(),
         "0.11.0".to_string(),
     )
+}
+
+fn signed_node_announcement(seed: u8, timestamp: u64, feature_padding: usize) -> NodeAnnouncement {
+    signed_node_announcement_with_ip(seed, timestamp, feature_padding, "1.2.3.4")
+}
+
+fn signed_private_node_announcement(
+    seed: u8,
+    timestamp: u64,
+    feature_padding: usize,
+) -> NodeAnnouncement {
+    signed_node_announcement_with_ip(seed, timestamp, feature_padding, "127.0.0.1")
 }
 
 fn oversized_channel_announcement(seed: u8, script_args_len: usize) -> ChannelAnnouncement {
@@ -245,6 +262,48 @@ fn oversized_channel_announcement(seed: u8, script_args_len: usize) -> ChannelAn
     announcement.node2_signature = Some(sk2.sign(msg));
     announcement.ckb_signature = Some(SchnorrSignature::from_slice(&[1u8; 64]).unwrap());
     announcement
+}
+
+struct RecordingGossipActor;
+
+#[async_trait::async_trait]
+impl Actor for RecordingGossipActor {
+    type Msg = GossipActorMessage;
+    type State = Arc<std::sync::Mutex<Vec<(Pubkey, GossipViolation)>>>;
+    type Arguments = Self::State;
+
+    async fn pre_start(
+        &self,
+        _: ActorRef<Self::Msg>,
+        violations: Self::Arguments,
+    ) -> Result<Self::State, ActorProcessingErr> {
+        Ok(violations)
+    }
+
+    async fn handle(
+        &self,
+        _: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        state: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        match message {
+            GossipActorMessage::MaliciousPeerFound { peer, violation } => {
+                state
+                    .lock()
+                    .expect("lock violations")
+                    .push((peer, violation));
+            }
+            GossipActorMessage::QueryBroadcastMessages(_, _, reply) => {
+                let _ = reply.send(Ok(QueryBroadcastMessagesResult {
+                    id: 0,
+                    messages: Vec::new(),
+                    missing_queries: Vec::new(),
+                }));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 struct NoopGossipActor;
@@ -380,7 +439,7 @@ async fn test_insert_rejects_oversized_announcements_before_queueing() {
     let valid_msg = BroadcastMessage::NodeAnnouncement(valid_oversized.clone());
     assert!(broadcast_message_encoded_len(&valid_msg) > MAX_NODE_ANNOUNCEMENT_BYTES);
     let err = state
-        .insert_message_to_be_saved_list(&peer, &valid_msg, false)
+        .insert_message_to_be_saved_list(&peer, &valid_msg, false, false)
         .await
         .expect_err("oversized passive node announcement must be rejected before queueing");
     assert!(matches!(
@@ -396,7 +455,7 @@ async fn test_insert_rejects_oversized_announcements_before_queueing() {
     // Requested active sync advances past a validly signed legacy oversized NodeAnnouncement
     // without banning, while rejecting duplicate replays within the same page.
     let err = state
-        .insert_message_to_be_saved_list(&peer, &valid_msg, true)
+        .insert_message_to_be_saved_list(&peer, &valid_msg, true, true)
         .await
         .expect_err("oversized active node announcement must be skipped before queueing");
     assert!(matches!(
@@ -427,7 +486,7 @@ async fn test_insert_rejects_oversized_announcements_before_queueing() {
     assert!(!bad_sig.verify());
     let bad_sig_msg = BroadcastMessage::NodeAnnouncement(bad_sig);
     let err = state
-        .insert_message_to_be_saved_list(&peer, &bad_sig_msg, true)
+        .insert_message_to_be_saved_list(&peer, &bad_sig_msg, true, true)
         .await
         .expect_err("bad-signature oversized announcement must fail");
     assert!(matches!(
@@ -451,6 +510,7 @@ async fn test_insert_rejects_oversized_announcements_before_queueing() {
             &peer,
             &BroadcastMessage::NodeAnnouncement(future_oversized),
             true,
+            true,
         )
         .await
         .expect_err("future oversized announcement must fail");
@@ -468,7 +528,7 @@ async fn test_insert_rejects_oversized_announcements_before_queueing() {
     let oversized_ca_msg = BroadcastMessage::ChannelAnnouncement(oversized_ca);
     assert!(broadcast_message_encoded_len(&oversized_ca_msg) > MAX_CHANNEL_ANNOUNCEMENT_BYTES);
     let err = state
-        .insert_message_to_be_saved_list(&peer, &oversized_ca_msg, true)
+        .insert_message_to_be_saved_list(&peer, &oversized_ca_msg, true, true)
         .await
         .expect_err("oversized channel announcement must be rejected before queueing");
     assert!(matches!(
@@ -480,6 +540,304 @@ async fn test_insert_rejects_oversized_announcements_before_queueing() {
         Some(GossipViolation::InvalidBroadcastMessage)
     );
     assert!(state.messages_to_be_saved.is_empty());
+
+    // 5. Oversized private-only NodeAnnouncement must hit size enforcement before the
+    //    private-address filter when `announce_private_addr = false`.
+    let oversized_private = signed_private_node_announcement(5, now, MAX_NODE_ANNOUNCEMENT_BYTES);
+    assert!(oversized_private.verify());
+    let oversized_private_msg = BroadcastMessage::NodeAnnouncement(oversized_private.clone());
+    assert!(broadcast_message_encoded_len(&oversized_private_msg) > MAX_NODE_ANNOUNCEMENT_BYTES);
+
+    let err = state
+        .insert_message_to_be_saved_list(&peer, &oversized_private_msg, false, false)
+        .await
+        .expect_err("oversized passive private announcement must fail size check");
+    assert!(matches!(
+        err,
+        GossipMessageProcessingError::MessageTooLarge(_, _)
+    ));
+    assert_eq!(
+        err.violation(),
+        Some(GossipViolation::InvalidBroadcastMessage)
+    );
+
+    let err = state
+        .insert_message_to_be_saved_list(&peer, &oversized_private_msg, true, true)
+        .await
+        .expect_err("oversized active valid private announcement must return legacy skip");
+    assert!(matches!(
+        err,
+        GossipMessageProcessingError::OversizedLegacyNodeAnnouncement(_, _)
+    ));
+    assert_eq!(err.violation(), None);
+
+    let mut bad_sig_oversized_private =
+        signed_private_node_announcement(6, now, MAX_NODE_ANNOUNCEMENT_BYTES);
+    bad_sig_oversized_private.signature = oversized_private.signature;
+    assert!(!bad_sig_oversized_private.verify());
+    let err = state
+        .insert_message_to_be_saved_list(
+            &peer,
+            &BroadcastMessage::NodeAnnouncement(bad_sig_oversized_private),
+            true,
+            true,
+        )
+        .await
+        .expect_err("oversized active bad-signature private announcement must fail size check");
+    assert!(matches!(
+        err,
+        GossipMessageProcessingError::MessageTooLarge(_, _)
+    ));
+    assert_eq!(
+        err.violation(),
+        Some(GossipViolation::InvalidBroadcastMessage)
+    );
+    assert!(state.messages_to_be_saved.is_empty());
+}
+
+#[tokio::test]
+async fn test_private_address_node_announcement_passive_cache_and_budget() {
+    use crate::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
+
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let shared_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let (chain_actor, _chain_handle) =
+        Actor::spawn(None, MockChainActor::new(), (None, shared_state.clone()))
+            .await
+            .expect("spawn mock chain actor");
+    let violations = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (gossip_actor, _gossip_handle) =
+        Actor::spawn(None, RecordingGossipActor, Arc::clone(&violations))
+            .await
+            .expect("spawn recording gossip actor");
+    let mut state = ExtendedGossipMessageStoreState::new(
+        false,
+        ChannelUpdateRateLimitConfig::default(),
+        store.clone(),
+        gossip_actor.clone(),
+        Arc::new(AtomicU64::new(0)),
+        chain_actor,
+        MockCkbChainClient::new(shared_state),
+    );
+    let now = now_timestamp_as_millis_u64();
+
+    // 1. Passive pushes ignore private-only announcements without penalty or signature verification.
+    let passive_peer = gen_rand_fiber_public_key();
+    let private_na = signed_private_node_announcement(10, now - 2_000, 0);
+    let private_msg = BroadcastMessage::NodeAnnouncement(private_na.clone());
+    for _ in 0..50 {
+        let err = state
+            .insert_message_to_be_saved_list(&passive_peer, &private_msg, false, false)
+            .await
+            .expect_err("passive private-only announcement must be ignored");
+        assert!(matches!(
+            err,
+            GossipMessageProcessingError::PrivateAddressNodeAnnouncement(ref cursor)
+                if *cursor == private_na.cursor()
+        ));
+        assert_eq!(
+            err.violation(),
+            None,
+            "passive private-only announcement must not incur a gossip violation"
+        );
+    }
+    assert_eq!(
+        state
+            .private_node_announcement_verifications
+            .get(&passive_peer)
+            .copied()
+            .unwrap_or(0),
+        0,
+        "passive private-only announcements must not trigger signature verification"
+    );
+    assert!(
+        !state
+            .verified_private_node_announcements
+            .contains(&private_node_announcement_digest(&private_na)),
+        "passive private-only announcements must not populate the active-sync verification cache"
+    );
+    assert!(store
+        .get_latest_node_announcement(&private_na.node_id)
+        .is_none());
+
+    // 2. Repeated copies of the same signed private-only announcement during active sync verify
+    //    only once (intra-batch and across batches) while still advancing the cursor.
+    let active_peer = gen_rand_fiber_public_key();
+    let repeated_active = vec![private_msg.clone(); 25];
+    let res = state
+        .save_active_sync_messages(&active_peer, repeated_active.clone())
+        .await;
+    assert!(matches!(
+        res,
+        ActiveSyncSaveMessagesResult::Validated(cursor) if cursor == private_na.cursor()
+    ));
+    let res_again = state
+        .save_active_sync_messages(&active_peer, repeated_active)
+        .await;
+    assert!(matches!(
+        res_again,
+        ActiveSyncSaveMessagesResult::Validated(cursor) if cursor == private_na.cursor()
+    ));
+    assert_eq!(
+        state
+            .private_node_announcement_verifications
+            .get(&active_peer)
+            .copied()
+            .unwrap_or(0),
+        1,
+        "cached private-only announcement must be verified only once"
+    );
+
+    // 3. Distinct uncached private-only announcements stop verifying at the per-peer window cap
+    //    and defer without penalizing an honest peer.
+    let flood_peer = gen_rand_fiber_public_key();
+    let mut batch = Vec::with_capacity(MAX_PENDING_GOSSIP_MESSAGES_PER_PEER + 1);
+    for i in 0..=(MAX_PENDING_GOSSIP_MESSAGES_PER_PEER as u64) {
+        let na = signed_private_node_announcement(11, now - 50_000 + i, 0);
+        batch.push(BroadcastMessage::NodeAnnouncement(na));
+    }
+    let res = state
+        .save_active_sync_messages(&flood_peer, batch.clone())
+        .await;
+    assert!(
+        matches!(res, ActiveSyncSaveMessagesResult::Pending),
+        "exhausting per-peer uncached private announcement budget must defer as Pending"
+    );
+    assert_eq!(
+        state
+            .private_node_announcement_verifications
+            .get(&flood_peer)
+            .copied()
+            .unwrap_or(0),
+        MAX_PENDING_GOSSIP_MESSAGES_PER_PEER,
+        "verification must stop once the per-peer maintenance-window cap is reached"
+    );
+    let err = state
+        .insert_message_to_be_saved_list(
+            &flood_peer,
+            &batch[MAX_PENDING_GOSSIP_MESSAGES_PER_PEER],
+            true,
+            false,
+        )
+        .await
+        .expect_err("announcement beyond budget must be deferred");
+    assert!(matches!(
+        err,
+        GossipMessageProcessingError::PrivateAddressVerificationBudgetExceeded
+    ));
+    assert_eq!(err.violation(), None);
+
+    // Synchronize with RecordingGossipActor to confirm no violation was reported.
+    let _ = ractor::call!(gossip_actor, |reply| {
+        GossipActorMessage::QueryBroadcastMessages(flood_peer, Vec::new(), reply)
+    })
+    .expect("barrier rpc");
+    assert!(
+        violations.lock().expect("lock violations").is_empty(),
+        "passive ignores and budget exhaustion must not report any peer violations"
+    );
+}
+
+#[tokio::test]
+async fn test_private_address_node_announcement_actor_passive_non_penalty_and_tick_reset() {
+    use crate::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
+
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let shared_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let (chain_actor, _chain_handle) =
+        Actor::spawn(None, MockChainActor::new(), (None, shared_state.clone()))
+            .await
+            .expect("spawn mock chain actor");
+    let violations = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (gossip_actor, _gossip_handle) =
+        Actor::spawn(None, RecordingGossipActor, Arc::clone(&violations))
+            .await
+            .expect("spawn recording gossip actor");
+    let (store_actor, _store_handle) = Actor::spawn(
+        None,
+        ExtendedGossipMessageStoreActor::new(),
+        (
+            Duration::from_secs(3_600),
+            false,
+            ChannelUpdateRateLimitConfig::default(),
+            store,
+            gossip_actor.clone(),
+            Arc::new(AtomicU64::new(0)),
+            chain_actor,
+            MockCkbChainClient::new(shared_state),
+        ),
+    )
+    .await
+    .expect("spawn extended gossip store actor");
+
+    let now = now_timestamp_as_millis_u64();
+
+    // 1. Repeated passive SaveMessages pushes of private-only announcements must not report any
+    //    MaliciousPeerFound violation via error.violation().
+    let passive_peer = gen_rand_fiber_public_key();
+    let private_na = signed_private_node_announcement(20, now - 2_000, 0);
+    for _ in 0..5 {
+        store_actor
+            .send_message(ExtendedGossipMessageStoreMessage::SaveMessages(
+                passive_peer,
+                vec![BroadcastMessage::NodeAnnouncement(private_na.clone()); 10],
+            ))
+            .expect("send SaveMessages");
+    }
+
+    // 2. Exhaust the per-peer active-sync private verification budget -> returns Pending without
+    //    reporting a violation.
+    let active_peer = gen_rand_fiber_public_key();
+    let mut batch = Vec::with_capacity(MAX_PENDING_GOSSIP_MESSAGES_PER_PEER + 1);
+    for i in 0..=(MAX_PENDING_GOSSIP_MESSAGES_PER_PEER as u64) {
+        let na = signed_private_node_announcement(21, now - 50_000 + i, 0);
+        batch.push(BroadcastMessage::NodeAnnouncement(na));
+    }
+    let last_announcement = batch[MAX_PENDING_GOSSIP_MESSAGES_PER_PEER].clone();
+    let last_cursor = match &last_announcement {
+        BroadcastMessage::NodeAnnouncement(na) => na.cursor(),
+        _ => unreachable!(),
+    };
+    let res = ractor::call!(
+        store_actor,
+        ExtendedGossipMessageStoreMessage::SaveActiveSyncMessages,
+        active_peer,
+        batch
+    )
+    .expect("save active sync batch");
+    assert!(
+        matches!(res, ActiveSyncSaveMessagesResult::Pending),
+        "exceeding per-peer verification budget must defer as Pending"
+    );
+
+    // 3. Triggering Tick must reset `private_node_announcement_verifications` so a subsequent
+    //    uncached private-only announcement advances the active-sync cursor.
+    store_actor
+        .send_message(ExtendedGossipMessageStoreMessage::Tick)
+        .expect("send Tick");
+    let res_after_tick = ractor::call!(
+        store_actor,
+        ExtendedGossipMessageStoreMessage::SaveActiveSyncMessages,
+        active_peer,
+        vec![last_announcement]
+    )
+    .expect("save active sync after tick");
+    assert!(
+        matches!(
+            res_after_tick,
+            ActiveSyncSaveMessagesResult::Validated(cursor) if cursor == last_cursor
+        ),
+        "Tick must clear private_node_announcement_verifications and allow subsequent cursor advancement"
+    );
+
+    let _ = ractor::call!(gossip_actor, |reply| {
+        GossipActorMessage::QueryBroadcastMessages(passive_peer, Vec::new(), reply)
+    })
+    .expect("barrier rpc");
+    assert!(
+        violations.lock().expect("lock violations").is_empty(),
+        "passive SaveMessages and active-sync budget defer must not report any peer violations"
+    );
 }
 
 #[test]
@@ -844,4 +1202,1060 @@ async fn test_spawn_query_tasks_deduplicates_globally_breaks_on_timeout_and_limi
         total_queried_items.load(Ordering::Relaxed),
         MAX_DEPENDENCY_QUERIES_PER_REQUEST
     );
+}
+
+struct TickCountingGossipActor {
+    ticks: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Actor for TickCountingGossipActor {
+    type Msg = GossipActorMessage;
+    type State = ();
+    type Arguments = ();
+
+    async fn pre_start(&self, _: ActorRef<Self::Msg>, _: ()) -> Result<(), ActorProcessingErr> {
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        _: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        _: &mut (),
+    ) -> Result<(), ActorProcessingErr> {
+        if matches!(message, GossipActorMessage::TickNetworkMaintenance) {
+            self.ticks.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+type MockGossipActor =
+    GossipActor<crate::store::Store, crate::ckb::tests::test_utils::MockCkbChainClient>;
+
+struct SyncSelectionContext {
+    state: GossipActorState<crate::store::Store>,
+    ticks: Arc<std::sync::atomic::AtomicUsize>,
+    next_session_id: usize,
+    // Keeps the receiving side of `state.control` open.
+    _service: tentacle::service::Service<(), tentacle::secio::SecioKeyPair>,
+    // The store directory. There is none on wasm.
+    _dir: Box<dyn std::any::Any>,
+}
+
+impl SyncSelectionContext {
+    async fn new(num_targeted_syncing_peers: usize) -> Self {
+        use crate::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
+
+        let (store, dir) = crate::tests::test_utils::generate_store();
+        let shared_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+        let (chain_actor, _) =
+            Actor::spawn(None, MockChainActor::new(), (None, shared_state.clone()))
+                .await
+                .expect("spawn mock chain actor");
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (gossip_actor, _) = Actor::spawn(
+            None,
+            TickCountingGossipActor {
+                ticks: ticks.clone(),
+            },
+            (),
+        )
+        .await
+        .expect("spawn tick counting gossip actor");
+        let latest_remote_broadcast_timestamp = Arc::new(AtomicU64::new(0));
+        let policy = GossipPolicyConfig::default();
+        let store = ExtendedGossipMessageStore::new(
+            Duration::from_secs(3600),
+            false,
+            policy.inbound_channel_update.clone(),
+            store,
+            gossip_actor.clone(),
+            latest_remote_broadcast_timestamp.clone(),
+            chain_actor,
+            MockCkbChainClient::new(shared_state),
+            gossip_actor.get_cell(),
+        )
+        .await;
+        let service = tentacle::builder::ServiceBuilder::<tentacle::secio::SecioKeyPair>::default()
+            .forever(true)
+            .build(());
+        let state = GossipActorState {
+            store,
+            control: Some(service.control().clone()),
+            network_actor: None,
+            peer_channel_index: PeerChannelIndex::default(),
+            delayed_outbound_messages: DelayedGossipMessageQueue::new(
+                policy.outbound_delay_queue_capacity,
+            ),
+            policy: GossipPolicyState::new(policy),
+            num_targeted_active_syncing_peers: num_targeted_syncing_peers,
+            num_targeted_outbound_passive_syncing_peers: num_targeted_syncing_peers,
+            next_request_id: 0,
+            next_active_sync_id: 0,
+            myself: gossip_actor,
+            next_delayed_flush_at_ms: None,
+            query_reply_ports: HashMap::new(),
+            peer_states: HashMap::new(),
+            latest_remote_broadcast_timestamp,
+        };
+        Self {
+            state,
+            ticks,
+            next_session_id: 1,
+            _service: service,
+            _dir: Box::new(dir),
+        }
+    }
+
+    // Connects a peer that has a channel with us, so that a ban does not disconnect it.
+    fn connect_channel_peer(&mut self, session_type: SessionType) -> Pubkey {
+        let peer = gen_rand_fiber_public_key();
+        self.state
+            .peer_channel_index
+            .add_channel(peer, crate::gen_rand_sha256_hash());
+        self.state.peer_states.insert(
+            peer,
+            PeerState::new(SessionId::new(self.next_session_id), session_type),
+        );
+        self.next_session_id += 1;
+        peer
+    }
+
+    fn set_finished_active_syncing(&mut self, peer: &Pubkey) {
+        let peer_state = self.state.peer_states.get_mut(peer).expect("peer state");
+        let session_id = peer_state.session_id;
+        peer_state.change_sync_status(PeerSyncStatus::FinishedActiveSyncing(
+            FinishedActiveSyncSession {
+                session_id,
+                sync_id: 0,
+                finished_at_ms: now_timestamp_as_millis_u64(),
+                cursor: Cursor::default(),
+            },
+        ));
+    }
+
+    // Records a violation that is enough for a ban, `age_ms` ago.
+    fn ban(&mut self, peer: &Pubkey, age_ms: u64) {
+        assert!(self.state.policy.record_violation(
+            peer,
+            GossipViolation::InvalidBroadcastMessage,
+            now_timestamp_as_millis_u64() - age_ms,
+        ));
+        assert!(!self.state.should_disconnect_for_ban(peer));
+    }
+
+    fn sync_status(&self, peer: &Pubkey) -> &PeerSyncStatus {
+        &self.state.peer_states[peer].sync_status
+    }
+
+    async fn update_peer_filter(&mut self, peer: &Pubkey) {
+        let myself = self.state.myself.clone();
+        MockGossipActor::new()
+            .update_peer_filter(&mut self.state, peer, &Cursor::default(), myself)
+            .await;
+    }
+
+    async fn wait_for_ticks(&self, expected: usize) {
+        for _ in 0..100 {
+            if self.ticks.load(Ordering::Relaxed) >= expected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(self.ticks.load(Ordering::Relaxed), expected);
+    }
+}
+
+#[tokio::test]
+async fn test_banned_channel_peer_is_not_selected_for_active_syncing() {
+    let mut context = SyncSelectionContext::new(3).await;
+    let banned = context.connect_channel_peer(SessionType::Outbound);
+    let healthy = context.connect_channel_peer(SessionType::Outbound);
+    let ban_expired = context.connect_channel_peer(SessionType::Outbound);
+    context.ban(&banned, 0);
+    context.ban(&ban_expired, GossipBanConfig::default().duration_ms);
+
+    let selected: HashSet<_> = context
+        .state
+        .peers_to_start_active_syncing()
+        .into_iter()
+        .collect();
+    assert_eq!(selected, HashSet::from([healthy, ban_expired]));
+}
+
+#[tokio::test]
+async fn test_banned_channel_peer_is_not_selected_for_passive_syncing() {
+    let mut context = SyncSelectionContext::new(3).await;
+    // Passive syncing starts only after active syncing with some peer has finished. The banned
+    // peers can be in that state too.
+    let healthy_outbound = context.connect_channel_peer(SessionType::Outbound);
+    let banned_outbound = context.connect_channel_peer(SessionType::Outbound);
+    context.set_finished_active_syncing(&healthy_outbound);
+    context.set_finished_active_syncing(&banned_outbound);
+    context.ban(&banned_outbound, 0);
+    assert_eq!(
+        context.state.new_outbound_peers_to_start_passive_syncing(),
+        vec![healthy_outbound]
+    );
+
+    // Inbound peers are selected only when they have subscribed to us.
+    let healthy_inbound = context.connect_channel_peer(SessionType::Inbound);
+    let banned_inbound = context.connect_channel_peer(SessionType::Inbound);
+    for peer in [healthy_inbound, banned_inbound] {
+        context.update_peer_filter(&peer).await;
+        context
+            .state
+            .peer_states
+            .get_mut(&peer)
+            .expect("peer state")
+            .change_sync_status(PeerSyncStatus::NotSyncing());
+    }
+    context.ban(&banned_inbound, 0);
+    assert_eq!(
+        context.state.peers_to_start_mutual_passive_syncing(),
+        vec![healthy_inbound]
+    );
+}
+
+#[tokio::test]
+async fn test_ban_stops_active_syncing_and_frees_the_slot() {
+    let mut context = SyncSelectionContext::new(1).await;
+    let malicious = context.connect_channel_peer(SessionType::Outbound);
+    context.state.start_new_active_syncer(&malicious).await;
+    let healthy = context.connect_channel_peer(SessionType::Outbound);
+    let PeerSyncStatus::ActiveGet(session) = context.sync_status(&malicious) else {
+        unreachable!("active syncing should have started");
+    };
+    let sync_actor = session.actor.clone();
+    assert!(context.state.peers_to_start_active_syncing().is_empty());
+
+    // A violation below the ban threshold does not stop the syncing.
+    context
+        .state
+        .handle_malicious_peer_found(&malicious, GossipViolation::PolicyRejectedMessage)
+        .await;
+    assert!(context.sync_status(&malicious).is_active_syncing());
+
+    for _ in 0..2 {
+        context
+            .state
+            .handle_malicious_peer_found(&malicious, GossipViolation::InvalidSyncResponse)
+            .await;
+        assert!(matches!(
+            context.sync_status(&malicious),
+            PeerSyncStatus::NotSyncing()
+        ));
+    }
+    sync_actor
+        .wait(Some(Duration::from_secs(5)))
+        .await
+        .expect("active syncing actor should stop");
+    assert_eq!(context.state.peers_to_start_active_syncing(), vec![healthy]);
+    // Only the first violation freed a slot, so only that one asks for a new selection.
+    context.wait_for_ticks(1).await;
+}
+
+#[tokio::test]
+async fn test_ban_stops_passive_syncing_and_frees_the_slot() {
+    let mut context = SyncSelectionContext::new(1).await;
+    let malicious = context.connect_channel_peer(SessionType::Outbound);
+    context.state.start_passive_syncer(&malicious).await;
+    assert!(context.sync_status(&malicious).is_passive_syncing());
+    let healthy = context.connect_channel_peer(SessionType::Outbound);
+    context.set_finished_active_syncing(&healthy);
+    assert!(context.state.peers_to_start_passive_syncing().is_empty());
+
+    context
+        .state
+        .handle_malicious_peer_found(&malicious, GossipViolation::InvalidBroadcastMessage)
+        .await;
+    assert_eq!(
+        context.state.peers_to_start_passive_syncing(),
+        vec![healthy]
+    );
+    context.wait_for_ticks(1).await;
+}
+
+#[tokio::test]
+async fn test_filter_update_does_not_start_passive_syncing_with_banned_peer() {
+    let mut context = SyncSelectionContext::new(1).await;
+    let healthy = context.connect_channel_peer(SessionType::Inbound);
+    let banned = context.connect_channel_peer(SessionType::Inbound);
+    context.ban(&banned, 0);
+
+    context.update_peer_filter(&healthy).await;
+    context.update_peer_filter(&banned).await;
+    assert!(context.sync_status(&healthy).is_passive_syncing());
+    assert!(!context.sync_status(&banned).is_passive_syncing());
+}
+
+#[derive(Clone, Copy)]
+enum ScriptedCellLiveness {
+    Live,
+    Spent,
+    RpcError,
+}
+
+#[derive(Default)]
+struct ScriptedChainState {
+    txs: HashMap<ckb_types::H256, (ckb_types::core::TransactionView, fiber_types::Hash256)>,
+    default_liveness: HashMap<OutPoint, ScriptedCellLiveness>,
+    queued_liveness: HashMap<OutPoint, VecDeque<ScriptedCellLiveness>>,
+}
+
+#[derive(Clone, Default)]
+struct ScriptedLivenessChainClient {
+    state: Arc<std::sync::Mutex<ScriptedChainState>>,
+    live_cell_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ScriptedLivenessChainClient {
+    fn insert_channel(&self, ch: &ChannelTestContext, default: ScriptedCellLiveness) {
+        use ckb_types::prelude::Unpack;
+        let mut s = self.state.lock().expect("lock scripted chain state");
+        s.txs.insert(
+            ch.funding_tx.hash().unpack(),
+            (ch.funding_tx.clone(), fiber_types::Hash256::from([7u8; 32])),
+        );
+        s.default_liveness
+            .insert(ch.channel_outpoint().clone(), default);
+    }
+
+    fn set_default_liveness(&self, outpoint: &OutPoint, liveness: ScriptedCellLiveness) {
+        let mut s = self.state.lock().expect("lock scripted chain state");
+        s.queued_liveness.remove(outpoint);
+        s.default_liveness.insert(outpoint.clone(), liveness);
+    }
+
+    fn push_liveness(&self, outpoint: &OutPoint, liveness: ScriptedCellLiveness) {
+        self.state
+            .lock()
+            .expect("lock scripted chain state")
+            .queued_liveness
+            .entry(outpoint.clone())
+            .or_default()
+            .push_back(liveness);
+    }
+
+    fn reset_live_cell_calls(&self) {
+        self.live_cell_calls.store(0, Ordering::SeqCst);
+    }
+
+    fn live_cell_calls(&self) -> usize {
+        self.live_cell_calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::ckb::client::CkbChainClient for ScriptedLivenessChainClient {
+    async fn get_transaction(
+        &self,
+        hash: ckb_types::H256,
+    ) -> Result<crate::ckb::GetTxResponse, anyhow::Error> {
+        Ok(
+            match self
+                .state
+                .lock()
+                .expect("lock scripted chain state")
+                .txs
+                .get(&hash)
+                .cloned()
+            {
+                Some((tx, block_hash)) => crate::ckb::GetTxResponse {
+                    transaction: Some(tx),
+                    tx_status: ckb_types::core::tx_pool::TxStatus::Committed(
+                        1,
+                        block_hash.into(),
+                        0,
+                    ),
+                },
+                None => crate::ckb::GetTxResponse::default(),
+            },
+        )
+    }
+
+    async fn get_cells(
+        &self,
+        _: ckb_sdk::rpc::ckb_indexer::SearchKey,
+        _: ckb_sdk::rpc::ckb_indexer::Order,
+        _: u32,
+        _: Option<ckb_jsonrpc_types::JsonBytes>,
+    ) -> Result<ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Cell>, anyhow::Error>
+    {
+        Ok(ckb_sdk::rpc::ckb_indexer::Pagination {
+            objects: Vec::new(),
+            last_cursor: ckb_jsonrpc_types::JsonBytes::default(),
+        })
+    }
+
+    async fn get_transactions(
+        &self,
+        _: ckb_sdk::rpc::ckb_indexer::SearchKey,
+        _: ckb_sdk::rpc::ckb_indexer::Order,
+        _: u32,
+        _: Option<ckb_jsonrpc_types::JsonBytes>,
+    ) -> Result<ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Tx>, anyhow::Error>
+    {
+        Ok(ckb_sdk::rpc::ckb_indexer::Pagination {
+            objects: Vec::new(),
+            last_cursor: ckb_jsonrpc_types::JsonBytes::default(),
+        })
+    }
+
+    async fn get_block_timestamp(
+        &self,
+        _: fiber_types::Hash256,
+    ) -> Result<Option<u64>, anyhow::Error> {
+        Ok(Some(1_000))
+    }
+
+    async fn get_shutdown_tx(
+        &self,
+        _: ckb_types::packed::Script,
+    ) -> Result<Option<crate::ckb::client::GetShutdownTxResponse>, anyhow::Error> {
+        Ok(None)
+    }
+
+    async fn get_live_cell(
+        &self,
+        out_point: OutPoint,
+        with_data: bool,
+    ) -> Result<ckb_jsonrpc_types::CellWithStatus, anyhow::Error> {
+        use ckb_types::prelude::Unpack;
+        self.live_cell_calls.fetch_add(1, Ordering::SeqCst);
+        let mut s = self.state.lock().expect("lock scripted chain state");
+        let liveness = s
+            .queued_liveness
+            .get_mut(&out_point)
+            .and_then(VecDeque::pop_front)
+            .or_else(|| s.default_liveness.get(&out_point).copied())
+            .unwrap_or(ScriptedCellLiveness::Spent);
+        match liveness {
+            ScriptedCellLiveness::Live => {
+                let tx_hash = out_point.tx_hash().unpack();
+                let (tx, block_hash) = s
+                    .txs
+                    .get(&tx_hash)
+                    .ok_or_else(|| anyhow::anyhow!("missing funding transaction"))?;
+                let output_index: u32 = out_point.index().unpack();
+                let output = tx
+                    .outputs()
+                    .get(output_index as usize)
+                    .ok_or_else(|| anyhow::anyhow!("missing funding output"))?;
+                let data = if with_data {
+                    tx.outputs_data().get(output_index as usize).map(|data| {
+                        let content = data.raw_data();
+                        ckb_jsonrpc_types::CellData {
+                            hash: ckb_types::H256::from(ckb_hash::blake2b_256(&content)),
+                            content: ckb_jsonrpc_types::JsonBytes::from_vec(content.to_vec()),
+                        }
+                    })
+                } else {
+                    None
+                };
+                Ok(ckb_jsonrpc_types::CellWithStatus {
+                    cell: Some(ckb_jsonrpc_types::CellInfo {
+                        output: output.clone().into(),
+                        data,
+                    }),
+                    status: "live".to_owned(),
+                    block_hash: Some((*block_hash).into()),
+                })
+            }
+            ScriptedCellLiveness::Spent => Ok(ckb_jsonrpc_types::CellWithStatus {
+                cell: None,
+                status: "unknown".to_owned(),
+                block_hash: None,
+            }),
+            ScriptedCellLiveness::RpcError => {
+                Err(anyhow::anyhow!("injected transient get_live_cell error"))
+            }
+        }
+    }
+}
+
+struct QueryRespondingGossipActor {
+    violations: Arc<std::sync::Mutex<Vec<(Pubkey, GossipViolation)>>>,
+    query_calls: Arc<std::sync::atomic::AtomicUsize>,
+    announcements_by_outpoint: Arc<HashMap<OutPoint, ChannelAnnouncement>>,
+}
+
+#[async_trait::async_trait]
+impl Actor for QueryRespondingGossipActor {
+    type Msg = GossipActorMessage;
+    type State = ();
+    type Arguments = ();
+
+    async fn pre_start(&self, _: ActorRef<Self::Msg>, _: ()) -> Result<(), ActorProcessingErr> {
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        _: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        _: &mut (),
+    ) -> Result<(), ActorProcessingErr> {
+        match message {
+            GossipActorMessage::MaliciousPeerFound { peer, violation } => {
+                self.violations
+                    .lock()
+                    .expect("lock violations")
+                    .push((peer, violation));
+            }
+            GossipActorMessage::QueryBroadcastMessages(_, queries, reply) => {
+                if !queries.is_empty() {
+                    self.query_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                let mut messages = Vec::new();
+                let mut missing_queries = Vec::new();
+                for (index, query) in queries.iter().enumerate() {
+                    if let Some(ca) = self.announcements_by_outpoint.get(&query.channel_outpoint) {
+                        messages.push(BroadcastMessage::ChannelAnnouncement(ca.clone()));
+                    } else {
+                        missing_queries.push(index as u16);
+                    }
+                }
+                let _ = reply.send(Ok(QueryBroadcastMessagesResult {
+                    id: 0,
+                    messages,
+                    missing_queries,
+                }));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+async fn flush_store_actor(store_actor: &ActorRef<ExtendedGossipMessageStoreMessage>) {
+    let _ = ractor::call!(store_actor, |reply| {
+        ExtendedGossipMessageStoreMessage::SaveActiveSyncMessages(
+            gen_rand_fiber_public_key(),
+            Vec::new(),
+            reply,
+        )
+    })
+    .expect("store actor barrier rpc");
+}
+
+async fn flush_gossip_actor(gossip_actor: &ActorRef<GossipActorMessage>) {
+    let _ = ractor::call!(gossip_actor, |reply| {
+        GossipActorMessage::QueryBroadcastMessages(gen_rand_fiber_public_key(), Vec::new(), reply)
+    })
+    .expect("gossip actor barrier rpc");
+}
+
+#[tokio::test]
+async fn test_prune_recheck_complete_does_not_ban_honest_peer_or_double_verify_deferred_ca() {
+    use crate::ckb::tests::test_utils::{MockChainActor, MockChainState};
+
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let shared_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let (chain_actor, _chain_handle) =
+        Actor::spawn(None, MockChainActor::new(), (None, shared_state))
+            .await
+            .expect("spawn mock chain actor");
+    let chain_client = ScriptedLivenessChainClient::default();
+
+    let ch = ChannelTestContext::gen().await;
+    let op = ch.channel_outpoint().clone();
+    // 1st get_live_cell returns a transient RPC error; subsequent calls report the cell spent.
+    chain_client.insert_channel(&ch, ScriptedCellLiveness::Spent);
+    chain_client.push_liveness(&op, ScriptedCellLiveness::RpcError);
+
+    let violations = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let query_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (gossip_actor, _gossip_handle) = Actor::spawn(
+        None,
+        QueryRespondingGossipActor {
+            violations: Arc::clone(&violations),
+            query_calls: Arc::clone(&query_calls),
+            announcements_by_outpoint: Arc::new(HashMap::from([(
+                op.clone(),
+                ch.channel_announcement.clone(),
+            )])),
+        },
+        (),
+    )
+    .await
+    .expect("spawn gossip actor");
+
+    let (store_actor, _store_handle) = Actor::spawn(
+        None,
+        ExtendedGossipMessageStoreActor::new(),
+        (
+            Duration::from_secs(3_600),
+            true,
+            ChannelUpdateRateLimitConfig::default(),
+            store.clone(),
+            gossip_actor.clone(),
+            Arc::new(AtomicU64::new(0)),
+            chain_actor,
+            chain_client.clone(),
+        ),
+    )
+    .await
+    .expect("spawn store actor");
+
+    let honest_peer = gen_rand_fiber_public_key();
+    let cu = ch.create_channel_update_of_node1(
+        fiber_types::ChannelUpdateChannelFlags::empty(),
+        42,
+        42,
+        42,
+        Some(now_timestamp_as_millis_u64()),
+    );
+    store_actor
+        .send_message(ExtendedGossipMessageStoreMessage::SaveMessages(
+            honest_peer,
+            vec![
+                BroadcastMessage::ChannelAnnouncement(ch.channel_announcement.clone()),
+                BroadcastMessage::ChannelUpdate(cu),
+            ],
+        ))
+        .expect("send SaveMessages");
+    flush_store_actor(&store_actor).await;
+
+    // Tick 1: Pass 1 hits transient RpcError and defers CA. Pass 2 must NOT synchronously
+    // re-verify the deferred CA (which would see Spent without caching/dropping CU and ban peer).
+    chain_client.reset_live_cell_calls();
+    store_actor
+        .send_message(ExtendedGossipMessageStoreMessage::Tick)
+        .expect("send Tick 1");
+    flush_store_actor(&store_actor).await;
+    flush_gossip_actor(&gossip_actor).await;
+
+    assert_eq!(
+        chain_client.live_cell_calls(),
+        1,
+        "a single tick must issue at most 1 get_live_cell lookup per deferred ChannelAnnouncement"
+    );
+    assert!(
+        violations.lock().expect("lock violations").is_empty(),
+        "transient RPC error on a stale channel must not penalize an honest peer"
+    );
+    assert_eq!(
+        query_calls.load(Ordering::SeqCst),
+        0,
+        "buffered ChannelAnnouncement must suppress dependency queries for its ChannelUpdate"
+    );
+
+    // Tick 2: Pass 1 now observes the spent cell as StaleChannelAnnouncement, drops CA and its
+    // dependent CU cleanly, and still reports zero violations.
+    chain_client.reset_live_cell_calls();
+    store_actor
+        .send_message(ExtendedGossipMessageStoreMessage::Tick)
+        .expect("send Tick 2");
+    flush_store_actor(&store_actor).await;
+    flush_gossip_actor(&gossip_actor).await;
+
+    assert!(
+        violations.lock().expect("lock violations").is_empty(),
+        "settling a stale ChannelAnnouncement and its pending ChannelUpdate must not penalize peer"
+    );
+    assert!(store.get_latest_channel_announcement(&op).is_none());
+    assert!(store.get_latest_channel_update(&op, true).is_none());
+
+    // Tick 3: Both CA and CU have been dropped; no further CKB lookups or queries occur.
+    chain_client.reset_live_cell_calls();
+    store_actor
+        .send_message(ExtendedGossipMessageStoreMessage::Tick)
+        .expect("send Tick 3");
+    flush_store_actor(&store_actor).await;
+    flush_gossip_actor(&gossip_actor).await;
+
+    assert_eq!(chain_client.live_cell_calls(), 0);
+    assert_eq!(query_calls.load(Ordering::SeqCst), 0);
+    assert!(violations.lock().expect("lock violations").is_empty());
+}
+
+#[tokio::test]
+async fn test_prune_recheck_complete_persists_channel_update_when_ca_persists_in_pass1() {
+    use crate::ckb::tests::test_utils::{MockChainActor, MockChainState};
+
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let shared_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let (chain_actor, _chain_handle) =
+        Actor::spawn(None, MockChainActor::new(), (None, shared_state))
+            .await
+            .expect("spawn mock chain actor");
+    let chain_client = ScriptedLivenessChainClient::default();
+
+    let live_ch = ChannelTestContext::gen().await;
+    let deferred_ch = ChannelTestContext::gen().await;
+    let live_op = live_ch.channel_outpoint().clone();
+    let deferred_op = deferred_ch.channel_outpoint().clone();
+    chain_client.insert_channel(&live_ch, ScriptedCellLiveness::Live);
+    chain_client.insert_channel(&deferred_ch, ScriptedCellLiveness::RpcError);
+
+    let violations = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (gossip_actor, _gossip_handle) =
+        Actor::spawn(None, RecordingGossipActor, Arc::clone(&violations))
+            .await
+            .expect("spawn recording gossip actor");
+
+    let (store_actor, _store_handle) = Actor::spawn(
+        None,
+        ExtendedGossipMessageStoreActor::new(),
+        (
+            Duration::from_secs(3_600),
+            true,
+            ChannelUpdateRateLimitConfig::default(),
+            store.clone(),
+            gossip_actor.clone(),
+            Arc::new(AtomicU64::new(0)),
+            chain_actor,
+            chain_client.clone(),
+        ),
+    )
+    .await
+    .expect("spawn store actor");
+
+    let peer = gen_rand_fiber_public_key();
+    let now = now_timestamp_as_millis_u64();
+    let live_cu = live_ch.create_channel_update_of_node1(
+        fiber_types::ChannelUpdateChannelFlags::empty(),
+        42,
+        42,
+        42,
+        Some(now),
+    );
+    let deferred_cu = deferred_ch.create_channel_update_of_node1(
+        fiber_types::ChannelUpdateChannelFlags::empty(),
+        42,
+        42,
+        42,
+        Some(now),
+    );
+    store_actor
+        .send_message(ExtendedGossipMessageStoreMessage::SaveMessages(
+            peer,
+            vec![
+                BroadcastMessage::ChannelAnnouncement(live_ch.channel_announcement.clone()),
+                BroadcastMessage::ChannelUpdate(live_cu.clone()),
+                BroadcastMessage::ChannelAnnouncement(deferred_ch.channel_announcement.clone()),
+                BroadcastMessage::ChannelUpdate(deferred_cu),
+            ],
+        ))
+        .expect("send SaveMessages");
+    flush_store_actor(&store_actor).await;
+
+    // In a single tick, live_ch's CA persists in Pass 1 and its CU persists in Pass 2,
+    // while deferred_ch's CA is checked only once (total 2 live-cell lookups, not 3).
+    chain_client.reset_live_cell_calls();
+    store_actor
+        .send_message(ExtendedGossipMessageStoreMessage::Tick)
+        .expect("send Tick");
+    flush_store_actor(&store_actor).await;
+    flush_gossip_actor(&gossip_actor).await;
+
+    assert_eq!(chain_client.live_cell_calls(), 2);
+    assert!(store.get_latest_channel_announcement(&live_op).is_some());
+    assert_eq!(
+        store.get_latest_channel_update(&live_op, true),
+        Some(live_cu)
+    );
+    assert!(store
+        .get_latest_channel_announcement(&deferred_op)
+        .is_none());
+    assert!(store
+        .get_latest_channel_update(&deferred_op, true)
+        .is_none());
+    assert!(violations.lock().expect("lock violations").is_empty());
+}
+
+#[tokio::test]
+async fn test_spawn_query_tasks_skips_channel_updates_with_buffered_announcement() {
+    use crate::ckb::tests::test_utils::{MockChainActor, MockChainState};
+
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let shared_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let (chain_actor, _chain_handle) =
+        Actor::spawn(None, MockChainActor::new(), (None, shared_state))
+            .await
+            .expect("spawn mock chain actor");
+    let chain_client = ScriptedLivenessChainClient::default();
+
+    let ch1 = ChannelTestContext::gen().await;
+    let ch2 = ChannelTestContext::gen().await;
+    let ch3 = ChannelTestContext::gen().await;
+    let op1 = ch1.channel_outpoint().clone();
+    let op2 = ch2.channel_outpoint().clone();
+    let op3 = ch3.channel_outpoint().clone();
+    chain_client.insert_channel(&ch1, ScriptedCellLiveness::RpcError);
+    chain_client.insert_channel(&ch2, ScriptedCellLiveness::RpcError);
+    chain_client.insert_channel(&ch3, ScriptedCellLiveness::Live);
+
+    let violations = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let query_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (gossip_actor, _gossip_handle) = Actor::spawn(
+        None,
+        QueryRespondingGossipActor {
+            violations: Arc::clone(&violations),
+            query_calls: Arc::clone(&query_calls),
+            announcements_by_outpoint: Arc::new(HashMap::from([
+                (op1.clone(), ch1.channel_announcement.clone()),
+                (op2.clone(), ch2.channel_announcement.clone()),
+                (op3.clone(), ch3.channel_announcement.clone()),
+            ])),
+        },
+        (),
+    )
+    .await
+    .expect("spawn gossip actor");
+
+    let (store_actor, _store_handle) = Actor::spawn(
+        None,
+        ExtendedGossipMessageStoreActor::new(),
+        (
+            Duration::from_secs(3_600),
+            true,
+            // Use production default burst (10) so repeated re-submission would exhaust it.
+            ChannelUpdateRateLimitConfig::default(),
+            store.clone(),
+            gossip_actor.clone(),
+            Arc::new(AtomicU64::new(0)),
+            chain_actor,
+            chain_client.clone(),
+        ),
+    )
+    .await
+    .expect("spawn store actor");
+
+    let honest_peer = gen_rand_fiber_public_key();
+    let now = now_timestamp_as_millis_u64();
+    let cu1_n1 = ch1.create_channel_update_of_node1(
+        fiber_types::ChannelUpdateChannelFlags::empty(),
+        42,
+        42,
+        42,
+        Some(now),
+    );
+    let cu1_n2 = ch1.create_channel_update_of_node2(
+        fiber_types::ChannelUpdateChannelFlags::empty(),
+        42,
+        42,
+        42,
+        Some(now),
+    );
+    let cu2_n1 = ch2.create_channel_update_of_node1(
+        fiber_types::ChannelUpdateChannelFlags::empty(),
+        42,
+        42,
+        42,
+        Some(now),
+    );
+    let cu2_n2 = ch2.create_channel_update_of_node2(
+        fiber_types::ChannelUpdateChannelFlags::empty(),
+        42,
+        42,
+        42,
+        Some(now),
+    );
+
+    store_actor
+        .send_message(ExtendedGossipMessageStoreMessage::SaveMessages(
+            honest_peer,
+            vec![
+                BroadcastMessage::ChannelAnnouncement(ch1.channel_announcement.clone()),
+                BroadcastMessage::ChannelUpdate(cu1_n1.clone()),
+                BroadcastMessage::ChannelUpdate(cu1_n2.clone()),
+                BroadcastMessage::ChannelAnnouncement(ch2.channel_announcement.clone()),
+                BroadcastMessage::ChannelUpdate(cu2_n1.clone()),
+                BroadcastMessage::ChannelUpdate(cu2_n2.clone()),
+            ],
+        ))
+        .expect("send SaveMessages");
+    flush_store_actor(&store_actor).await;
+
+    // Run 12 ticks (> DEFAULT_GOSSIP_CHANNEL_UPDATE_BURST = 10) during a simulated CKB RPC outage.
+    for tick in 0..12 {
+        chain_client.reset_live_cell_calls();
+        store_actor
+            .send_message(ExtendedGossipMessageStoreMessage::Tick)
+            .expect("send Tick");
+        flush_store_actor(&store_actor).await;
+        flush_gossip_actor(&gossip_actor).await;
+        assert_eq!(
+            chain_client.live_cell_calls(),
+            2,
+            "tick {tick}: expected exactly 1 live-cell check per deferred channel"
+        );
+    }
+    assert_eq!(
+        query_calls.load(Ordering::SeqCst),
+        0,
+        "spawn_query_tasks must not query peers when ChannelAnnouncement is already buffered"
+    );
+    assert!(
+        violations.lock().expect("lock violations").is_empty(),
+        "deferred ChannelAnnouncements must not exhaust ChannelUpdateLimiter or penalize peer"
+    );
+
+    // Restore CKB RPC; one maintenance tick must persist both CAs and all 4 pending CUs.
+    chain_client.set_default_liveness(&op1, ScriptedCellLiveness::Live);
+    chain_client.set_default_liveness(&op2, ScriptedCellLiveness::Live);
+    store_actor
+        .send_message(ExtendedGossipMessageStoreMessage::Tick)
+        .expect("send recovery Tick");
+    flush_store_actor(&store_actor).await;
+    flush_gossip_actor(&gossip_actor).await;
+
+    assert!(store.get_latest_channel_announcement(&op1).is_some());
+    assert!(store.get_latest_channel_announcement(&op2).is_some());
+    assert_eq!(store.get_latest_channel_update(&op1, true), Some(cu1_n1));
+    assert_eq!(store.get_latest_channel_update(&op1, false), Some(cu1_n2));
+    assert_eq!(store.get_latest_channel_update(&op2, true), Some(cu2_n1));
+    assert_eq!(store.get_latest_channel_update(&op2, false), Some(cu2_n2));
+    assert!(violations.lock().expect("lock violations").is_empty());
+
+    // Conversely, an orphan ChannelUpdate whose CA is genuinely missing must still trigger a query.
+    let orphan_cu = ch3.create_channel_update_of_node1(
+        fiber_types::ChannelUpdateChannelFlags::empty(),
+        42,
+        42,
+        42,
+        Some(now),
+    );
+    store_actor
+        .send_message(ExtendedGossipMessageStoreMessage::SaveMessages(
+            honest_peer,
+            vec![BroadcastMessage::ChannelUpdate(orphan_cu.clone())],
+        ))
+        .expect("send orphan CU");
+    flush_store_actor(&store_actor).await;
+    store_actor
+        .send_message(ExtendedGossipMessageStoreMessage::Tick)
+        .expect("send orphan Tick");
+    crate::wait_until_async_timeout(|| async { query_calls.load(Ordering::SeqCst) == 1 }).await;
+    // Allow the query task's returned SaveMessages([CA3, orphan_cu]) to reach the store actor,
+    // then tick once to verify and persist both.
+    crate::wait_until_async_timeout(|| async {
+        store_actor
+            .send_message(ExtendedGossipMessageStoreMessage::Tick)
+            .expect("send persist Tick");
+        flush_store_actor(&store_actor).await;
+        store.get_latest_channel_update(&op3, true) == Some(orphan_cu.clone())
+    })
+    .await;
+    assert!(store.get_latest_channel_announcement(&op3).is_some());
+    assert!(violations.lock().expect("lock violations").is_empty());
+}
+
+#[tokio::test]
+async fn test_active_sync_allows_many_distinct_channels_while_limiting_same_channel_flood() {
+    use crate::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
+    use crate::fiber::types::ChannelUpdateChannelFlags;
+    use crate::tests::gen_utils::ChannelTestContext;
+
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let shared_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let (chain_actor, _chain_handle) =
+        Actor::spawn(None, MockChainActor::new(), (None, shared_state.clone()))
+            .await
+            .expect("spawn mock chain actor");
+    let (gossip_actor, _gossip_handle) = Actor::spawn(None, NoopGossipActor, ())
+        .await
+        .expect("spawn noop gossip actor");
+    let mut state = ExtendedGossipMessageStoreState::new(
+        false,
+        ChannelUpdateRateLimitConfig {
+            interval_ms: 60_000,
+            burst: 2,
+        },
+        store.clone(),
+        gossip_actor,
+        Arc::new(AtomicU64::new(0)),
+        chain_actor,
+        MockCkbChainClient::new(shared_state),
+    );
+    state.channel_update_limiter = ChannelUpdateLimiter::with_limits(
+        ChannelUpdateRateLimitConfig {
+            interval_ms: 60_000,
+            burst: 2,
+        },
+        10,
+        2,
+    );
+
+    // `new_channel_update_unsigned` clears bit 0 for node1 updates, so step by 2ms to ensure
+    // strictly increasing timestamps and a deterministic `expected_cursor`.
+    let now = now_timestamp_as_millis_u64() & !1u64;
+    let ch1 = ChannelTestContext::gen().await;
+    let ch2 = ChannelTestContext::gen().await;
+    let ch3 = ChannelTestContext::gen().await;
+    for ch in [&ch1, &ch2, &ch3] {
+        store.save_channel_announcement(now, ch.channel_announcement.clone());
+    }
+
+    let cu1 = ch1.create_channel_update_of_node1(
+        ChannelUpdateChannelFlags::empty(),
+        42,
+        42,
+        42,
+        Some(now + 2),
+    );
+    let cu2 = ch2.create_channel_update_of_node1(
+        ChannelUpdateChannelFlags::empty(),
+        42,
+        42,
+        42,
+        Some(now + 4),
+    );
+    let cu3 = ch3.create_channel_update_of_node1(
+        ChannelUpdateChannelFlags::empty(),
+        42,
+        42,
+        42,
+        Some(now + 6),
+    );
+    let expected_cursor = cu3.cursor();
+    let peer = gen_rand_fiber_public_key();
+
+    // 3 distinct channels (> max_entries_per_peer = 2) succeed without stalling active sync.
+    let res = state
+        .save_active_sync_messages(
+            &peer,
+            vec![
+                BroadcastMessage::ChannelUpdate(cu1),
+                BroadcastMessage::ChannelUpdate(cu2),
+                BroadcastMessage::ChannelUpdate(cu3),
+            ],
+        )
+        .await;
+    assert!(matches!(
+        res,
+        ActiveSyncSaveMessagesResult::Validated(cursor) if cursor == expected_cursor
+    ));
+    assert_eq!(state.channel_update_limiter.tracked_keys(), 2);
+
+    // Repeated updates for the SAME channel direction in active sync are still rate-limited
+    // once burst (2) is exceeded.
+    let flood1 = ch3.create_channel_update_of_node1(
+        ChannelUpdateChannelFlags::empty(),
+        43,
+        42,
+        42,
+        Some(now + 8),
+    );
+    let flood2 = ch3.create_channel_update_of_node1(
+        ChannelUpdateChannelFlags::empty(),
+        44,
+        42,
+        42,
+        Some(now + 10),
+    );
+    let res = state
+        .save_active_sync_messages(
+            &peer,
+            vec![
+                BroadcastMessage::ChannelUpdate(flood1),
+                BroadcastMessage::ChannelUpdate(flood2),
+            ],
+        )
+        .await;
+    assert!(matches!(res, ActiveSyncSaveMessagesResult::Pending));
 }

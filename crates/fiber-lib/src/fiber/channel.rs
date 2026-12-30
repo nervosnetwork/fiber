@@ -269,6 +269,10 @@ pub enum ChannelCommand {
     /// Submit the signed funding transaction for external funding channels.
     /// The user has signed the transaction with their wallet.
     SubmitExternalFundingTx(Transaction, RpcReplyPort<Result<Hash256, String>>),
+    /// Read-only FIFO barrier used by hosted tenant eviction to ensure prior
+    /// channel messages have been processed and the live channel state is idle.
+    #[cfg(not(target_arch = "wasm32"))]
+    CheckHostedTenantIdle(RpcReplyPort<bool>),
     #[cfg(any(test, feature = "bench"))]
     SetDeferPeerTlcUpdates(bool),
     #[cfg(any(test, feature = "bench"))]
@@ -299,6 +303,8 @@ impl Display for ChannelCommand {
             ChannelCommand::CompleteForward(_, _) => write!(f, "CompleteForward"),
             ChannelCommand::SetUnsignedFundingTx(_) => write!(f, "SetUnsignedFundingTx"),
             ChannelCommand::SubmitExternalFundingTx(_, _) => write!(f, "SubmitExternalFundingTx"),
+            #[cfg(not(target_arch = "wasm32"))]
+            ChannelCommand::CheckHostedTenantIdle(_) => write!(f, "CheckHostedTenantIdle"),
             #[cfg(any(test, feature = "bench"))]
             ChannelCommand::SetDeferPeerTlcUpdates(enabled) => {
                 write!(f, "SetDeferPeerTlcUpdates [{enabled}]")
@@ -3178,6 +3184,9 @@ where
                 match self.handle_shutdown_command(state, command).await {
                     Ok(_) => {
                         debug!("Shutdown command processed successfully");
+                        // Persist ShuttingDown state before replying so a caller dropping
+                        // its hosted tenant RPC lease cannot race eviction against stale DB state.
+                        self.persist_state_and_publish_pending_effects(state);
                         let _ = reply.send(Ok(()));
                         Ok(())
                     }
@@ -3247,6 +3256,11 @@ where
                         Err(err)
                     }
                 }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            ChannelCommand::CheckHostedTenantIdle(reply) => {
+                let _ = reply.send(state.is_hosted_tenant_idle());
+                Ok(())
             }
             #[cfg(any(test, feature = "bench"))]
             ChannelCommand::SetDeferPeerTlcUpdates(enabled) => {
@@ -5628,6 +5642,15 @@ where
             ACTOR_HANDLE_WARN_THRESHOLD_MS,
         );
 
+        #[cfg(not(target_arch = "wasm32"))]
+        if let ChannelActorMessage::Command(ChannelCommand::CheckHostedTenantIdle(reply)) = message
+        {
+            if !reply.is_closed() {
+                let _ = reply.send(state.is_hosted_tenant_idle());
+            }
+            return Ok(());
+        }
+
         let signature_exchange_was_finished =
             Self::funding_signature_exchange_finished(state.state);
 
@@ -6710,6 +6733,21 @@ impl ChannelActorState {
             let session = &self.session;
             !session.remove_effects.is_empty()
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn is_hosted_tenant_idle(&self) -> bool {
+        let parked_pending_open = super::network::is_pending_channel_state(&self.state)
+            && self.signing_context.awaiting_signature().is_some();
+        super::network::count_active_hosted_tlcs(self) == 0
+            && !super::network::is_channel_in_progress_for_hosted_eviction(self)
+            && (parked_pending_open || self.pending_messages.peer_messages.is_empty())
+            && !self.defer_peer_tlc_updates
+            && self.deferred_peer_tlc_updates.is_empty()
+            && self.pending_notify_settle_tlcs.is_empty()
+            && self.pending_payment_notifications.is_empty()
+            && self.pending_remove_effects_v2 == 0
+            && !self.resigning_outgoing_v2
     }
 
     pub fn offline_restore_mode(&self) -> Option<OfflineChannelRestoreMode> {
@@ -8876,10 +8914,16 @@ impl ChannelActorState {
             .collect()
     }
 
-    pub fn any_tlc_pending(&self) -> bool {
+    /// Failed TLCs can remain in the channel until a later commitment round.
+    /// Only local application of the removal, not the peer's ack, ends pending status.
+    pub(crate) fn pending_tlcs(&self) -> impl Iterator<Item = &TlcInfo> {
         self.tlc_state
             .all_tlcs()
-            .any(|tlc| !tlc.applied_flags.contains(AppliedFlags::REMOVE))
+            .filter(|tlc| !tlc.applied_flags.contains(AppliedFlags::REMOVE))
+    }
+
+    pub fn any_tlc_pending(&self) -> bool {
+        self.pending_tlcs().next().is_some()
     }
 
     pub fn get_local_funding_pubkey(&self) -> &Pubkey {
@@ -9892,7 +9936,6 @@ impl ChannelActorState {
         }
         self.notify_channel_connectivity(ChannelConnectivityState::Online);
         let pubkey = self.get_remote_pubkey();
-        self.on_owned_channel_updated(myself, false);
         self.network()
             .send_message(FiberActorMessage::new_event(FiberActorEvent::ChannelReady(
                 self.get_id(),
@@ -9900,6 +9943,7 @@ impl ChannelActorState {
                 self.must_get_funding_transaction_outpoint(),
             )))
             .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+        self.on_owned_channel_updated(myself, false);
     }
 
     fn on_reestablished_channel_ready(&mut self, myself: &ActorRef<ChannelActorMessage>) {

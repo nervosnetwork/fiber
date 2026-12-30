@@ -1615,3 +1615,187 @@ async fn a_tenant_request_reaches_the_tenant_backend_and_not_the_public_node() {
         .await
         .expect("the public node still generates its own preimage");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn hosted_tenant_eviction_rejects_inflight_shutdown_v2_without_channel_actor_panic() {
+    use crate::fiber::channel::ChannelActorStateStore;
+    use crate::fiber::network::{
+        FiberActorCommand, FiberActorEvent, FiberActorMessage, HostedTenantEvictionGate,
+    };
+    use crate::fiber::types::{FiberChannelMessage, FiberMessage, ShutdownV2};
+    use crate::fiber_types::ChannelState;
+    use ractor::ActorStatus;
+
+    let fixture = TestLspFixture::new("evict-inflight-shutdown-v2").await;
+    let (tenant_id, _, _, tenant_client) = fixture.register_tenant(11).await;
+    let (channel_id, sdk) = open_hosted_external_channel(&fixture, &tenant_client).await;
+    sdk.finish_opening(&fixture.public_t, channel_id).await;
+
+    let tenant_store = fixture
+        .public_t
+        .store
+        .namespaced(NodeNamespace::hosted_tenant(tenant_id.as_str()));
+    wait_until_async_timeout(|| async {
+        tenant_store
+            .get_channel_actor_state(&channel_id)
+            .is_some_and(|ch| matches!(ch.state, ChannelState::ChannelReady))
+    })
+    .await;
+
+    let ctx = ractor::call!(fixture._lsp_actor, |reply| {
+        LspServiceMessage::GetTenantRpcContext(tenant_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("get hosted tenant RPC context");
+    let tenant_actor = ctx.fiber_actor.clone();
+    drop(ctx);
+
+    // Enqueue PeerMessage(ShutdownV2) onto HostedTenantActor immediately followed by
+    // TryStopHostedTenantIfIdle before the child ChannelActor can dequeue ShutdownV2.
+    let shutdown_v2 = ShutdownV2 {
+        channel_id,
+        close_script: Script::default(),
+        fee_rate: 1000,
+        closing_nonce: musig2::SecNonceBuilder::new([71; 32])
+            .build()
+            .public_nonce(),
+    };
+    tenant_actor
+        .send_message(FiberActorMessage::new_event(FiberActorEvent::PeerMessage(
+            fixture.public_t.pubkey,
+            FiberMessage::ChannelNormalOperation(FiberChannelMessage::ShutdownV2(shutdown_v2)),
+        )))
+        .expect("enqueue ShutdownV2");
+
+    let gate = Arc::new(HostedTenantEvictionGate::new());
+    let evict_result = ractor::call_t!(
+        tenant_actor,
+        |reply| FiberActorMessage::new_command(FiberActorCommand::TryStopHostedTenantIfIdle {
+            gate: Arc::clone(&gate),
+            reply,
+        }),
+        5_000
+    )
+    .expect("TryStopHostedTenantIfIdle must reply without panic or timeout");
+    assert!(
+        evict_result.is_err(),
+        "in-flight ShutdownV2 forwarded to child ChannelActor must reject eviction"
+    );
+    assert_eq!(tenant_actor.get_status(), ActorStatus::Running);
+
+    // Verify ChannelActor processed ShutdownV2 cleanly and persisted ShuttingDown.
+    wait_until_async_timeout(|| async {
+        tenant_store
+            .get_channel_actor_state(&channel_id)
+            .is_some_and(|ch| matches!(ch.state, ChannelState::ShuttingDown(_)))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn hosted_tenant_eviction_rejects_eviction_immediately_after_force_shutdown_reply() {
+    use crate::fiber::channel::ChannelActorStateStore;
+    use crate::fiber_types::{ChannelState, ShuttingDownFlags};
+
+    let fixture = TestLspFixture::new("evict-force-shutdown-persist").await;
+    let (tenant_id, _, _, tenant_client) = fixture.register_tenant(12).await;
+    let (channel_id, sdk) = open_hosted_external_channel(&fixture, &tenant_client).await;
+    sdk.finish_opening(&fixture.public_t, channel_id).await;
+
+    let tenant_store = fixture
+        .public_t
+        .store
+        .namespaced(NodeNamespace::hosted_tenant(tenant_id.as_str()));
+    wait_until_async_timeout(|| async {
+        tenant_store
+            .get_channel_actor_state(&channel_id)
+            .is_some_and(|ch| matches!(ch.state, ChannelState::ChannelReady))
+    })
+    .await;
+
+    // Issue normal force shutdown RPC; once it replies Ok(()), ShuttingDown must already be durable.
+    tenant_client
+        .request::<(), _>(
+            "shutdown_channel",
+            rpc_params![fiber_json_types::ShutdownChannelParams {
+                channel_id: channel_id.into(),
+                close_script: None,
+                fee_rate: None,
+                force: Some(true),
+            }],
+        )
+        .await
+        .expect("force shutdown channel");
+
+    let persisted = tenant_store
+        .get_channel_actor_state(&channel_id)
+        .expect("channel persisted");
+    assert!(
+        matches!(
+            persisted.state,
+            ChannelState::ShuttingDown(flags)
+                if flags.contains(ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION)
+        ) || persisted.is_waiting_onchain_settlement(),
+        "force shutdown must persist ShuttingDown (or already progress to WAITING_ONCHAIN_SETTLEMENT) before replying, got {:?}",
+        persisted.state
+    );
+
+    let evict_err = ractor::call!(fixture._lsp_actor, |reply| {
+        LspServiceMessage::EvictTenant(tenant_id.clone(), reply)
+    })
+    .unwrap()
+    .expect_err("EvictTenant immediately after force shutdown RPC must be rejected");
+    assert!(
+        evict_err.contains("busy"),
+        "unexpected evict error: {evict_err}"
+    );
+}
+
+#[tokio::test]
+async fn parked_external_signer_opening_remains_evictable_after_rehydration_replays_commitment() {
+    let fixture = TestLspFixture::new("evict-parked-open-rehydrate").await;
+    let (tenant_id, _, _, tenant_client) = fixture.register_tenant(13).await;
+    let (channel_id, sdk) = open_hosted_external_channel(&fixture, &tenant_client).await;
+
+    // Wait until the opening channel is parked awaiting the external wallet signature.
+    let _ = sdk.pending_status(channel_id).await;
+
+    // 1. First eviction succeeds while parked on external signature.
+    let first_evict = ractor::call!(fixture._lsp_actor, |reply| {
+        LspServiceMessage::EvictTenant(tenant_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("first eviction of parked external-signer opening must succeed");
+    assert_eq!(
+        first_evict.runtime_status,
+        crate::lsp::TenantRuntimeStatus::Cold
+    );
+
+    // 2. Rehydrate via a normal RPC before signing: Public T reconnects and replays its initial
+    //    CommitmentSignedV2, which the parked ChannelActor buffers in `pending_messages`.
+    let _: fiber_json_types::ListChannelsResult = tenant_client
+        .request(
+            "list_channels",
+            rpc_params![fiber_json_types::ListChannelsParams {
+                pubkey: None,
+                include_closed: Some(false),
+                only_pending: Some(true),
+            }],
+        )
+        .await
+        .expect("rehydrate tenant via list_channels");
+    // Give Public T's reestablish replay a brief turn to land in tenant's pending_messages.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 3. Second eviction must still succeed (buffered ephemeral peer messages on a parked
+    //    external-signer opening must not wedge eviction).
+    let second_evict = ractor::call!(fixture._lsp_actor, |reply| {
+        LspServiceMessage::EvictTenant(tenant_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("second eviction after rehydration replay must still succeed");
+    assert_eq!(
+        second_evict.runtime_status,
+        crate::lsp::TenantRuntimeStatus::Cold
+    );
+}

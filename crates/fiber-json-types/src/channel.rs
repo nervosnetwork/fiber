@@ -396,7 +396,7 @@ pub struct AcceptChannelParams {
     #[schemars(schema_with = "schema_as_uint_hex_optional")]
     pub tlc_fee_proportional_millionths: Option<u128>,
 
-    /// The expiry delta to forward a tlc, in milliseconds, default to 1 day, which is 24 * 60 * 60 * 1000 milliseconds
+    /// The expiry delta to forward a tlc, in milliseconds, default to 4 hours, which is 4 * 60 * 60 * 1000 milliseconds
     /// This parameter can be updated with rpc `update_channel` later.
     #[serde_as(as = "Option<U64Hex>")]
     #[schemars(schema_with = "schema_as_uint_hex_optional")]
@@ -527,7 +527,8 @@ pub struct Channel {
     #[serde_as(as = "U128Hex")]
     #[schemars(schema_with = "schema_as_uint_hex")]
     pub received_tlc_balance: u128,
-    /// The list of pending tlcs
+    /// TLCs whose removal has not yet been applied locally. This includes removals
+    /// awaiting confirmation, but excludes failed TLCs retained only for cleanup.
     pub pending_tlcs: Vec<Htlc>,
     /// The hash of the latest commitment transaction
     pub latest_commitment_transaction_hash: Option<H256>,
@@ -537,7 +538,7 @@ pub struct Channel {
     pub created_at: u64,
     /// Whether the channel is enabled
     pub enabled: bool,
-    /// The expiry delta to forward a tlc, in milliseconds, default to 1 day, which is 24 * 60 * 60 * 1000 milliseconds
+    /// The expiry delta to forward a tlc, in milliseconds, default to 4 hours, which is 4 * 60 * 60 * 1000 milliseconds
     /// This parameter can be updated with rpc `update_channel` later.
     #[serde_as(as = "U64Hex")]
     #[schemars(schema_with = "schema_as_uint_hex")]

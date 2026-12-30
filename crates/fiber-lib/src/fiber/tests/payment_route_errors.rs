@@ -52,7 +52,7 @@ async fn trampoline_mpp_capacity_probe_preserves_no_path_as_temporary() {
     });
     let (mailbox, mailbox_task) = Actor::spawn(None, RetryMailbox, ()).await.unwrap();
     let result = actor
-        .resume_payment_session(mailbox.clone(), &mut state, None)
+        .resume_payment_session(mailbox.clone(), &mut state, None, false)
         .await;
     assert!(matches!(
         result,
@@ -101,7 +101,7 @@ async fn trampoline_route_configuration_error_clears_stale_temporary_code() {
     });
     let (mailbox, mailbox_task) = Actor::spawn(None, RetryMailbox, ()).await.unwrap();
     let result = actor
-        .resume_payment_session(mailbox.clone(), &mut state, None)
+        .resume_payment_session(mailbox.clone(), &mut state, None, false)
         .await;
     assert!(matches!(
         result,

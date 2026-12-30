@@ -8,7 +8,8 @@ use strum::AsRefStr;
 
 use crate::{
     ckb::{
-        client::CkbChainClient, CkbChainMessage, CkbTxTracer, CkbTxTracingMask, CkbTxTracingResult,
+        client::CkbChainClient, CheckedTx, CkbChainMessage, CkbTxTracer, CkbTxTracingMask,
+        CkbTxTracingResult,
     },
     fiber::{types::Pubkey, FiberActorEvent},
     utils::actor::ActorHandleLogGuard,
@@ -366,11 +367,39 @@ where
             }
         }
 
+        let checked_tx = match &self.tx_kind {
+            InFlightCkbTxKind::Funding(_) => CheckedTx::verify_funding(tx),
+            InFlightCkbTxKind::Closing(_, _, true) => CheckedTx::verify_commitment(tx),
+            InFlightCkbTxKind::Closing(_, _, false) => CheckedTx::verify_cooperative_close(tx),
+        };
+        let checked_tx = match checked_tx {
+            Ok(checked) => checked,
+            Err(err) => {
+                tracing::error!(
+                    "refusing to broadcast tx {} ({:?}): {}",
+                    self.tx_hash,
+                    self.tx_kind,
+                    err
+                );
+                if state.only_abort_on_input_spent {
+                    state.transaction = None;
+                    return Ok(());
+                }
+                let _ = self
+                    .chain_actor
+                    .send_message(CkbChainMessage::RemoveTxTracers(self.tx_hash));
+                let result =
+                    CkbTxTracingResult::new(self.tx_hash, TxStatus::Rejected(err.to_string()));
+                state.result = Some(result.clone());
+                return self.report_tracing_result(myself, result).await;
+            }
+        };
+
         match ractor::call_t!(
             self.chain_actor,
             CkbChainMessage::SendTx,
             self.timeout_ms(),
-            tx
+            checked_tx
         ) {
             Ok(Ok(_)) => {
                 // repeat sending the tx on success to let the CKB node broadcasts it

@@ -985,7 +985,12 @@ where
                 };
                 peer_state.filter_processor = Some(filter_processor);
                 // Also start passive syncer to peer so that we have less silos.
-                if peer_state.sync_status.can_start_passive_syncing() {
+                // The peer may have been banned while this filter update was waiting for a retry.
+                if peer_state.sync_status.can_start_passive_syncing()
+                    && !state
+                        .policy
+                        .is_banned(pubkey, now_timestamp_as_millis_u64())
+                {
                     state.start_passive_syncer(pubkey).await;
                 }
             }
@@ -1886,8 +1891,18 @@ pub enum GossipError {
 pub enum GossipMessageProcessingError {
     #[error("The message timestamp is too far in the future: expected to before {1}, has {0}")]
     MessageTooNew(u64, u64),
+    /// The broadcast message failed structural or cryptographic validation.
+    #[error("Invalid broadcast message: {0}")]
+    InvalidBroadcastMessage(String),
     #[error("Failed to process the message: {0}")]
     ProcessingError(String),
+    /// A private-only node announcement is ignored when `announce_private_addr` is disabled.
+    #[error("Ignoring private address node announcement")]
+    PrivateAddressNodeAnnouncement(Cursor),
+    /// The per-peer verification budget for uncached private-only node announcements is exhausted
+    /// for the current store-maintenance window.
+    #[error("Per-peer private address node announcement verification budget exceeded")]
+    PrivateAddressVerificationBudgetExceeded,
     #[error("Incomplete gossip message backlog is full")]
     IncompleteBacklogFull,
     #[error("Global gossip message backlog is full")]
@@ -1905,15 +1920,18 @@ pub enum GossipMessageProcessingError {
 impl GossipMessageProcessingError {
     fn violation(&self) -> Option<GossipViolation> {
         match self {
+            GossipMessageProcessingError::InvalidBroadcastMessage(_)
+            | GossipMessageProcessingError::MessageTooLarge(_, _) => {
+                Some(GossipViolation::InvalidBroadcastMessage)
+            }
             GossipMessageProcessingError::MessageTooNew(_, _)
             | GossipMessageProcessingError::ProcessingError(_)
             | GossipMessageProcessingError::IncompleteBacklogFull => {
                 Some(GossipViolation::PolicyRejectedMessage)
             }
-            GossipMessageProcessingError::MessageTooLarge(_, _) => {
-                Some(GossipViolation::InvalidBroadcastMessage)
-            }
-            GossipMessageProcessingError::GlobalBacklogFull
+            GossipMessageProcessingError::PrivateAddressNodeAnnouncement(_)
+            | GossipMessageProcessingError::PrivateAddressVerificationBudgetExceeded
+            | GossipMessageProcessingError::GlobalBacklogFull
             | GossipMessageProcessingError::NewerMessageSaved(_)
             | GossipMessageProcessingError::OversizedLegacyNodeAnnouncement(_, _) => None,
         }
@@ -1922,7 +1940,14 @@ impl GossipMessageProcessingError {
     fn rejected_broadcast_metrics_reason(&self) -> &'static str {
         match self {
             GossipMessageProcessingError::MessageTooNew(_, _) => "message_too_new",
+            GossipMessageProcessingError::InvalidBroadcastMessage(_) => "invalid_broadcast_message",
             GossipMessageProcessingError::ProcessingError(_) => "processing_error",
+            GossipMessageProcessingError::PrivateAddressNodeAnnouncement(_) => {
+                "private_address_node_announcement"
+            }
+            GossipMessageProcessingError::PrivateAddressVerificationBudgetExceeded => {
+                "private_address_verification_budget_exceeded"
+            }
             GossipMessageProcessingError::IncompleteBacklogFull => "incomplete_backlog_full",
             GossipMessageProcessingError::GlobalBacklogFull => "global_backlog_full",
             GossipMessageProcessingError::NewerMessageSaved(_) => "newer_message_saved",
@@ -1990,6 +2015,35 @@ pub(crate) enum ActiveSyncSaveMessagesResult {
 }
 
 const MAX_VERIFIED_SPENT_CHANNEL_OUTPOINTS: usize = 4096;
+const MAX_VERIFIED_PRIVATE_NODE_ANNOUNCEMENTS: usize = 4096;
+
+#[derive(Default)]
+struct VerifiedPrivateNodeAnnouncements {
+    set: HashSet<[u8; 32]>,
+    order: VecDeque<[u8; 32]>,
+}
+
+impl VerifiedPrivateNodeAnnouncements {
+    fn contains(&self, digest: &[u8; 32]) -> bool {
+        self.set.contains(digest)
+    }
+
+    fn insert(&mut self, digest: [u8; 32]) {
+        if self.set.insert(digest) {
+            self.order.push_back(digest);
+            while self.order.len() > MAX_VERIFIED_PRIVATE_NODE_ANNOUNCEMENTS {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.set.remove(&evicted);
+                }
+            }
+        }
+    }
+}
+
+fn private_node_announcement_digest(node_announcement: &NodeAnnouncement) -> [u8; 32] {
+    let encoded: fiber_types::gen::gossip::NodeAnnouncement = node_announcement.clone().into();
+    blake2b_256(encoded.as_slice())
+}
 
 #[derive(Default)]
 struct VerifiedSpentOutpoints {
@@ -2051,6 +2105,12 @@ pub struct ExtendedGossipMessageStoreState<S, C> {
     // (StaleChannelAnnouncement), so dependent ChannelUpdates are also discarded
     // as stale and advance active-sync cursors without penalizing the peer.
     verified_spent_channel_outpoints: VerifiedSpentOutpoints,
+    // Bounded cache of full signed payload digests for private-only NodeAnnouncements already
+    // verified during active sync, avoiding repeated signature verification on replays.
+    verified_private_node_announcements: VerifiedPrivateNodeAnnouncements,
+    // Per-peer count of uncached private-only NodeAnnouncement verifications performed in the
+    // current store-maintenance window, bounded by MAX_PENDING_GOSSIP_MESSAGES_PER_PEER.
+    private_node_announcement_verifications: HashMap<Pubkey, usize>,
     num_query_tasks_running: usize,
     in_flight_query_peers: HashSet<Pubkey>,
 }
@@ -2079,6 +2139,8 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             output_ports: Default::default(),
             messages_to_be_saved: Default::default(),
             verified_spent_channel_outpoints: Default::default(),
+            verified_private_node_announcements: Default::default(),
+            private_node_announcement_verifications: Default::default(),
             num_query_tasks_running: 0,
             in_flight_query_peers: Default::default(),
         }
@@ -2162,6 +2224,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         );
 
         let mut verified_sorted_messages = Vec::with_capacity(complete_messages.len());
+        let mut newly_persisted_channel_outpoints = HashSet::new();
 
         // Clone data for concurrent verification, so we don't hold &mut self
         // while futures are in-flight (CAs need slow CKB RPCs).
@@ -2207,6 +2270,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                     if let BroadcastMessage::ChannelAnnouncement(ca) = &message {
                         self.verified_spent_channel_outpoints
                             .remove(&ca.channel_outpoint);
+                        newly_persisted_channel_outpoints.insert(ca.channel_outpoint.clone());
                     }
                     if is_newly_applied {
                         self.latest_remote_broadcast_timestamp
@@ -2267,62 +2331,70 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         }
 
         // After concurrent verification, some CUs may now have their CAs
-        // available (just verified above). Re-check and process remaining.
-        let mut recheck_complete = HashMap::<BroadcastMessage, Vec<Pubkey>>::new();
-        for (peer, msgs) in &self.messages_to_be_saved {
-            for msg in msgs {
-                if self.has_dependencies_available(msg) {
-                    recheck_complete.entry(msg.clone()).or_default().push(*peer);
-                }
-            }
-        }
-        let mut recheck_complete = recheck_complete.into_iter().collect::<Vec<_>>();
-        recheck_complete.sort_unstable_by(|(lhs, _), (rhs, _)| lhs.cmp(rhs));
-        for (message, peers) in recheck_complete {
-            if self.should_defer_message_verification(&message) {
-                continue;
-            }
-            match verify_and_save_broadcast_message(
-                &message,
-                &self.store,
-                &self.chain_actor,
-                &self.chain_client,
-            )
-            .await
-            {
-                Ok((verified_message, is_newly_applied)) => {
-                    self.remove_pending_message(&message, &peers);
-                    if is_newly_applied {
-                        self.latest_remote_broadcast_timestamp
-                            .fetch_max(verified_message.cursor().timestamp, Ordering::AcqRel);
-                        observe_applied_broadcast_message();
-                        observe_applied_propagation_latency(&verified_message);
-                    } else {
-                        observe_duplicate_broadcast_message();
+        // available (just persisted above). Re-check only those CUs so deferred
+        // CAs are never re-verified synchronously in the same tick and CUs whose
+        // CAs were not persisted are never verified against an absent CA.
+        if !newly_persisted_channel_outpoints.is_empty() {
+            let mut recheck_complete = HashMap::<BroadcastMessage, Vec<Pubkey>>::new();
+            for (peer, msgs) in &self.messages_to_be_saved {
+                for msg in msgs {
+                    if let BroadcastMessage::ChannelUpdate(cu) = msg {
+                        if newly_persisted_channel_outpoints.contains(&cu.channel_outpoint)
+                            && self
+                                .store
+                                .get_latest_channel_announcement(&cu.channel_outpoint)
+                                .is_some()
+                        {
+                            recheck_complete.entry(msg.clone()).or_default().push(*peer);
+                        }
                     }
-                    verified_sorted_messages.push(verified_message);
                 }
-                Err(VerifyBroadcastMessageError::DeferredChannelAnnouncementVerification(_, _)) => {
-                }
-                Err(error) => {
-                    self.remove_pending_message(&message, &peers);
-                    observe_rejected_broadcast_message(error.rejected_broadcast_metrics_reason());
-                    trace!(
-                        "Failed to verify and save message {:?} from peers {:?}: {:?}",
-                        message,
-                        peers,
-                        error
-                    );
-                    if let Some(violation) =
-                        classify_verify_and_save_broadcast_message_error(&message, &error)
-                    {
-                        for peer in peers {
-                            self.gossip_actor
-                                .send_message(GossipActorMessage::MaliciousPeerFound {
-                                    peer,
-                                    violation,
-                                })
-                                .expect("gossip actor alive");
+            }
+            let mut recheck_complete = recheck_complete.into_iter().collect::<Vec<_>>();
+            recheck_complete.sort_unstable_by(|(lhs, _), (rhs, _)| lhs.cmp(rhs));
+            for (message, peers) in recheck_complete {
+                match verify_and_save_broadcast_message(
+                    &message,
+                    &self.store,
+                    &self.chain_actor,
+                    &self.chain_client,
+                )
+                .await
+                {
+                    Ok((verified_message, is_newly_applied)) => {
+                        self.remove_pending_message(&message, &peers);
+                        if is_newly_applied {
+                            self.latest_remote_broadcast_timestamp
+                                .fetch_max(verified_message.cursor().timestamp, Ordering::AcqRel);
+                            observe_applied_broadcast_message();
+                            observe_applied_propagation_latency(&verified_message);
+                        } else {
+                            observe_duplicate_broadcast_message();
+                        }
+                        verified_sorted_messages.push(verified_message);
+                    }
+                    Err(error) => {
+                        self.remove_pending_message(&message, &peers);
+                        observe_rejected_broadcast_message(
+                            error.rejected_broadcast_metrics_reason(),
+                        );
+                        trace!(
+                            "Failed to verify and save message {:?} from peers {:?}: {:?}",
+                            message,
+                            peers,
+                            error
+                        );
+                        if let Some(violation) =
+                            classify_verify_and_save_broadcast_message_error(&message, &error)
+                        {
+                            for peer in peers {
+                                self.gossip_actor
+                                    .send_message(GossipActorMessage::MaliciousPeerFound {
+                                        peer,
+                                        violation,
+                                    })
+                                    .expect("gossip actor alive");
+                            }
                         }
                     }
                 }
@@ -2396,18 +2468,41 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         if MAX_NUM_CONCURRENT_QUERY_TASKS == self.num_query_tasks_running {
             return;
         }
-        let peers_to_query =
-            self.messages_to_be_saved
-                .keys()
-                .filter(|peer| {
-                    !self.in_flight_query_peers.contains(*peer)
-                        && self.messages_to_be_saved.get(peer).is_some_and(|messages| {
-                            messages.iter().any(Self::message_requires_query)
-                        })
-                })
-                .take(MAX_NUM_CONCURRENT_QUERY_TASKS - self.num_query_tasks_running)
-                .cloned()
-                .collect::<Vec<_>>();
+        // Snapshot in-memory ChannelAnnouncement outpoints before removing any peer entries so
+        // ChannelUpdates waiting on a deferred ChannelAnnouncement stay buffered and are not
+        // redundantly queried or re-submitted through the passive ChannelUpdate rate limiter.
+        let in_memory_channel_outpoints: HashSet<OutPoint> = self
+            .messages_to_be_saved
+            .values()
+            .flatten()
+            .filter_map(|message| match message {
+                BroadcastMessage::ChannelAnnouncement(ca) => Some(ca.channel_outpoint.clone()),
+                _ => None,
+            })
+            .collect();
+        let store = &self.store;
+        let needs_dependency_query = |message: &BroadcastMessage| match message {
+            BroadcastMessage::ChannelUpdate(cu) => {
+                !in_memory_channel_outpoints.contains(&cu.channel_outpoint)
+                    && store
+                        .get_latest_channel_announcement(&cu.channel_outpoint)
+                        .is_none()
+            }
+            _ => false,
+        };
+        let peers_to_query = self
+            .messages_to_be_saved
+            .keys()
+            .filter(|peer| {
+                !self.in_flight_query_peers.contains(*peer)
+                    && self
+                        .messages_to_be_saved
+                        .get(peer)
+                        .is_some_and(|messages| messages.iter().any(&needs_dependency_query))
+            })
+            .take(MAX_NUM_CONCURRENT_QUERY_TASKS - self.num_query_tasks_running)
+            .cloned()
+            .collect::<Vec<_>>();
         self.num_query_tasks_running += peers_to_query.len();
 
         for peer in peers_to_query {
@@ -2421,7 +2516,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             let (messages_requiring_query, retained_messages): (Vec<_>, Vec<_>) =
                 incomplete_messages
                     .into_iter()
-                    .partition(Self::message_requires_query);
+                    .partition(&needs_dependency_query);
             if !retained_messages.is_empty() {
                 self.messages_to_be_saved
                     .insert(peer, retained_messages.into_iter().collect());
@@ -2617,6 +2712,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         &mut self,
         pubkey: &Pubkey,
         message: &BroadcastMessage,
+        is_active_sync: bool,
         allow_legacy_oversized_skip: bool,
     ) -> Result<InsertMessageStatus, GossipMessageProcessingError> {
         let msg_chain_hash = match message {
@@ -2680,20 +2776,6 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             }
         }
 
-        if !self.announce_private_addr {
-            if let BroadcastMessage::NodeAnnouncement(node_announcement) = &message {
-                if !node_announcement
-                    .addresses
-                    .iter()
-                    .any(crate::utils::is_addr_reachable)
-                {
-                    return Err(GossipMessageProcessingError::ProcessingError(
-                        "private address node announcement".to_string(),
-                    ));
-                }
-            }
-        }
-
         if let Err((encoded_len, max_len)) = check_broadcast_message_size(message) {
             // Only perform inline signature verification for legacy oversized NodeAnnouncements
             // on requested active-sync pages; unsolicited passive pushes are rejected directly
@@ -2714,6 +2796,75 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                 encoded_len,
                 max_len,
             ));
+        }
+
+        if !self.announce_private_addr {
+            if let BroadcastMessage::NodeAnnouncement(node_announcement) = &message {
+                if !node_announcement
+                    .addresses
+                    .iter()
+                    .any(crate::utils::is_addr_reachable)
+                {
+                    // Passive pushes (`SaveMessages`) discard the returned cursor, so drop
+                    // private-only announcements immediately without spending CPU on signature
+                    // verification. Active sync (`is_active_sync`) verifies uncached payloads
+                    // before advancing the cursor, deduplicates by full signed payload digest,
+                    // and enforces the per-peer pending budget per maintenance window.
+                    if !is_active_sync {
+                        return Err(
+                            GossipMessageProcessingError::PrivateAddressNodeAnnouncement(
+                                node_announcement.cursor(),
+                            ),
+                        );
+                    }
+                    let digest = private_node_announcement_digest(node_announcement);
+                    if self.verified_private_node_announcements.contains(&digest) {
+                        return Err(
+                            GossipMessageProcessingError::PrivateAddressNodeAnnouncement(
+                                node_announcement.cursor(),
+                            ),
+                        );
+                    }
+                    let peer_pending_count = self
+                        .messages_to_be_saved
+                        .get(pubkey)
+                        .map_or(0, HashSet::len);
+                    let peer_private_count = self
+                        .private_node_announcement_verifications
+                        .get(pubkey)
+                        .copied()
+                        .unwrap_or(0);
+                    if peer_pending_count.saturating_add(peer_private_count)
+                        >= MAX_PENDING_GOSSIP_MESSAGES_PER_PEER
+                    {
+                        warn!(
+                            peer = format!("{pubkey:?}"),
+                            peer_pending_count,
+                            peer_private_count,
+                            peer_limit = MAX_PENDING_GOSSIP_MESSAGES_PER_PEER,
+                            "Deferring uncached private node announcement due to per-peer verification budget"
+                        );
+                        return Err(
+                            GossipMessageProcessingError::PrivateAddressVerificationBudgetExceeded,
+                        );
+                    }
+                    *self
+                        .private_node_announcement_verifications
+                        .entry(*pubkey)
+                        .or_insert(0) += 1;
+                    if !node_announcement.verify() {
+                        return Err(GossipMessageProcessingError::InvalidBroadcastMessage(
+                            "Node announcement message signature verification failed".to_string(),
+                        ));
+                    }
+                    self.verified_private_node_announcements.insert(digest);
+                    return Err(
+                        GossipMessageProcessingError::PrivateAddressNodeAnnouncement(
+                            node_announcement.cursor(),
+                        ),
+                    );
+                }
+            }
         }
 
         self.ensure_incomplete_backlog_capacity(pubkey, message)?;
@@ -2774,7 +2925,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
 
         // First pass: insert messages into cache, check deps, collect
         // messages that are ready for verification.
-        let mut to_verify: Vec<(BroadcastMessage, bool)> = Vec::with_capacity(messages.len());
+        let mut to_verify: Vec<BroadcastMessage> = Vec::with_capacity(messages.len());
         let mut deferred_channel_updates: Vec<ChannelUpdate> = Vec::new();
         let mut no_deps_channel_updates: Vec<ChannelUpdate> = Vec::new();
         let mut newly_confirmed_spent_outpoints: HashSet<OutPoint> = HashSet::new();
@@ -2825,7 +2976,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                 _ => false,
             };
             match self
-                .insert_message_to_be_saved_list(peer, &message, allow_legacy_skip)
+                .insert_message_to_be_saved_list(peer, &message, true, allow_legacy_skip)
                 .await
             {
                 Ok(InsertMessageStatus::Inserted) => {
@@ -2844,7 +2995,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                         }
                         continue;
                     }
-                    to_verify.push((message, true));
+                    to_verify.push(message);
                 }
                 Ok(InsertMessageStatus::InsertedDuplicate) => {
                     observe_duplicate_broadcast_message();
@@ -2863,7 +3014,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                         }
                         continue;
                     }
-                    to_verify.push((message, false));
+                    to_verify.push(message);
                 }
                 Ok(InsertMessageStatus::Duplicate) => {
                     observe_duplicate_broadcast_message();
@@ -2888,7 +3039,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                         }
                         continue;
                     }
-                    to_verify.push((message, false));
+                    to_verify.push(message);
                 }
                 Err(error @ GossipMessageProcessingError::NewerMessageSaved(_)) => {
                     observe_rejected_broadcast_message(error.rejected_broadcast_metrics_reason());
@@ -2910,6 +3061,20 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                         skipped_legacy_cursors.insert(cursor.clone());
                         advance_cursor(&mut latest_validated_cursor, cursor);
                     }
+                    continue;
+                }
+                Err(
+                    ref error @ GossipMessageProcessingError::PrivateAddressNodeAnnouncement(
+                        ref cursor,
+                    ),
+                ) => {
+                    observe_rejected_broadcast_message(error.rejected_broadcast_metrics_reason());
+                    trace!(
+                        "Ignoring private address node announcement without penalizing peer {:?}: {:?}",
+                        peer,
+                        message
+                    );
+                    advance_cursor(&mut latest_validated_cursor, cursor.clone());
                     continue;
                 }
                 Err(error) => {
@@ -2941,7 +3106,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             use futures::stream::{FuturesUnordered, StreamExt};
             let mut tasks = FuturesUnordered::new();
 
-            for (message, is_inserted) in to_verify {
+            for message in to_verify {
                 let store = store.clone();
                 let chain_actor = chain_actor.clone();
                 let chain_client = chain_client.clone();
@@ -2955,11 +3120,11 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                         &chain_client,
                     )
                     .await;
-                    (message, is_inserted, r)
+                    (message, r)
                 });
             }
 
-            while let Some((message, is_inserted, verify_result)) = tasks.next().await {
+            while let Some((message, verify_result)) = tasks.next().await {
                 match verify_result {
                     Ok((verified_message, is_newly_applied)) => {
                         self.remove_pending_message(&message, &[*peer]);
@@ -2982,9 +3147,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                     Err(
                         error @ VerifyBroadcastMessageError::StaleChannelAnnouncement(timestamp, _),
                     ) => {
-                        if is_inserted {
-                            self.remove_pending_message(&message, &[*peer]);
-                        }
+                        self.remove_pending_message(&message, &[*peer]);
                         if let BroadcastMessage::ChannelAnnouncement(ca) = &message {
                             self.verified_spent_channel_outpoints
                                 .insert(ca.channel_outpoint.clone());
@@ -3019,9 +3182,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                         );
                     }
                     Err(error) => {
-                        if is_inserted {
-                            self.remove_pending_message(&message, &[*peer]);
-                        }
+                        self.remove_pending_message(&message, &[*peer]);
                         observe_rejected_broadcast_message(
                             error.rejected_broadcast_metrics_reason(),
                         );
@@ -3389,7 +3550,7 @@ impl<
                         }
                     }
                     match state
-                        .insert_message_to_be_saved_list(&peer, &message, false)
+                        .insert_message_to_be_saved_list(&peer, &message, false, false)
                         .await
                     {
                         Ok(InsertMessageStatus::Inserted) => {
@@ -3457,6 +3618,7 @@ impl<
 
                 // These are the messages that have complete dependencies and can be sent to the subscribers.
                 let complete_messages = state.prune_messages_to_be_saved().await;
+                state.private_node_announcement_verifications.clear();
                 state.broadcast_messages(&complete_messages);
                 state.spawn_query_tasks(&myself);
             }
@@ -3590,7 +3752,10 @@ where
             Some(num) => self
                 .peer_states
                 .iter()
-                .filter(|(_, state)| state.sync_status.can_start_active_syncing(now_ms))
+                .filter(|(pubkey, state)| {
+                    state.sync_status.can_start_active_syncing(now_ms)
+                        && !self.policy.is_banned(pubkey, now_ms)
+                })
                 .take(num)
                 .map(|(pubkey, _)| pubkey)
                 .cloned()
@@ -3602,6 +3767,7 @@ where
         if !self.is_ready_for_passive_syncing() {
             return vec![];
         }
+        let now_ms = now_timestamp_as_millis_u64();
         match self
             .num_targeted_outbound_passive_syncing_peers
             .checked_sub(self.num_of_outbound_passive_syncing_peers())
@@ -3610,9 +3776,10 @@ where
             Some(num) => self
                 .peer_states
                 .iter()
-                .filter(|(_, state)| {
+                .filter(|(pubkey, state)| {
                     state.session_type.is_outbound()
                         && state.sync_status.can_start_passive_syncing()
+                        && !self.policy.is_banned(pubkey, now_ms)
                 })
                 .take(num)
                 .map(|(pubkey, _)| pubkey)
@@ -3634,12 +3801,15 @@ where
         if !self.is_ready_for_passive_syncing() {
             return vec![];
         }
+        let now_ms = now_timestamp_as_millis_u64();
         self.peer_states
             .iter()
-            .filter(|(_, state)| {
+            .filter(|(pubkey, state)| {
                 // A peer that has subscribed to us is a good candidate for passive syncing.
                 // By mutual subscription, we can ensure that both us and the peer have the same set of messages.
-                state.filter_processor.is_some() && state.sync_status.can_start_passive_syncing()
+                state.filter_processor.is_some()
+                    && state.sync_status.can_start_passive_syncing()
+                    && !self.policy.is_banned(pubkey, now_ms)
             })
             .map(|(pubkey, _)| *pubkey)
             .collect::<Vec<_>>()
@@ -3880,7 +4050,32 @@ where
         let now_ms = now_timestamp_as_millis_u64();
         let banned = self.policy.record_violation(peer, violation, now_ms);
         if banned || self.policy.is_banned(peer, now_ms) {
+            self.stop_syncing_with_banned_peer(peer);
             self.disconnect_banned_peer_if_needed(peer).await;
+        }
+    }
+
+    // A banned peer with channels stays connected, but all its gossip messages are dropped.
+    // Free the sync slot it holds, so that another peer can take it. The peer can be selected
+    // again once the ban expires.
+    fn stop_syncing_with_banned_peer(&mut self, peer: &Pubkey) {
+        let Some(peer_state) = self.peer_states.get_mut(peer) else {
+            return;
+        };
+        match &peer_state.sync_status {
+            PeerSyncStatus::ActiveGet(session) => {
+                session.actor.stop(Some("peer banned".to_string()));
+            }
+            PeerSyncStatus::PassiveFilter(_) => {}
+            PeerSyncStatus::NotSyncing()
+            | PeerSyncStatus::FinishedActiveSyncing(_)
+            | PeerSyncStatus::FailedActiveSyncing(_) => return,
+        }
+        peer_state.change_sync_status(PeerSyncStatus::NotSyncing());
+        if self.control.is_some() {
+            let _ = self
+                .myself
+                .send_message(GossipActorMessage::TickNetworkMaintenance);
         }
     }
 

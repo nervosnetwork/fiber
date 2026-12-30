@@ -25,12 +25,17 @@ use ckb_types::{
 use molecule::prelude::Entity;
 use ractor::{Actor, ActorProcessingErr, ActorRef};
 use strum::AsRefStr;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::{
     ckb::{
         config::{new_default_cell_collector, CKB_RPC_TIMEOUT},
         contracts::{get_cell_deps_sync, get_script_by_contract, Contract},
+        invariants::{
+            mul_epoch_fraction, verify_settlement_template, CheckedTx,
+            SettlementTxInvariantContext, TxInvariantViolation,
+        },
         settlement::{
             classify_settlement_transition, valid_v2_commitment_args, Htlc, SettlementTransition,
             SettlementWitness, Unlock,
@@ -44,6 +49,7 @@ use crate::{
         OnChainTlcSettlement, TrackedSettlementTlc,
     },
     now_timestamp_as_millis_u64,
+    tasks::TaskTrackerWithCancellation,
     utils::{
         actor::ActorHandleLogGuard,
         arithmetic::{
@@ -68,8 +74,7 @@ pub const DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECONDS: u64 = 60;
 pub struct WatchtowerActor<S> {
     signing_events: crate::signing::SigningEvents,
     store: S,
-    // a node_id represent the watchtower itself
-    node_id: NodeId,
+    checks: TaskTrackerWithCancellation,
 }
 
 const ACTOR_HANDLE_WARN_THRESHOLD_MS: u64 = 15_000;
@@ -101,12 +106,17 @@ pub(crate) fn build_settlement_transaction(
 
 impl<S: WatchtowerStore> WatchtowerActor<S> {
     pub fn new(store: S) -> Self {
-        let node_id = NodeId::local();
         Self {
             store,
-            node_id,
+            checks: TaskTrackerWithCancellation::new(),
             signing_events: Default::default(),
         }
+    }
+
+    /// Allow the runtime owner to drain blocking checks before stopping Tokio.
+    pub fn with_check_tasks(mut self, checks: TaskTrackerWithCancellation) -> Self {
+        self.checks = checks;
+        self
     }
 
     /// Share the application's signing events with RPC subscribers.
@@ -256,25 +266,28 @@ where
                     info!("PeriodicCheck is already running, skipping this check");
                     return Ok(());
                 }
-                // Spawn the periodic check task
-                let events = self.signing_events.clone();
-                let store = self.store.clone();
-                let node_id = self.node_id.clone();
-                let rpc_url = state.config.rpc_url.clone();
-                let periodic_check_running = state.periodic_check_running.clone();
-                let signer = state.signer.clone();
-                tokio::task::spawn_blocking(move || {
-                    // Use RAII guard to ensure flag is reset even on panic
-                    let _guard = PeriodicCheckGuard(periodic_check_running);
-                    info!("PeriodicCheck started");
-                    let start = now_timestamp_as_millis_u64();
-                    run_periodic_check(&events, store, node_id, signer, rpc_url);
-                    let elapsed = now_timestamp_as_millis_u64().saturating_sub(start);
-                    info!("PeriodicCheck finished elapsed: {}ms", elapsed);
-                });
+                self.spawn_periodic_check(state);
             }
         }
         Ok(())
+    }
+}
+
+impl<S: WatchtowerStore + Send + Sync + Clone + 'static> WatchtowerActor<S> {
+    fn spawn_periodic_check(&self, state: &WatchtowerState) -> tokio::task::JoinHandle<()> {
+        let events = self.signing_events.clone();
+        let store = self.store.clone();
+        let rpc_url = state.config.rpc_url.clone();
+        let guard = PeriodicCheckGuard(state.periodic_check_running.clone());
+        let signer = state.signer.clone();
+        self.checks.spawn_blocking(move |cancellation| {
+            let _guard = guard;
+            info!("PeriodicCheck started");
+            let start = now_timestamp_as_millis_u64();
+            run_periodic_check(&events, store, signer, rpc_url, cancellation);
+            let elapsed = now_timestamp_as_millis_u64().saturating_sub(start);
+            info!("PeriodicCheck finished elapsed: {}ms", elapsed);
+        })
     }
 }
 
@@ -290,9 +303,9 @@ impl Drop for PeriodicCheckGuard {
 fn run_periodic_check<S>(
     events: &crate::signing::SigningEvents,
     store: S,
-    _node_id: NodeId,
     signer: LocalSigner,
     rpc_url: String,
+    cancellation: &CancellationToken,
 ) where
     S: WatchtowerStore + Send + Sync + 'static,
 {
@@ -303,6 +316,9 @@ fn run_periodic_check<S>(
         rpc_url.clone(),
     );
     let channels = store.get_watch_channels_with_nodes();
+    if cancellation.is_cancelled() {
+        return;
+    }
     let now_ms = crate::now_timestamp_as_millis_u64();
     // Not the cells an opening put in its funding, nor those of this watchtower's own
     // transactions still in the pool (`held_cells`).
@@ -317,6 +333,9 @@ fn run_periodic_check<S>(
     })
     .expect("create ckb rpc client should not fail");
     for (channel_node_id, channel_data) in channels {
+        if cancellation.is_cancelled() {
+            break;
+        }
         let channel_id = channel_data.channel_id;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             check_watch_channel(
@@ -328,6 +347,7 @@ fn run_periodic_check<S>(
                 channel_node_id,
                 channel_data,
                 now_ms,
+                cancellation,
             );
         }));
         if let Err(payload) = result {
@@ -355,11 +375,19 @@ fn check_watch_channel<S: WatchtowerStore>(
     channel_node_id: NodeId,
     channel_data: ChannelData,
     now_ms: u64,
+    cancellation: &CancellationToken,
 ) {
-    let tx_hash = match crate::ckb::client::find_first_input_tx_hash(
+    let funding_tx = crate::ckb::client::find_first_input_tx_hash(
         ckb_client,
         &channel_data_funding_tx_lock(&channel_data),
-    ) {
+        cancellation,
+    );
+    // An interrupted lookup is not evidence that funding is unspent or that
+    // pending signing requests should expire.
+    if cancellation.is_cancelled() {
+        return;
+    }
+    let tx_hash = match funding_tx {
         Ok(Some(tx_hash)) => tx_hash,
         Ok(None) => {
             // Channel funding tx is not yet indexed as spent; reconcile any confirmed signed
@@ -388,7 +416,11 @@ fn check_watch_channel<S: WatchtowerStore>(
             return;
         }
     };
-    match ckb_client.get_transaction(tx_hash.clone()) {
+    let transaction = ckb_client.get_transaction(tx_hash.clone());
+    if cancellation.is_cancelled() {
+        return;
+    }
+    match transaction {
         Ok(Some(tx_with_status)) => {
             if tx_with_status.tx_status.status != Status::Committed {
                 error!(
@@ -485,14 +517,15 @@ fn check_watch_channel<S: WatchtowerStore>(
                                                         signer,
                                                         cell_collector,
                                                     ) {
-                                                        Ok(tx) => {
-                                                            match ckb_client.send_transaction(
-                                                                tx.data().into(),
-                                                                None,
+                                                        Ok(checked_tx) => {
+                                                            let tx = checked_tx.as_tx();
+                                                            match send_checked_transaction(
+                                                                ckb_client,
+                                                                &checked_tx,
                                                             ) {
                                                                 Ok(tx_hash) => {
                                                                     info!("Revocation tx: {:?} sent, tx_hash: {:?}", tx, tx_hash);
-                                                                    hold_sent(&tx, cell_collector);
+                                                                    hold_sent(tx, cell_collector);
                                                                 }
                                                                 Err(err) => {
                                                                     crate::ckb::held_cells::release_for_watchtower(tx.input_pts_iter());
@@ -539,6 +572,7 @@ fn check_watch_channel<S: WatchtowerStore>(
                                             store,
                                             channel_node_id.clone(),
                                             first_commitment_block_number,
+                                            cancellation,
                                         );
                                     }
                                 }
@@ -555,6 +589,7 @@ fn check_watch_channel<S: WatchtowerStore>(
                                     store,
                                     channel_node_id.clone(),
                                     first_commitment_block_number,
+                                    cancellation,
                                 );
                             }
                         } else {
@@ -1016,13 +1051,20 @@ fn hold_sent(tx: &TransactionView, cell_collector: &mut dyn CellCollector) {
     }
 }
 
+fn send_checked_transaction(
+    ckb_client: &CkbRpcClient,
+    checked_tx: &CheckedTx,
+) -> Result<ckb_types::H256, RpcError> {
+    ckb_client.send_transaction(checked_tx.as_tx().data().into(), None)
+}
+
 fn build_revocation_tx(
     commitment_tx_out_point: OutPoint,
     revocation_data: RevocationData,
     x_only_aggregated_pubkey: [u8; 32],
     signer: &LocalSigner,
     cell_collector: &mut impl CellCollector,
-) -> Result<TransactionView, Box<dyn std::error::Error>> {
+) -> Result<CheckedTx, Box<dyn std::error::Error>> {
     let witness = [
         XUDT_COMPATIBLE_WITNESS.to_vec(),
         vec![0x00], // unlock_count = 0x00 for revocation
@@ -1116,7 +1158,7 @@ fn build_revocation_tx(
                 .build();
 
             let tx = sign_tx(tx, signer)?;
-            return Ok(tx);
+            return Ok(CheckedTx::verify_revocation(tx)?);
         }
     }
 
@@ -1136,6 +1178,7 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
     store: &S,
     self_node_id: NodeId,
     first_commitment_block_number: u64,
+    cancellation: &CancellationToken,
 ) {
     let commitment_lock = first_commitment_cell.0.lock();
     // Keep the snapshot verified against the original commitment lock throughout
@@ -1167,10 +1210,18 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
         .as_builder()
         .args(lock_args[0..36].to_vec().pack())
         .build();
-    let (current_epoch, current_time, tip_block_number) = match ckb_client.get_tip_header() {
+    let tip = ckb_client.get_tip_header();
+    if cancellation.is_cancelled() {
+        return;
+    }
+    let (current_epoch, current_time, tip_block_number) = match tip {
         Ok(tip_header) => {
             let tip_block_number = tip_header.inner.number.value();
-            match ckb_client.get_block_median_time(tip_header.hash.clone()) {
+            let median_time = ckb_client.get_block_median_time(tip_header.hash.clone());
+            if cancellation.is_cancelled() {
+                return;
+            }
+            match median_time {
                 Ok(Some(median_time)) => {
                     let tip_header: HeaderView = tip_header.into();
                     let epoch = tip_header.epoch();
@@ -1231,7 +1282,7 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
         group_by_transaction: Some(true),
     };
 
-    let settlement_scan = scan_watched_settlement_txs(
+    let Some(settlement_scan) = scan_watched_settlement_txs(
         search_key.clone(),
         ckb_client,
         first_commitment_tx_out_point.clone(),
@@ -1240,7 +1291,13 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
         &channel_data.channel_id,
         store,
         &self_node_id,
-    );
+        cancellation,
+    ) else {
+        return;
+    };
+    if cancellation.is_cancelled() {
+        return;
+    }
     // Reconcile confirmed settlements FIRST so an offline restart past the TTL preserves
     // `last_applied` (and avoids arming backoff) for already-confirmed settlements, then
     // evict dead fee inputs and expire any genuinely unconfirmed stale requests before building
@@ -1259,6 +1316,9 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
     // however, an attacker may create a lot of cells to implement a tx pinning attack, we have to use loop to get all cells
     let mut after = None;
     loop {
+        if cancellation.is_cancelled() {
+            return;
+        }
         match ckb_client.get_cells(
             search_key.clone(),
             Order::Desc,
@@ -1271,6 +1331,9 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
                 }
                 after = Some(cells.last_cursor.clone());
                 for cell in cells.objects {
+                    if cancellation.is_cancelled() {
+                        return;
+                    }
                     let commitment_tx_hash = cell.out_point.tx_hash.clone();
                     let commitment_tx_out_point =
                         OutPoint::new(commitment_tx_hash.pack(), cell.out_point.index.value());
@@ -1363,6 +1426,9 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
                             }
                         }
                     };
+                    if cancellation.is_cancelled() {
+                        return;
+                    }
                     match build_settlement_tx(
                         events,
                         cell,
@@ -1379,13 +1445,14 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
                         cell_collector,
                         store,
                     ) {
-                        Ok(Some(tx)) => {
+                        Ok(Some(checked_tx)) => {
+                            let tx = checked_tx.as_tx();
                             let is_local_signer = channel_data.local_settlement_key.is_some();
-                            match ckb_client.send_transaction(tx.data().into(), None) {
+                            match send_checked_transaction(ckb_client, &checked_tx) {
                                 Ok(tx_hash) => {
                                     info!("Settlement tx: {:?} sent, tx_hash: {:#x}", tx, tx_hash);
                                     if is_local_signer {
-                                        hold_sent(&tx, cell_collector);
+                                        hold_sent(tx, cell_collector);
                                     } else {
                                         clear_channel_external_retry_backoff(
                                             events,
@@ -1422,7 +1489,7 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
                                             store,
                                             &self_node_id,
                                             &channel_data.channel_id,
-                                            &tx,
+                                            tx,
                                             &err,
                                             now_ms,
                                             |outpoint| {
@@ -1543,7 +1610,8 @@ fn scan_watched_settlement_txs<S: WatchtowerStore>(
     channel_id: &Hash256,
     store: &S,
     self_node_id: &NodeId,
-) -> WatchedSettlementScan {
+    cancellation: &CancellationToken,
+) -> Option<WatchedSettlementScan> {
     let mut watched_outpoints = HashMap::from([(
         first_commitment_tx_out_point,
         WatchedCommitmentCell {
@@ -1557,6 +1625,9 @@ fn scan_watched_settlement_txs<S: WatchtowerStore>(
     let mut candidates: Vec<Transaction> = Vec::new();
     let mut after = None;
     loop {
+        if cancellation.is_cancelled() {
+            return None;
+        }
         match ckb_client.get_transactions(
             search_key.clone(),
             Order::Asc,
@@ -1569,6 +1640,9 @@ fn scan_watched_settlement_txs<S: WatchtowerStore>(
                 }
                 after = Some(txs.last_cursor.clone());
                 for indexed_tx in txs.objects {
+                    if cancellation.is_cancelled() {
+                        return None;
+                    }
                     match ckb_client.get_transaction(indexed_tx.tx_hash()) {
                         Ok(Some(tx_with_status)) => {
                             if tx_with_status.tx_status.status != Status::Committed {
@@ -1622,6 +1696,9 @@ fn scan_watched_settlement_txs<S: WatchtowerStore>(
     loop {
         let mut progress = false;
         for tx in &candidates {
+            if cancellation.is_cancelled() {
+                return None;
+            }
             let tx_hash = tx.calc_tx_hash();
             if processed_tx_hashes.contains(&tx_hash) {
                 continue;
@@ -1642,14 +1719,14 @@ fn scan_watched_settlement_txs<S: WatchtowerStore>(
             break;
         }
     }
-    WatchedSettlementScan {
+    Some(WatchedSettlementScan {
         witness_input_indices: settlement_witness_input_indices,
         tracked_tlcs_by_outpoint: watched_outpoints
             .into_iter()
             .map(|(outpoint, cell)| (outpoint, cell.tracked_tlcs))
             .collect(),
         spent_inputs,
-    }
+    })
 }
 
 fn evict_failed_signed_settlement_tx<S: WatchtowerStore>(
@@ -2541,7 +2618,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
     signer: &LocalSigner,
     cell_collector: &mut dyn CellCollector,
     store: &S,
-) -> Result<Option<TransactionView>, Box<dyn std::error::Error>> {
+) -> Result<Option<CheckedTx>, Box<dyn std::error::Error>> {
     let cell_output: CellOutput = commitment_cell.output.clone().into();
     let lock_script_args = cell_output.lock().args().raw_data();
     if !valid_v2_commitment_args(&lock_script_args) {
@@ -2595,19 +2672,54 @@ fn build_settlement_tx<S: WatchtowerStore>(
     } else {
         None
     };
+    let commitment_input_data = commitment_cell
+        .output_data
+        .as_ref()
+        .map(|data| data.as_bytes())
+        .unwrap_or(&[]);
+    let make_settlement_ctx = || SettlementTxInvariantContext {
+        for_remote,
+        current_time,
+        expected_pending_tlc_count: tracked_tlcs.len(),
+        input_output: &cell_output,
+        input_data: commitment_input_data,
+        has_verified_preimage: |i: usize| {
+            tracked_tlcs
+                .get(i)
+                .is_some_and(|tlc| verified_watch_preimage(store, self_node_id, tlc).is_some())
+        },
+    };
+    let verify_finalized = |tx| CheckedTx::verify_settlement(tx, make_settlement_ctx());
     if let Some(external) = existing_external_state.as_ref() {
         // Broadcast any already-accepted signed settlement for this live commitment cell before
         // ranking new claims, so an offline wallet's valid signature is not stranded if a higher-
         // priority claim (e.g. a larger preimage) becomes eligible between submit and broadcast.
-        if let Some((&signed_id, signed)) = external.signed_signatures.iter().find(|(_, signed)| {
-            signed
+        let mut unsafe_ids = HashSet::new();
+        for (&pending_id, pending) in &external.pending_requests {
+            if !request_spends_outpoint(&pending.content, &commitment_outpoint) {
+                continue;
+            }
+            let pending_tx = pending.content.transaction.clone().into_view();
+            if let Err(err) = verify_settlement_template(&pending_tx, &make_settlement_ctx()) {
+                if !err.is_transient() {
+                    warn!(
+                        channel_id = %channel_data.channel_id,
+                        request_id = %pending_id,
+                        "retiring invalid pending watchtower settlement template: {err}"
+                    );
+                    unsafe_ids.insert(pending_id);
+                }
+            }
+        }
+        for (&signed_id, signed) in &external.signed_signatures {
+            if signed
                 .content
                 .transaction
                 .raw()
                 .inputs()
                 .get(0)
-                .is_some_and(|input| input.previous_output() == commitment_outpoint)
-                && channel_data
+                .is_none_or(|input| input.previous_output() != commitment_outpoint)
+                || !channel_data
                     .expected_onchain_pubkey_with_settlements(
                         &signed.content.key_purpose,
                         std::slice::from_ref(settlement_data),
@@ -2616,7 +2728,9 @@ fn build_settlement_tx<S: WatchtowerStore>(
                         super::verify_onchain_signature(&pk, &signed.content, &signed.signature)
                             .is_ok()
                     })
-        }) {
+            {
+                continue;
+            }
             let with_preimage = signed
                 .content
                 .transaction
@@ -2629,7 +2743,33 @@ fn build_settlement_tx<S: WatchtowerStore>(
                 });
             match with_preimage {
                 Ok(with_preimage) => {
-                    if let Some(tx) = apply_existing_signed_settlement_tx(
+                    let signed_tx = signed.content.transaction.clone().into_view();
+                    match verify_signed_settlement_tx(
+                        signed_tx,
+                        signed.signature,
+                        with_preimage,
+                        &verify_finalized,
+                    ) {
+                        SignedSettlementCheck::Verified(_) => {}
+                        SignedSettlementCheck::Defer(reason) => {
+                            warn!(
+                                channel_id = %channel_data.channel_id,
+                                request_id = %signed_id,
+                                "deferring immature signed watchtower settlement tx: {reason}"
+                            );
+                            continue;
+                        }
+                        SignedSettlementCheck::Retire(reason) => {
+                            warn!(
+                                channel_id = %channel_data.channel_id,
+                                request_id = %signed_id,
+                                "retiring invalid signed watchtower settlement tx: {reason}"
+                            );
+                            unsafe_ids.insert(signed_id);
+                            continue;
+                        }
+                    }
+                    if let Some(checked) = apply_existing_signed_settlement_tx(
                         events,
                         store,
                         self_node_id,
@@ -2637,8 +2777,18 @@ fn build_settlement_tx<S: WatchtowerStore>(
                         signed_id,
                         &signed.content,
                         with_preimage,
+                        verify_finalized,
                     )? {
-                        return Ok(Some(tx));
+                        if !unsafe_ids.is_empty() {
+                            evict_dead_fee_signing_requests(
+                                events,
+                                store,
+                                self_node_id,
+                                &channel_data.channel_id,
+                                &unsafe_ids,
+                            );
+                        }
+                        return Ok(Some(checked));
                     }
                 }
                 Err(err) => {
@@ -2650,44 +2800,27 @@ fn build_settlement_tx<S: WatchtowerStore>(
                 }
             }
         }
+        if !unsafe_ids.is_empty() {
+            evict_dead_fee_signing_requests(
+                events,
+                store,
+                self_node_id,
+                &channel_data.channel_id,
+                &unsafe_ids,
+            );
+        }
     }
     let is_udt_channel = channel_data.funding_udt_type_script.is_some();
     let self_fundable_min =
         fiber_types::watchtower::EXTERNAL_SELF_FUNDABLE_CKB_MIN_CAPACITY as u128;
     // Rank eligible TLC candidates for externally funded channels so a wallet without spare cells
-    // can claim a self-fundable CKB preimage payout (>= 61 CKB + fee buffer) instead of starving
-    // behind a smaller or timeout TLC that requires an auxiliary wallet input.
+    // can claim a self-fundable CKB preimage payout (>= 61 CKB + fee buffer) ahead of a smaller
+    // or timeout TLC that requires an auxiliary wallet input. Never rank party balance settlement
+    // (`0xFE`/`0xFF`) ahead of locally claimable TLCs while the counterparty slot is non-zero,
+    // because zeroing our balance slot enables `two_parties_all_settled` for the counterparty.
     let tlc_candidate_priority = |with_preimage: bool, amount: u128| -> (bool, u128) {
         let self_fundable = !is_udt_channel && with_preimage && amount >= self_fundable_min;
         (self_fundable, amount)
-    };
-    let is_unlock_pending = |base_settlement_witness: &[u8], unlock: &Unlock| -> bool {
-        let Some(ext) = existing_external_state.as_ref() else {
-            return false;
-        };
-        let expected_witness = [
-            XUDT_COMPATIBLE_WITNESS.as_slice(),
-            &[1],
-            base_settlement_witness,
-            unlock.to_witness().as_slice(),
-        ]
-        .concat();
-        ext.pending_requests.values().any(|req| {
-            req.content
-                .transaction
-                .raw()
-                .inputs()
-                .get(0)
-                .is_some_and(|input| input.previous_output() == commitment_outpoint)
-                && req
-                    .content
-                    .transaction
-                    .witnesses()
-                    .get(0)
-                    .is_some_and(|witness| {
-                        witness.raw_data().as_ref() == expected_witness.as_slice()
-                    })
-        })
     };
     let change_output = CellOutput::new_builder()
         .lock(fee_provider_lock_script.clone())
@@ -2748,20 +2881,13 @@ fn build_settlement_tx<S: WatchtowerStore>(
                     )
                 } else {
                     let mut pending_tlcs_count = sw.pending_htlcs.len();
-                    let mut all_tlcs_expired = true;
                     let mut unlock_option: Option<(Unlock, u128, Option<Privkey>)> = None;
                     let mut best_priority: Option<(bool, u128)> = None;
                     for (i, tlc) in sw.pending_htlcs.iter().enumerate() {
                         let expiry = match tlc.absolute_expiry() {
                             Some(expiry) => expiry,
-                            None => {
-                                all_tlcs_expired = false;
-                                continue;
-                            }
+                            None => continue,
                         };
-                        if current_time <= expiry {
-                            all_tlcs_expired = false;
-                        }
 
                         let candidate = if tlc.is_offered() == for_remote {
                             if current_time > expiry {
@@ -2812,21 +2938,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                     }
 
                     let base_witness = sw.to_witness();
-                    let self_fundable_balance_beats_tlc = external_signer
-                        && !is_udt_channel
-                        && local_balance_unsettled
-                        && all_tlcs_expired
-                        && our_balance_amount >= self_fundable_min
-                        && (best_priority.is_none_or(|(self_fundable, _)| !self_fundable)
-                            || unlock_option.as_ref().is_some_and(
-                                |(cand_unlock, cand_amount, _)| {
-                                    our_balance_amount > *cand_amount
-                                        && is_unlock_pending(&base_witness, cand_unlock)
-                                },
-                            ));
-                    if local_balance_unsettled
-                        && ((unlock_option.is_none() && pending_tlcs_count == 0)
-                            || self_fundable_balance_beats_tlc)
+                    if local_balance_unsettled && unlock_option.is_none() && pending_tlcs_count == 0
                     {
                         unlock_option = Some((
                             Unlock {
@@ -2869,7 +2981,6 @@ fn build_settlement_tx<S: WatchtowerStore>(
                 return Ok(None);
             }
             let mut pending_tlcs_count = settlement_data.tlcs.len();
-            let mut all_tlcs_expired = true;
             let mut unlock_option: Option<(
                 Unlock,
                 u128,
@@ -2878,12 +2989,9 @@ fn build_settlement_tx<S: WatchtowerStore>(
             )> = None;
             let mut best_priority: Option<(bool, u128)> = None;
             for (i, tlc) in settlement_data.tlcs.iter().enumerate() {
-                if current_time <= tlc.expiry {
-                    all_tlcs_expired = false;
-                }
                 let candidate = match (tlc.tlc_id.is_offered(), for_remote) {
                     (true, true) | (false, false) => {
-                        let delay = mul(delay_epoch, 2, 3).ok_or_else(|| {
+                        let delay = mul_epoch_fraction(delay_epoch, 2, 3).ok_or_else(|| {
                             ArithmeticError::new("delay epoch calculation overflows".to_string())
                         })?;
                         if cell_header_epoch.to_rational() + delay.to_rational()
@@ -2906,7 +3014,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                         }
                     }
                     _ => {
-                        let delay = mul(delay_epoch, 1, 3).ok_or_else(|| {
+                        let delay = mul_epoch_fraction(delay_epoch, 1, 3).ok_or_else(|| {
                             ArithmeticError::new("delay epoch calculation overflows".to_string())
                         })?;
                         if cell_header_epoch.to_rational() + delay.to_rational()
@@ -2965,21 +3073,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                 channel_data.local_settlement_pubkey(),
                 channel_data.remote_settlement_key,
             );
-            let self_fundable_balance_beats_tlc = external_signer
-                && !is_udt_channel
-                && full_delay_matured
-                && all_tlcs_expired
-                && settlement_data.local_amount >= self_fundable_min
-                && (best_priority.is_none_or(|(self_fundable, _)| !self_fundable)
-                    || unlock_option
-                        .as_ref()
-                        .is_some_and(|(cand_unlock, cand_amount, _, _)| {
-                            settlement_data.local_amount > *cand_amount
-                                && is_unlock_pending(&base_witness, cand_unlock)
-                        }));
-            if (unlock_option.is_none() && pending_tlcs_count == 0)
-                || self_fundable_balance_beats_tlc
-            {
+            if unlock_option.is_none() && pending_tlcs_count == 0 {
                 if !full_delay_matured {
                     debug!(
                         "Commitment cell: {:?} is not ready to settle local",
@@ -3070,15 +3164,15 @@ fn build_settlement_tx<S: WatchtowerStore>(
             let previous = external
                 .signed_signatures
                 .iter()
-                .map(|(id, req)| (*id, &req.content, true))
+                .map(|(id, req)| (*id, &req.content, Some(req.signature)))
                 .chain(
                     external
                         .pending_requests
                         .iter()
-                        .map(|(id, req)| (*id, &req.content, false)),
+                        .map(|(id, req)| (*id, &req.content, None)),
                 )
-                .find(|(_, content, _)| {
-                    content.key_purpose == key_purpose
+                .find_map(|(id, content, maybe_sig)| {
+                    if !(content.key_purpose == key_purpose
                         && content
                             .transaction
                             .raw()
@@ -3094,10 +3188,40 @@ fn build_settlement_tx<S: WatchtowerStore>(
                             .get(0)
                             .is_some_and(|witness| {
                                 witness.raw_data().as_ref() == expected_witness.as_slice()
+                            }))
+                    {
+                        return None;
+                    }
+                    if let Some(sig) = maybe_sig {
+                        if !channel_data
+                            .expected_onchain_pubkey_with_settlements(
+                                &content.key_purpose,
+                                std::slice::from_ref(settlement_data),
+                            )
+                            .is_ok_and(|pk| {
+                                super::verify_onchain_signature(&pk, content, &sig).is_ok()
                             })
+                        {
+                            return None;
+                        }
+                        let candidate_tx = apply_external_settlement_signature(
+                            content.transaction.clone().into_view(),
+                            sig,
+                            unlock.with_preimage,
+                        )
+                        .ok()?;
+                        let checked = verify_finalized(candidate_tx).ok()?;
+                        return Some((id, content, Some(checked)));
+                    }
+                    verify_settlement_template(
+                        &content.transaction.clone().into_view(),
+                        &make_settlement_ctx(),
+                    )
+                    .ok()
+                    .map(|()| (id, content, None))
                 });
-            if let Some((previous_id, content, from_signed)) = previous {
-                if from_signed {
+            if let Some((previous_id, content, maybe_checked)) = previous {
+                if maybe_checked.is_some() {
                     return apply_existing_signed_settlement_tx(
                         events,
                         store,
@@ -3106,20 +3230,23 @@ fn build_settlement_tx<S: WatchtowerStore>(
                         previous_id,
                         content,
                         unlock.with_preimage,
+                        verify_finalized,
                     );
                 }
+                let reused_tx = content.transaction.clone().into_view();
                 return build_signed_settlement_tx(
                     events,
                     store,
                     self_node_id,
                     channel_data.channel_id,
-                    content.transaction.clone().into_view(),
+                    reused_tx,
                     key_purpose,
                     unlock.with_preimage,
                     None,
                     signer,
                     Some(previous_id),
                     required_expiry_since,
+                    verify_finalized,
                 );
             }
             let now_ms = crate::now_timestamp_as_millis_u64();
@@ -3242,6 +3369,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                 .output_data(Bytes::default())
                 .witness(witness_for_commitment_cell.pack())
                 .build();
+            verify_settlement_template(&template_tx, &make_settlement_ctx())?;
             return build_signed_settlement_tx(
                 events,
                 store,
@@ -3254,6 +3382,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                 signer,
                 None,
                 required_expiry_since,
+                verify_finalized,
             );
         }
 
@@ -3362,6 +3491,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                     signer,
                     None,
                     None,
+                    verify_finalized,
                 );
             }
         }
@@ -3528,6 +3658,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                 .output_data(settlement_output_data)
                 .witness(witness_for_commitment_cell.pack())
                 .build();
+            verify_settlement_template(&template_tx, &make_settlement_ctx())?;
             return build_signed_settlement_tx(
                 events,
                 store,
@@ -3540,6 +3671,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                 signer,
                 None,
                 required_expiry_since,
+                verify_finalized,
             );
         }
 
@@ -3680,6 +3812,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                         signer,
                         None,
                         None,
+                        verify_finalized,
                     );
                 }
             }
@@ -3728,13 +3861,8 @@ fn lowest_priority_displaceable_pending(
         })
 }
 
-type SignedSettlementUpdate = (
-    Option<(TransactionView, [u8; 65])>,
-    Option<fiber_types::WatchtowerSignerState>,
-);
-
 #[allow(clippy::too_many_arguments)]
-fn build_signed_settlement_tx<S: WatchtowerStore>(
+fn build_signed_settlement_tx<S: WatchtowerStore, T, V>(
     events: &crate::signing::SigningEvents,
     store: &S,
     node_id: &NodeId,
@@ -3746,7 +3874,11 @@ fn build_signed_settlement_tx<S: WatchtowerStore>(
     change_signer: &LocalSigner,
     existing_request_id: Option<Hash256>,
     required_expiry_since: Option<u64>,
-) -> Result<Option<TransactionView>, Box<dyn std::error::Error>> {
+    verify_finalized: V,
+) -> Result<Option<T>, Box<dyn std::error::Error>>
+where
+    V: Fn(TransactionView) -> Result<T, TxInvariantViolation>,
+{
     use fiber_types::{OnchainSigningContent, PendingWatchtowerRequest};
 
     let content = OnchainSigningContent {
@@ -3762,12 +3894,11 @@ fn build_signed_settlement_tx<S: WatchtowerStore>(
         .request_onchain_with_key(content.clone(), unlock_key)
         .map_err(|e| Box::new(std::io::Error::other(e)) as Box<dyn std::error::Error>)?;
     match outcome {
-        WatchtowerSignOutcome::Ready(signature) => Ok(Some(apply_local_settlement_signature(
-            tx,
-            change_signer,
-            signature,
-            with_preimage,
-        )?)),
+        WatchtowerSignOutcome::Ready(signature) => {
+            let signed_tx =
+                apply_local_settlement_signature(tx, change_signer, signature, with_preimage)?;
+            Ok(Some(verify_finalized(signed_tx)?))
+        }
         WatchtowerSignOutcome::AwaitingExternal {
             request_id: _derived_request_id,
             content: awaiting,
@@ -3784,13 +3915,23 @@ fn build_signed_settlement_tx<S: WatchtowerStore>(
             let (applied, updated_state) = store.update_watchtower_signer(
                 node_id,
                 &channel_id,
-                |state| -> Result<SignedSettlementUpdate, std::convert::Infallible> {
+                |state| -> Result<(Option<T>, Option<fiber_types::WatchtowerSignerState>), std::convert::Infallible> {
                     let fiber_types::WatchtowerSignerState::External(external) = state else {
                         warn!(
                             channel_id = %channel_id,
                             "watchtower settlement has no local key and no external signer state"
                         );
                         return Ok((None, None));
+                    };
+
+                    let verify_signed = |signed: &fiber_types::SignedWatchtowerRequest| {
+                        let candidate_tx = apply_external_settlement_signature(
+                            signed.content.transaction.clone().into_view(),
+                            signed.signature,
+                            with_preimage,
+                        )
+                        .ok()?;
+                        verify_finalized(candidate_tx).ok()
                     };
 
                     if let Some(request_id) = existing_request_id {
@@ -3806,7 +3947,14 @@ fn build_signed_settlement_tx<S: WatchtowerStore>(
                                     )
                                     .is_ok());
                             if matches {
-                                let signed_tx = signed.content.transaction.clone().into_view();
+                                let Some(verified) = verify_signed(signed) else {
+                                    warn!(
+                                        channel_id = %channel_id,
+                                        request_id = %request_id,
+                                        "skipping signed watchtower settlement tx failing finalized invariant check"
+                                    );
+                                    return Ok((None, changed.then(|| state.clone())));
+                                };
                                 let signature = signed.signature;
                                 let signed_transaction_hash =
                                     fiber_types::external_funding_watchtower_tx_hash(
@@ -3824,7 +3972,7 @@ fn build_signed_settlement_tx<S: WatchtowerStore>(
                                     external.last_applied = Some(new_last_applied);
                                 }
                                 return Ok((
-                                    Some((signed_tx, signature)),
+                                    Some(verified),
                                     (changed || last_applied_changed).then(|| state.clone()),
                                 ));
                             }
@@ -3874,9 +4022,9 @@ fn build_signed_settlement_tx<S: WatchtowerStore>(
                     // A concurrent RPC submit may have landed in `signed_signatures` while this
                     // scan was building its template (`existing_request_id == None`). Apply any
                     // already-accepted matching signed tx instead of evicting it.
-                    if let Some((&signed_id, signed)) =
-                        external.signed_signatures.iter().find(|(_, signed)| {
-                            same_unlock(&signed.content)
+                    if let Some((signed_id, signed, verified)) =
+                        external.signed_signatures.iter().find_map(|(&id, signed)| {
+                            (same_unlock(&signed.content)
                                 && (signed.content == awaiting
                                     || (signed.content.key_purpose == awaiting.key_purpose
                                         && fiber_types::validate_and_normalize_external_funding_watchtower_tx(
@@ -3885,10 +4033,11 @@ fn build_signed_settlement_tx<S: WatchtowerStore>(
                                             required_expiry_since,
                                             None,
                                         )
-                                        .is_ok()))
+                                        .is_ok())))
+                                .then(|| verify_signed(signed).map(|v| (id, signed, v)))
+                                .flatten()
                         })
                     {
-                        let signed_tx = signed.content.transaction.clone().into_view();
                         let signature = signed.signature;
                         let signed_transaction_hash =
                             fiber_types::external_funding_watchtower_tx_hash(
@@ -3903,7 +4052,7 @@ fn build_signed_settlement_tx<S: WatchtowerStore>(
                         if changed {
                             external.last_applied = Some(new_last_applied);
                         }
-                        return Ok((Some((signed_tx, signature)), changed.then(|| state.clone())));
+                        return Ok((Some(verified), changed.then(|| state.clone())));
                     }
 
                     // Reuse an identical active pending request if one already exists under the lock.
@@ -4038,21 +4187,43 @@ fn build_signed_settlement_tx<S: WatchtowerStore>(
                 signing_update,
                 updated_state,
             );
-            // Only signer-state mutation holds the lock; transaction assembly
-            // and broadcasting must not block other signer submissions.
-            applied
-                .map(|(signed_tx, signature)| {
-                    apply_external_settlement_signature(signed_tx, signature, with_preimage)
-                })
-                .transpose()
+            Ok(applied)
         }
+    }
+}
+
+enum SignedSettlementCheck<T> {
+    Verified(T),
+    Defer(String),
+    Retire(String),
+}
+
+fn verify_signed_settlement_tx<T, V>(
+    signed_tx: TransactionView,
+    signature: [u8; 65],
+    with_preimage: bool,
+    verify_finalized: &V,
+) -> SignedSettlementCheck<T>
+where
+    V: Fn(TransactionView) -> Result<T, TxInvariantViolation>,
+{
+    let candidate_tx =
+        match apply_external_settlement_signature(signed_tx, signature, with_preimage) {
+            Ok(tx) => tx,
+            Err(err) => return SignedSettlementCheck::Retire(err.to_string()),
+        };
+    match verify_finalized(candidate_tx) {
+        Ok(verified) => SignedSettlementCheck::Verified(verified),
+        Err(err) if err.is_transient() => SignedSettlementCheck::Defer(err.to_string()),
+        Err(err) => SignedSettlementCheck::Retire(err.to_string()),
     }
 }
 
 /// Apply an already-accepted entry from `signed_signatures` without ever falling back to
 /// inserting a client-funded (potentially >2-output) transaction into `pending_requests` if
 /// the channel was concurrently removed and recreated.
-fn apply_existing_signed_settlement_tx<S: WatchtowerStore>(
+#[allow(clippy::too_many_arguments)]
+fn apply_existing_signed_settlement_tx<S: WatchtowerStore, T, V>(
     events: &crate::signing::SigningEvents,
     store: &S,
     node_id: &NodeId,
@@ -4060,13 +4231,20 @@ fn apply_existing_signed_settlement_tx<S: WatchtowerStore>(
     request_id: Hash256,
     expected_content: &fiber_types::OnchainSigningContent,
     with_preimage: bool,
-) -> Result<Option<TransactionView>, Box<dyn std::error::Error>> {
+    verify_finalized: V,
+) -> Result<Option<T>, Box<dyn std::error::Error>>
+where
+    V: Fn(TransactionView) -> Result<T, TxInvariantViolation>,
+{
     let signing_scope = events.watchtower(node_id);
     let signing_update = signing_scope.prepare_update();
     let (applied, updated_state) = store.update_watchtower_signer(
         node_id,
         &channel_id,
-        |state| -> Result<SignedSettlementUpdate, std::convert::Infallible> {
+        |state| -> Result<
+            (Option<T>, Option<fiber_types::WatchtowerSignerState>),
+            std::convert::Infallible,
+        > {
             let fiber_types::WatchtowerSignerState::External(external) = state else {
                 return Ok((None, None));
             };
@@ -4078,6 +4256,38 @@ fn apply_existing_signed_settlement_tx<S: WatchtowerStore>(
             }
             let signed_tx = signed.content.transaction.clone().into_view();
             let signature = signed.signature;
+            let verified = match verify_signed_settlement_tx(
+                signed_tx,
+                signature,
+                with_preimage,
+                &verify_finalized,
+            ) {
+                SignedSettlementCheck::Verified(verified) => verified,
+                SignedSettlementCheck::Defer(reason) => {
+                    warn!(
+                        channel_id = %channel_id,
+                        request_id = %request_id,
+                        "deferring immature signed watchtower settlement tx under lock: {reason}"
+                    );
+                    return Ok((None, None));
+                }
+                SignedSettlementCheck::Retire(reason) => {
+                    warn!(
+                        channel_id = %channel_id,
+                        request_id = %request_id,
+                        "retiring invalid signed watchtower settlement tx under lock: {reason}"
+                    );
+                    external.signed_signatures.remove(&request_id);
+                    if external
+                        .last_applied
+                        .as_ref()
+                        .is_some_and(|a| a.request_id == request_id)
+                    {
+                        external.last_applied = None;
+                    }
+                    return Ok((None, Some(state.clone())));
+                }
+            };
             let signed_transaction_hash =
                 fiber_types::external_funding_watchtower_tx_hash(&signed.content.transaction);
             let new_last_applied = fiber_types::LastAppliedWatchtowerSignature {
@@ -4089,15 +4299,11 @@ fn apply_existing_signed_settlement_tx<S: WatchtowerStore>(
             if changed {
                 external.last_applied = Some(new_last_applied);
             }
-            Ok((Some((signed_tx, signature)), changed.then(|| state.clone())))
+            Ok((Some(verified), changed.then(|| state.clone())))
         },
     )?;
     finish_watchtower_signing_update(store, node_id, channel_id, signing_update, updated_state);
-    applied
-        .map(|(signed_tx, signature)| {
-            apply_external_settlement_signature(signed_tx, signature, with_preimage)
-        })
-        .transpose()
+    Ok(applied)
 }
 
 fn splice_commitment_witness_signature(
@@ -4108,7 +4314,7 @@ fn splice_commitment_witness_signature(
     let mut settlement_witness = tx
         .witnesses()
         .get(0)
-        .expect("get witness at index 0")
+        .ok_or_else(|| anyhow!("missing witness at index 0"))?
         .raw_data()
         .to_vec();
     if with_preimage {
@@ -4186,38 +4392,6 @@ fn sign_tx(
     ];
 
     Ok(tx.as_advanced_builder().set_witnesses(witnesses).build())
-}
-
-// Calculate the product of delay_epoch and a fraction
-fn mul(
-    delay: EpochNumberWithFraction,
-    numerator: u64,
-    denominator: u64,
-) -> Option<EpochNumberWithFraction> {
-    let delay_units = checked_mul_u64(delay.number(), delay.length(), "delay epoch units")
-        .and_then(|amount| checked_add_u64(amount, delay.index(), "delay epoch units"))
-        .ok()?;
-    let full_numerator = checked_mul_u64(numerator, delay_units, "delay epoch numerator").ok()?;
-    let new_denominator =
-        checked_mul_u64(denominator, delay.length(), "delay epoch denominator").ok()?;
-    if new_denominator == 0 {
-        return None;
-    }
-    let new_integer = full_numerator / new_denominator;
-    let new_numerator = full_numerator % new_denominator;
-
-    // normalize the fraction (max epoch length is 1800)
-    let scale_factor = if new_denominator > 1800 {
-        checked_add_u64(new_denominator / 1800, 1, "delay epoch scale factor").ok()?
-    } else {
-        1
-    };
-
-    Some(EpochNumberWithFraction::new(
-        new_integer,
-        new_numerator / scale_factor,
-        new_denominator / scale_factor,
-    ))
 }
 
 #[cfg(test)]

@@ -2,12 +2,16 @@ mod actor;
 mod error;
 mod funding;
 pub(crate) mod held_cells;
+pub mod invariants;
 mod jsonrpc_types_convert;
 pub(crate) mod settlement;
 pub mod signer;
 mod tx_tracing_actor;
 
 pub use actor::{CkbChainActor, CkbChainMessage};
+pub use invariants::{
+    CheckedTx, CheckedTxKind, SettlementTxInvariantContext, TxInvariantViolation,
+};
 
 pub use client::{GetCellsResponse, GetShutdownTxResponse, GetTxResponse};
 pub use config::{CkbConfig, UdtCfgInfosExt, DEFAULT_CKB_BASE_DIR_NAME};

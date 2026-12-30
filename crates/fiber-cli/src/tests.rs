@@ -1393,6 +1393,49 @@ mod watchtower_cli_tests {
 
 // ── augment_command structural tests ─────────────────────────────────
 
+mod command_help_tests {
+    /// Return the short and the long description of a subcommand.
+    fn get_help(group: &str, name: &str) -> (String, Option<String>) {
+        let cli = crate::build_cli();
+        let command = cli
+            .find_subcommand(group)
+            .and_then(|group| group.find_subcommand(name))
+            .expect("command should be registered");
+        (
+            command.get_about().expect("about").to_string(),
+            command.get_long_about().map(|about| about.to_string()),
+        )
+    }
+
+    #[test]
+    fn test_wrapped_docs_are_complete() {
+        let (about, long_about) = get_help("invoice", "cancel_invoice");
+        assert_eq!(about, "Cancels an `Open` or `Expired` invoice");
+        let long_about = long_about.expect("long about");
+        assert!(long_about.contains(
+            "A `Received` invoice can also be cancelled if the node has not stored its payment preimage."
+        ));
+        assert!(long_about.ends_with("Pending TLCs are failed asynchronously."));
+    }
+
+    #[test]
+    fn test_paragraphs_and_lists_are_kept() {
+        let (about, long_about) = get_help("payment", "send_payment_with_router");
+        assert_eq!(about, "Sends a payment to a peer with specified router");
+        let long_about = long_about.expect("long about");
+        assert!(long_about.contains("follow these steps:\n\n1. Call `build_router`"));
+        assert!(long_about.contains("want, e.g. your_node"));
+        assert!(long_about.contains("\n2. Call `send_payment_with_router`"));
+    }
+
+    #[test]
+    fn test_single_sentence_has_no_long_about() {
+        let (about, long_about) = get_help("peer", "connect_peer");
+        assert_eq!(about, "Connect to a peer");
+        assert_eq!(long_about, None);
+    }
+}
+
 mod augment_command_tests {
     use crate::cli_generated::CliArgs;
     use clap::Command;

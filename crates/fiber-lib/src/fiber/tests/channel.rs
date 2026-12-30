@@ -926,6 +926,12 @@ async fn open_channel_with_underfunded_initial_tx(
                 funded: funded.clone(),
                 verify_with_real_funding_tx,
             }));
+        } else if verify_with_real_funding_tx {
+            builder = builder.mock_chain_actor_middleware(Box::new(UnderfundInitialFundingTx {
+                kind: underfunding.clone(),
+                funded: Arc::new(Mutex::new(true)),
+                verify_with_real_funding_tx: true,
+            }));
         }
         builder.build()
     })
@@ -12138,11 +12144,8 @@ async fn test_submit_signed_funding_tx() {
     // In a real scenario, the user signs the tx with their wallet.
     // In this mock, we just add a placeholder witness to simulate signing.
     // as_advanced_builder().build() returns TransactionView, .data() converts to packed::Transaction.
-    let signed_tx: Transaction = unsigned_tx
-        .as_advanced_builder()
-        .set_witnesses(vec![ckb_types::packed::Bytes::default()])
-        .build()
-        .data();
+    let signed_tx: Transaction =
+        mock_sign_external_funding_tx_with_witness(&unsigned_tx, [9u8; 65].pack());
 
     // Submit the signed funding tx
     let submit_message = |rpc_reply| {
@@ -12189,11 +12192,8 @@ async fn test_submit_signed_funding_tx_unblocks_acceptor_commitment_handshake() 
     let (channel_id, unsigned_tx) =
         open_external_funding_channel(&node_a, &node_b, funding_amount).await;
 
-    let signed_tx: Transaction = unsigned_tx
-        .as_advanced_builder()
-        .set_witnesses(vec![ckb_types::packed::Bytes::default()])
-        .build()
-        .data();
+    let signed_tx: Transaction =
+        mock_sign_external_funding_tx_with_witness(&unsigned_tx, [9u8; 65].pack());
 
     let submit_message = |rpc_reply| {
         NetworkActorMessage::new_command(FiberActorCommand::SubmitSignedFundingTx {
@@ -12397,11 +12397,8 @@ async fn test_submit_signed_funding_tx_duplicate() {
         open_external_funding_channel(&node_a, &node_b, funding_amount).await;
 
     // Simulate signing
-    let signed_tx: Transaction = unsigned_tx
-        .as_advanced_builder()
-        .set_witnesses(vec![ckb_types::packed::Bytes::default()])
-        .build()
-        .data();
+    let signed_tx: Transaction =
+        mock_sign_external_funding_tx_with_witness(&unsigned_tx, [9u8; 65].pack());
 
     // First submission should succeed
     let submit_message = |rpc_reply| {
@@ -13076,11 +13073,8 @@ async fn test_external_funding_signed_submission_not_aborted_by_stale_timeout() 
     let (channel_id, unsigned_tx) =
         open_external_funding_channel(&nodes[0], &nodes[1], 100_000_000_000).await;
 
-    let signed_tx: Transaction = unsigned_tx
-        .as_advanced_builder()
-        .set_witnesses(vec![ckb_types::packed::Bytes::default()])
-        .build()
-        .data();
+    let signed_tx: Transaction =
+        mock_sign_external_funding_tx_with_witness(&unsigned_tx, [9u8; 65].pack());
 
     let submit_message = |rpc_reply| {
         NetworkActorMessage::new_command(FiberActorCommand::SubmitSignedFundingTx {
@@ -13429,7 +13423,10 @@ async fn test_external_funding_acceptor_not_locked_by_peer_tx_update_v2() {
                     acceptor.pubkey,
                     FiberMessage::tx_update(TxUpdate {
                         channel_id,
-                        tx: open_res.unsigned_funding_tx,
+                        tx: mock_sign_external_funding_tx_with_witness(
+                            &open_res.unsigned_funding_tx,
+                            [9u8; 65].pack(),
+                        ),
                     }),
                 )),
             ))
@@ -13991,7 +13988,7 @@ async fn test_external_funding_replays_lost_tx_signatures_after_acceptor_restart
     let [mut node_a, mut node_b] = new_2_nodes_with_auto_accept().await;
     let (channel_id, unsigned) =
         open_external_funding_channel(&node_a, &node_b, 100_000_000_000).await;
-    let signed = mock_sign_external_funding_tx(&unsigned);
+    let signed = mock_sign_external_funding_tx_with_witness(&unsigned, [9u8; 65].pack());
     node_a
         .hold_next_fiber_messages(
             node_b.pubkey,
@@ -14066,11 +14063,7 @@ async fn test_external_funding_acceptor_restart_after_signed_submit_resumes_hand
     let [mut node_a, mut node_b] = new_2_nodes_with_auto_accept().await;
     let (channel_id, unsigned_tx) =
         open_external_funding_channel(&node_a, &node_b, 100_000_000_000).await;
-    let signed_tx = unsigned_tx
-        .as_advanced_builder()
-        .set_witnesses(vec![ckb_types::packed::Bytes::default()])
-        .build()
-        .data();
+    let signed_tx = mock_sign_external_funding_tx_with_witness(&unsigned_tx, [9u8; 65].pack());
 
     let submit_message = |rpc_reply| {
         NetworkActorMessage::new_command(FiberActorCommand::SubmitSignedFundingTx {
@@ -14143,11 +14136,7 @@ async fn test_reproduce_acceptor_restart_race_in_external_funding() {
     let [mut node_a, mut node_b] = new_2_nodes_with_auto_accept().await;
     let (channel_id, unsigned_tx) =
         open_external_funding_channel(&node_a, &node_b, 100_000_000_000).await;
-    let signed_tx = unsigned_tx
-        .as_advanced_builder()
-        .set_witnesses(vec![ckb_types::packed::Bytes::default()])
-        .build()
-        .data();
+    let signed_tx = mock_sign_external_funding_tx_with_witness(&unsigned_tx, [9u8; 65].pack());
 
     let submit_message = |rpc_reply| {
         NetworkActorMessage::new_command(FiberActorCommand::SubmitSignedFundingTx {
@@ -14233,11 +14222,7 @@ async fn test_external_funding_state_cleared_after_terminal_path() {
     let [mut node_a, mut node_b] = new_2_nodes_with_auto_accept().await;
     let (channel_id, unsigned_tx) =
         open_external_funding_channel(&node_a, &node_b, 100_000_000_000).await;
-    let signed_tx = unsigned_tx
-        .as_advanced_builder()
-        .set_witnesses(vec![ckb_types::packed::Bytes::default()])
-        .build()
-        .data();
+    let signed_tx = mock_sign_external_funding_tx_with_witness(&unsigned_tx, [9u8; 65].pack());
 
     let submit_message = |rpc_reply| {
         NetworkActorMessage::new_command(FiberActorCommand::SubmitSignedFundingTx {

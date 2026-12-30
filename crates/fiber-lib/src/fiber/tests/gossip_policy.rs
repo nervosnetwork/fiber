@@ -435,3 +435,217 @@ fn test_channel_update_limiter_distinguishes_peer_and_global_capacity_limits() {
     );
     assert_eq!(limiter.tracked_keys(), 3);
 }
+
+#[test]
+fn test_channel_update_limiter_evicts_non_exhausted_peer_entries_for_many_distinct_channels() {
+    let peer = gen_rand_fiber_public_key();
+    let mut limiter = ChannelUpdateLimiter::new(ChannelUpdateRateLimitConfig::default());
+
+    // 1,001 distinct channels = 2,002 directional ChannelUpdates (> 2,000 per-peer cap)
+    // within the same 60s window must all be allowed without false rate-limiting.
+    for i in 0..1_001u64 {
+        let outpoint = gen_rand_channel_outpoint();
+        let node1_key = ChannelUpdateLimiterKey::new(peer, outpoint.clone(), true);
+        let node2_key = ChannelUpdateLimiterKey::new(peer, outpoint, false);
+        assert_eq!(
+            limiter.try_acquire_decision(&node1_key, 1_000 + i),
+            ChannelUpdateLimitDecision::Allowed
+        );
+        assert_eq!(
+            limiter.try_acquire_decision(&node2_key, 1_000 + i),
+            ChannelUpdateLimitDecision::Allowed
+        );
+    }
+
+    assert_eq!(limiter.tracked_keys(), 2_000);
+}
+
+#[test]
+fn test_channel_update_limiter_preserves_exhausted_bucket_during_peer_eviction() {
+    let peer = gen_rand_fiber_public_key();
+    let mut limiter = ChannelUpdateLimiter::with_limits(
+        ChannelUpdateRateLimitConfig {
+            interval_ms: 60_000,
+            burst: 2,
+        },
+        10,
+        3,
+    );
+
+    let spammed = ChannelUpdateLimiterKey::new(peer, gen_rand_channel_outpoint(), true);
+    assert_eq!(
+        limiter.try_acquire_decision(&spammed, 1),
+        ChannelUpdateLimitDecision::Allowed
+    );
+    assert_eq!(
+        limiter.try_acquire_decision(&spammed, 2),
+        ChannelUpdateLimitDecision::Allowed
+    );
+    assert_eq!(
+        limiter.try_acquire_decision(&spammed, 3),
+        ChannelUpdateLimitDecision::PeerRateLimited
+    );
+
+    // Relaying many distinct single-hit channels must evict earlier non-exhausted decoys,
+    // never the exhausted spammed bucket.
+    for i in 0..5u64 {
+        let decoy = ChannelUpdateLimiterKey::new(peer, gen_rand_channel_outpoint(), true);
+        assert_eq!(
+            limiter.try_acquire_decision(&decoy, 10 + i),
+            ChannelUpdateLimitDecision::Allowed
+        );
+    }
+    assert_eq!(limiter.tracked_keys(), 3);
+    assert_eq!(
+        limiter.try_acquire_decision(&spammed, 20),
+        ChannelUpdateLimitDecision::PeerRateLimited
+    );
+
+    // Exhausting all remaining per-peer slots prevents further eviction and rate-limits new keys.
+    let exhausted2 = ChannelUpdateLimiterKey::new(peer, gen_rand_channel_outpoint(), true);
+    let exhausted3 = ChannelUpdateLimiterKey::new(peer, gen_rand_channel_outpoint(), true);
+    for (ts, key) in [
+        (30, &exhausted2),
+        (31, &exhausted2),
+        (32, &exhausted3),
+        (33, &exhausted3),
+    ] {
+        assert_eq!(
+            limiter.try_acquire_decision(key, ts),
+            ChannelUpdateLimitDecision::Allowed
+        );
+    }
+    let overflow = ChannelUpdateLimiterKey::new(peer, gen_rand_channel_outpoint(), true);
+    assert_eq!(
+        limiter.try_acquire_decision(&overflow, 34),
+        ChannelUpdateLimitDecision::PeerRateLimited
+    );
+}
+
+#[test]
+fn test_channel_update_limiter_peer_eviction_does_not_evict_other_peer() {
+    let peer1 = gen_rand_fiber_public_key();
+    let peer2 = gen_rand_fiber_public_key();
+    let mut limiter = ChannelUpdateLimiter::with_limits(
+        ChannelUpdateRateLimitConfig {
+            interval_ms: 60_000,
+            burst: 2,
+        },
+        4,
+        2,
+    );
+
+    let peer2_key = ChannelUpdateLimiterKey::new(peer2, gen_rand_channel_outpoint(), true);
+    assert_eq!(
+        limiter.try_acquire_decision(&peer2_key, 1),
+        ChannelUpdateLimitDecision::Allowed
+    );
+
+    let peer1_key1 = ChannelUpdateLimiterKey::new(peer1, gen_rand_channel_outpoint(), true);
+    let peer1_key2 = ChannelUpdateLimiterKey::new(peer1, gen_rand_channel_outpoint(), true);
+    for (ts, key) in [
+        (2, &peer1_key1),
+        (3, &peer1_key1),
+        (4, &peer1_key2),
+        (5, &peer1_key2),
+    ] {
+        assert_eq!(
+            limiter.try_acquire_decision(key, ts),
+            ChannelUpdateLimitDecision::Allowed
+        );
+    }
+
+    // Peer 1's own slots are all exhausted; it must NOT evict peer 2's non-exhausted key.
+    let peer1_key3 = ChannelUpdateLimiterKey::new(peer1, gen_rand_channel_outpoint(), true);
+    assert_eq!(
+        limiter.try_acquire_decision(&peer1_key3, 6),
+        ChannelUpdateLimitDecision::PeerRateLimited
+    );
+    assert_eq!(
+        limiter.try_acquire_decision(&peer2_key, 7),
+        ChannelUpdateLimitDecision::Allowed
+    );
+    assert_eq!(
+        limiter.try_acquire_decision(&peer2_key, 8),
+        ChannelUpdateLimitDecision::PeerRateLimited
+    );
+}
+
+#[test]
+fn test_channel_update_limiter_evicts_higher_available_before_older_hot_key() {
+    let peer = gen_rand_fiber_public_key();
+    let mut limiter = ChannelUpdateLimiter::with_limits(
+        ChannelUpdateRateLimitConfig {
+            interval_ms: 60_000,
+            burst: 3,
+        },
+        10,
+        2,
+    );
+
+    let hot_key = ChannelUpdateLimiterKey::new(peer, gen_rand_channel_outpoint(), true);
+    let cold_key = ChannelUpdateLimiterKey::new(peer, gen_rand_channel_outpoint(), true);
+    let third_key = ChannelUpdateLimiterKey::new(peer, gen_rand_channel_outpoint(), true);
+
+    // hot_key: available=1, last_used_ms=2 (older, hotter)
+    assert_eq!(
+        limiter.try_acquire_decision(&hot_key, 1),
+        ChannelUpdateLimitDecision::Allowed
+    );
+    assert_eq!(
+        limiter.try_acquire_decision(&hot_key, 2),
+        ChannelUpdateLimitDecision::Allowed
+    );
+    // cold_key: available=2, last_used_ms=3 (newer, colder)
+    assert_eq!(
+        limiter.try_acquire_decision(&cold_key, 3),
+        ChannelUpdateLimitDecision::Allowed
+    );
+
+    // Inserting third_key must evict cold_key (higher available), preserving hot_key.
+    assert_eq!(
+        limiter.try_acquire_decision(&third_key, 4),
+        ChannelUpdateLimitDecision::Allowed
+    );
+    assert_eq!(
+        limiter.try_acquire_decision(&hot_key, 5),
+        ChannelUpdateLimitDecision::Allowed
+    );
+    assert_eq!(
+        limiter.try_acquire_decision(&hot_key, 6),
+        ChannelUpdateLimitDecision::PeerRateLimited
+    );
+}
+
+#[test]
+fn test_channel_update_limiter_global_eviction_prevents_new_peer_starvation() {
+    let peer1 = gen_rand_fiber_public_key();
+    let peer2 = gen_rand_fiber_public_key();
+    let peer3 = gen_rand_fiber_public_key();
+    let mut limiter = ChannelUpdateLimiter::with_limits(
+        ChannelUpdateRateLimitConfig {
+            interval_ms: 60_000,
+            burst: 2,
+        },
+        4,
+        2,
+    );
+
+    // peer1 and peer2 saturate the global table (4/4) with single-hit (non-exhausted) entries.
+    for (ts, peer) in [(1, peer1), (2, peer1), (3, peer2), (4, peer2)] {
+        let key = ChannelUpdateLimiterKey::new(peer, gen_rand_channel_outpoint(), true);
+        assert_eq!(
+            limiter.try_acquire_decision(&key, ts),
+            ChannelUpdateLimitDecision::Allowed
+        );
+    }
+    assert_eq!(limiter.tracked_keys(), 4);
+
+    // A new peer (peer3) must not be starved with GlobalCapacityExceeded.
+    let peer3_key = ChannelUpdateLimiterKey::new(peer3, gen_rand_channel_outpoint(), true);
+    assert_eq!(
+        limiter.try_acquire_decision(&peer3_key, 5),
+        ChannelUpdateLimitDecision::Allowed
+    );
+    assert_eq!(limiter.tracked_keys(), 4);
+}

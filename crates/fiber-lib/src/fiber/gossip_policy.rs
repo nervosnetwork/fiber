@@ -3,7 +3,8 @@
 use ckb_types::packed::OutPoint;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
 use tracing::warn;
 
 use crate::fiber::Pubkey;
@@ -338,15 +339,12 @@ impl GossipBanTracker {
         false
     }
 
-    pub(crate) fn is_banned(&mut self, peer: &Pubkey, now_ms: u64) -> bool {
-        if self.config.is_disabled() {
-            return false;
-        }
-        self.maybe_expire(peer, now_ms);
-        self.peers
-            .get(peer)
-            .and_then(|entry| entry.banned_until_ms)
-            .is_some_and(|until_ms| now_ms < until_ms)
+    pub(crate) fn is_banned(&self, peer: &Pubkey, now_ms: u64) -> bool {
+        !self.config.is_disabled()
+            && self
+                .peers
+                .get(peer)
+                .is_some_and(|entry| entry.is_currently_banned(now_ms))
     }
 
     pub(crate) fn score(&mut self, peer: &Pubkey, now_ms: u64) -> u32 {
@@ -542,10 +540,67 @@ pub enum ChannelUpdateLimitDecision {
     GlobalCapacityExceeded,
 }
 
+type ChannelDirectionKey = (OutPoint, bool);
+type EvictionOrderKey = (Reverse<u32>, u64, u64);
+
 #[derive(Clone, Debug)]
 struct ChannelUpdateLimiterEntry {
     bucket: DiscreteTokenBucket,
     last_used_ms: u64,
+    seq: u64,
+}
+
+impl ChannelUpdateLimiterEntry {
+    fn eviction_key(&self) -> EvictionOrderKey {
+        (Reverse(self.bucket.available), self.last_used_ms, self.seq)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PeerBucketTable {
+    entries: HashMap<ChannelDirectionKey, ChannelUpdateLimiterEntry>,
+    // Tracks only non-exhausted entries (`bucket.available > 0`), ordered by highest
+    // remaining tokens first, then oldest `last_used_ms`, then insertion `seq`.
+    evictable: BTreeMap<EvictionOrderKey, ChannelDirectionKey>,
+    last_pruned_window: u64,
+}
+
+impl PeerBucketTable {
+    fn new(window: u64) -> Self {
+        Self {
+            entries: HashMap::new(),
+            evictable: BTreeMap::new(),
+            last_pruned_window: window,
+        }
+    }
+
+    fn prune_idle_entries(&mut self, now_ms: u64, window: u64) -> usize {
+        if window <= self.last_pruned_window {
+            return 0;
+        }
+        self.last_pruned_window = window;
+        let before = self.entries.len();
+        self.evictable.clear();
+        self.entries.retain(|dir_key, entry| {
+            entry.bucket.refill(now_ms);
+            if entry.bucket.is_full() {
+                return false;
+            }
+            if entry.bucket.available > 0 {
+                self.evictable.insert(entry.eviction_key(), dir_key.clone());
+            }
+            true
+        });
+        before - self.entries.len()
+    }
+
+    fn evict_least_active(&mut self) -> bool {
+        let Some((_, dir_key)) = self.evictable.pop_first() else {
+            return false;
+        };
+        self.entries.remove(&dir_key);
+        true
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -553,8 +608,9 @@ pub(crate) struct ChannelUpdateLimiter {
     config: ChannelUpdateRateLimitConfig,
     max_entries: usize,
     max_entries_per_peer: usize,
-    buckets: HashMap<ChannelUpdateLimiterKey, ChannelUpdateLimiterEntry>,
-    peer_entry_counts: HashMap<Pubkey, usize>,
+    peers: HashMap<Pubkey, PeerBucketTable>,
+    total_entries: usize,
+    next_seq: u64,
 }
 
 impl ChannelUpdateLimiter {
@@ -583,8 +639,9 @@ impl ChannelUpdateLimiter {
             config,
             max_entries,
             max_entries_per_peer: max_entries_per_peer.max(1).min(max_entries),
-            buckets: HashMap::new(),
-            peer_entry_counts: HashMap::new(),
+            peers: HashMap::new(),
+            total_entries: 0,
+            next_seq: 0,
         }
     }
 
@@ -604,20 +661,39 @@ impl ChannelUpdateLimiter {
             return ChannelUpdateLimitDecision::Allowed;
         }
 
-        if let Some(entry) = self.buckets.get_mut(key) {
-            entry.last_used_ms = now_ms;
-            return if entry.bucket.try_consume(now_ms) {
-                ChannelUpdateLimitDecision::Allowed
-            } else {
-                ChannelUpdateLimitDecision::PeerRateLimited
-            };
+        let dir_key = (key.channel_outpoint.clone(), key.is_node1);
+        if let Some(table) = self.peers.get_mut(&key.peer) {
+            if let Some(entry) = table.entries.get_mut(&dir_key) {
+                if entry.bucket.available > 0 {
+                    table.evictable.remove(&entry.eviction_key());
+                }
+                entry.last_used_ms = now_ms;
+                let allowed = entry.bucket.try_consume(now_ms);
+                if entry.bucket.available > 0 {
+                    table.evictable.insert(entry.eviction_key(), dir_key);
+                }
+                return if allowed {
+                    ChannelUpdateLimitDecision::Allowed
+                } else {
+                    ChannelUpdateLimitDecision::PeerRateLimited
+                };
+            }
         }
 
-        let peer_count = self.peer_entry_counts.get(&key.peer).copied().unwrap_or(0);
-        if peer_count >= self.max_entries_per_peer {
-            self.prune_idle_entries(now_ms);
-            let peer_count = self.peer_entry_counts.get(&key.peer).copied().unwrap_or(0);
-            if peer_count >= self.max_entries_per_peer {
+        let window = now_ms / self.config.interval_ms;
+
+        if self
+            .peers
+            .get(&key.peer)
+            .is_some_and(|table| table.entries.len() >= self.max_entries_per_peer)
+        {
+            self.prune_peer_idle_entries(&key.peer, now_ms, window);
+            if self
+                .peers
+                .get(&key.peer)
+                .is_some_and(|table| table.entries.len() >= self.max_entries_per_peer)
+                && !self.evict_least_active_peer_entry(&key.peer)
+            {
                 warn!(
                     peer = format!("{:?}", key.peer),
                     max_entries_per_peer = self.max_entries_per_peer,
@@ -627,25 +703,36 @@ impl ChannelUpdateLimiter {
             }
         }
 
-        if self.buckets.len() >= self.max_entries {
-            self.prune_idle_entries(now_ms);
+        if self.total_entries >= self.max_entries {
+            self.prune_all_idle_entries(now_ms, window);
+            if self.total_entries >= self.max_entries && !self.evict_least_active_global_entry() {
+                warn!(
+                    max_entries = self.max_entries,
+                    "Rejecting channel update rate-limit key due to global capacity limit"
+                );
+                return ChannelUpdateLimitDecision::GlobalCapacityExceeded;
+            }
         }
 
-        if self.buckets.len() >= self.max_entries {
-            warn!(
-                max_entries = self.max_entries,
-                "Rejecting channel update rate-limit key due to global capacity limit"
-            );
-            return ChannelUpdateLimitDecision::GlobalCapacityExceeded;
-        }
-
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
         let mut entry = ChannelUpdateLimiterEntry {
             bucket: DiscreteTokenBucket::new(self.config.interval_ms, self.config.burst),
             last_used_ms: now_ms,
+            seq,
         };
         let allowed = entry.bucket.try_consume(now_ms);
-        self.buckets.insert(key.clone(), entry);
-        *self.peer_entry_counts.entry(key.peer).or_insert(0) += 1;
+        let table = self
+            .peers
+            .entry(key.peer)
+            .or_insert_with(|| PeerBucketTable::new(window));
+        if entry.bucket.available > 0 {
+            table
+                .evictable
+                .insert(entry.eviction_key(), dir_key.clone());
+        }
+        table.entries.insert(dir_key, entry);
+        self.total_entries += 1;
         if allowed {
             ChannelUpdateLimitDecision::Allowed
         } else {
@@ -653,21 +740,56 @@ impl ChannelUpdateLimiter {
         }
     }
 
-    fn prune_idle_entries(&mut self, now_ms: u64) {
-        let peer_entry_counts = &mut self.peer_entry_counts;
-        self.buckets.retain(|key, entry| {
-            entry.bucket.refill(now_ms);
-            let keep = !entry.bucket.is_full();
-            if !keep {
-                if let Some(count) = peer_entry_counts.get_mut(&key.peer) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        peer_entry_counts.remove(&key.peer);
-                    }
-                }
-            }
-            keep
+    fn prune_peer_idle_entries(&mut self, peer: &Pubkey, now_ms: u64, window: u64) {
+        let Some(table) = self.peers.get_mut(peer) else {
+            return;
+        };
+        let removed = table.prune_idle_entries(now_ms, window);
+        self.total_entries = self.total_entries.saturating_sub(removed);
+        if table.entries.is_empty() {
+            self.peers.remove(peer);
+        }
+    }
+
+    fn prune_all_idle_entries(&mut self, now_ms: u64, window: u64) {
+        let total_entries = &mut self.total_entries;
+        self.peers.retain(|_, table| {
+            let removed = table.prune_idle_entries(now_ms, window);
+            *total_entries = total_entries.saturating_sub(removed);
+            !table.entries.is_empty()
         });
+    }
+
+    // Evict a single non-exhausted entry for `peer` so honest peers relaying updates
+    // across more distinct channels than `max_entries_per_peer` are not falsely rate-limited,
+    // while exhausted buckets (`available == 0`) remain pinned to enforce per-key limits.
+    fn evict_least_active_peer_entry(&mut self, peer: &Pubkey) -> bool {
+        let Some(table) = self.peers.get_mut(peer) else {
+            return false;
+        };
+        if !table.evict_least_active() {
+            return false;
+        }
+        self.total_entries = self.total_entries.saturating_sub(1);
+        if table.entries.is_empty() {
+            self.peers.remove(peer);
+        }
+        true
+    }
+
+    // When global capacity is full, evict a non-exhausted entry from the peer holding
+    // the most entries so saturated peers cannot starve light/new peers.
+    fn evict_least_active_global_entry(&mut self) -> bool {
+        let Some(victim_peer) = self
+            .peers
+            .iter()
+            .filter(|(_, table)| !table.evictable.is_empty())
+            .min_by_key(|(peer, table)| (Reverse(table.entries.len()), **peer))
+            .map(|(peer, _)| *peer)
+        else {
+            return false;
+        };
+        self.evict_least_active_peer_entry(&victim_peer)
     }
 }
 
@@ -718,7 +840,7 @@ impl GossipPolicyState {
         self.ban_tracker.record_violation(peer, violation, now_ms)
     }
 
-    pub(crate) fn is_banned(&mut self, peer: &Pubkey, now_ms: u64) -> bool {
+    pub(crate) fn is_banned(&self, peer: &Pubkey, now_ms: u64) -> bool {
         self.ban_tracker.is_banned(peer, now_ms)
     }
 
