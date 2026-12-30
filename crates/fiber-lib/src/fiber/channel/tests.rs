@@ -969,3 +969,428 @@ fn test_udt_reserve_exposure_with_long_shutdown_script() {
     );
     assert_eq!(exposure(99), 42 * CKB_SHANNONS);
 }
+
+#[tokio::test]
+async fn test_check_normal_forward_tlc_enforces_inbound_commitment_delay_floor() {
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let (network, task) = Actor::spawn(None, PaymentNoticeCounter, ()).await.unwrap();
+
+    let mut inbound =
+        channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+    inbound.id = Hash256::from([0x11; 32]);
+    inbound.state = ChannelState::ChannelReady;
+    inbound.commitment_delay_epoch = EpochNumberWithFraction::new(10, 0, 1).full_value();
+    let inbound_delay = tlc_expiry_delay(&EpochNumberWithFraction::new(10, 0, 1));
+
+    let mut outbound =
+        channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+    outbound.id = Hash256::from([0x22; 32]);
+    outbound.state = ChannelState::ChannelReady;
+    outbound.local_tlc_info.tlc_expiry_delta = 1_000;
+    assert!(
+        inbound_delay > outbound.local_tlc_info.tlc_expiry_delta,
+        "test requires inbound_delay ({inbound_delay}) > outbound tlc_expiry_delta"
+    );
+
+    let payment_hash = Hash256::from([0x33; 32]);
+    let outbound_expiry = 1_000_000u64;
+    let inbound_tlc_id = 7u64;
+    inbound.tlc_state.received_tlcs.tlcs.push(TlcInfo {
+        status: TlcStatus::Inbound(InboundTlcStatus::Committed),
+        tlc_id: TLCId::Received(inbound_tlc_id),
+        amount: 100,
+        payment_hash,
+        total_amount: None,
+        payment_secret: None,
+        attempt_id: None,
+        expiry: outbound_expiry + outbound.local_tlc_info.tlc_expiry_delta + 1,
+        hash_algorithm: HashAlgorithm::CkbHash,
+        onion_packet: None,
+        shared_secret: [0; 32],
+        is_trampoline_hop: false,
+        created_at: fiber_types::CommitmentNumbers {
+            local: 0,
+            remote: 0,
+        },
+        removed_reason: None,
+        forwarding_tlc: None,
+        removed_confirmed_at: None,
+        upstream_tlc_key: None,
+        applied_flags: AppliedFlags::empty(),
+    });
+    store.insert_channel_actor_state_for_test(inbound.clone());
+
+    let actor = ChannelActor::new(
+        outbound.local_pubkey,
+        outbound.remote_pubkey,
+        network.clone(),
+        store.clone(),
+        None,
+    );
+    let command = AddTlcCommand {
+        upstream_tlc_key: None,
+        amount: 100,
+        payment_hash,
+        attempt_id: None,
+        expiry: outbound_expiry,
+        hash_algorithm: HashAlgorithm::CkbHash,
+        onion_packet: None,
+        shared_secret: [0; 32],
+        is_trampoline_hop: false,
+        previous_tlc: Some(PrevTlcInfo {
+            prev_channel_id: inbound.id,
+            prev_tlc_id: inbound_tlc_id,
+            forwarding_fee: 0,
+            shared_secret: Some([0; 32]),
+        }),
+    };
+
+    let err = actor
+        .check_normal_forward_tlc_consistent(&command, &outbound)
+        .expect_err("must reject forward whose expiry gap is below inbound commitment_delay_epoch");
+    assert!(
+        matches!(err, ProcessingChannelError::IncorrectTlcExpiry),
+        "expected IncorrectTlcExpiry, got {err:?}"
+    );
+
+    // Raising inbound expiry to meet `inbound_delay` must succeed.
+    inbound.tlc_state.received_tlcs.tlcs[0].expiry = outbound_expiry + inbound_delay;
+    store.insert_channel_actor_state_for_test(inbound);
+    actor
+        .check_normal_forward_tlc_consistent(&command, &outbound)
+        .expect("expiry gap meeting inbound commitment_delay_epoch must succeed");
+
+    network.stop(None);
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn test_apply_retryable_tlc_operations_persists_popped_failed_add_before_notifying_upstream()
+{
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let (network, task) = Actor::spawn(None, PaymentNoticeCounter, ()).await.unwrap();
+    let (myself, channel_task) = Actor::spawn(None, NoticeChannelMailbox, ()).await.unwrap();
+
+    let mut state =
+        channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+    state.id = Hash256::from([0x44; 32]);
+    state.state = ChannelState::ChannelReady;
+    state.funding_tx = Some(ckb_types::packed::Transaction::default());
+    state.to_local_amount = 10; // smaller than command.amount so add_tlc_update fails
+
+    let command = AddTlcCommand {
+        upstream_tlc_key: None,
+        amount: 10_000,
+        payment_hash: Hash256::from([0x45; 32]),
+        attempt_id: None,
+        expiry: 1_000_000,
+        hash_algorithm: HashAlgorithm::CkbHash,
+        onion_packet: None,
+        shared_secret: [0; 32],
+        is_trampoline_hop: false,
+        previous_tlc: Some(PrevTlcInfo {
+            prev_channel_id: Hash256::from([0x46; 32]),
+            prev_tlc_id: 1,
+            forwarding_fee: 0,
+            shared_secret: Some([0; 32]),
+        }),
+    };
+    state
+        .retryable_tlc_operations
+        .push_back(RetryableTlcOperation::AddTlc(command));
+    store.insert_channel_actor_state_for_test(state.clone());
+
+    let actor = ChannelActor::new(
+        state.local_pubkey,
+        state.remote_pubkey,
+        network.clone(),
+        store.clone(),
+        None,
+    );
+    actor
+        .apply_retryable_tlc_operations(&myself, &mut state, false)
+        .await;
+
+    let persisted = store
+        .get_channel_actor_state(&state.id)
+        .expect("persisted channel state");
+    assert!(
+        persisted.retryable_tlc_operations.is_empty(),
+        "failed queued AddTlc must be persisted as popped before notifying upstream"
+    );
+
+    myself.stop(None);
+    network.stop(None);
+    let _ = channel_task.await;
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn test_handle_forward_tlc_result_avoids_full_store_scan_over_closed_channels() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    #[derive(Clone)]
+    struct CountingStore {
+        inner: crate::store::Store,
+        full_scans: Arc<AtomicUsize>,
+        actor_reads: Arc<AtomicUsize>,
+    }
+
+    impl ChannelActorStateStore for CountingStore {
+        fn trampoline_payment_session_for_tlc(
+            &self,
+            payment_hash: Hash256,
+            channel_id: Hash256,
+            tlc_id: u64,
+        ) -> Option<crate::fiber_types::PaymentSessionKey> {
+            self.inner
+                .trampoline_payment_session_for_tlc(payment_hash, channel_id, tlc_id)
+        }
+        fn get_ordinary_trampoline_context(
+            &self,
+            payment_hash: Hash256,
+        ) -> Option<fiber_types::TrampolineContext> {
+            self.inner.get_ordinary_trampoline_context(payment_hash)
+        }
+        fn get_channel_actor_state(&self, id: &Hash256) -> Option<ChannelActorState> {
+            self.actor_reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.get_channel_actor_state(id)
+        }
+        fn insert_channel_actor_state(&self, state: ChannelActorState) {
+            self.inner.insert_channel_actor_state(state)
+        }
+        fn move_channel_actor_state(&self, old_id: &Hash256, state: ChannelActorState) {
+            self.inner.move_channel_actor_state(old_id, state)
+        }
+        fn delete_channel_actor_state(&self, id: &Hash256) {
+            self.inner.delete_channel_actor_state(id)
+        }
+        fn get_channel_ids_by_pubkey(&self, pubkey: &Pubkey) -> Vec<Hash256> {
+            self.inner.get_channel_ids_by_pubkey(pubkey)
+        }
+        fn get_channel_ids_by_payment_hash(&self, payment_hash: &Hash256) -> Vec<Hash256> {
+            self.inner.get_channel_ids_by_payment_hash(payment_hash)
+        }
+        fn get_channel_states(
+            &self,
+            pubkey: Option<Pubkey>,
+        ) -> Vec<(Pubkey, Hash256, ChannelState)> {
+            if pubkey.is_none() {
+                self.full_scans.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.get_channel_states(pubkey)
+        }
+        fn get_channel_state_by_outpoint(&self, id: &OutPoint) -> Option<ChannelActorState> {
+            self.inner.get_channel_state_by_outpoint(id)
+        }
+        fn get_all_channel_states(&self) -> Vec<ChannelActorState> {
+            self.inner.get_all_channel_states()
+        }
+        fn insert_payment_custom_records(
+            &self,
+            payment_hash: &Hash256,
+            custom_records: PaymentCustomRecords,
+        ) {
+            self.inner
+                .insert_payment_custom_records(payment_hash, custom_records)
+        }
+        fn get_payment_custom_records(
+            &self,
+            payment_hash: &Hash256,
+        ) -> Option<PaymentCustomRecords> {
+            self.inner.get_payment_custom_records(payment_hash)
+        }
+        fn insert_payment_hold_tlc(&self, payment_hash: Hash256, hold_tlc: HoldTlc) {
+            self.inner.insert_payment_hold_tlc(payment_hash, hold_tlc)
+        }
+        fn remove_payment_hold_tlc(
+            &self,
+            payment_hash: &Hash256,
+            channel_id: &Hash256,
+            tlc_id: u64,
+        ) {
+            self.inner
+                .remove_payment_hold_tlc(payment_hash, channel_id, tlc_id)
+        }
+        fn get_payment_hold_tlcs(&self, payment_hash: Hash256) -> Vec<HoldTlc> {
+            self.inner.get_payment_hold_tlcs(payment_hash)
+        }
+        fn get_node_hold_tlcs(&self) -> HashMap<Hash256, Vec<HoldTlc>> {
+            self.inner.get_node_hold_tlcs()
+        }
+        fn get_onchain_tlc_settlement(
+            &self,
+            channel_id: &Hash256,
+            tlc_id: TLCId,
+            payment_hash: &Hash256,
+        ) -> Option<OnChainTlcSettlement> {
+            self.inner
+                .get_onchain_tlc_settlement(channel_id, tlc_id, payment_hash)
+        }
+        fn store_shutdown_settlement_record(
+            &self,
+            channel_id: &Hash256,
+            record: &ShutdownSettlementRecord,
+        ) {
+            self.inner
+                .store_shutdown_settlement_record(channel_id, record)
+        }
+        fn get_shutdown_settlement_record(
+            &self,
+            channel_id: &Hash256,
+        ) -> Option<ShutdownSettlementRecord> {
+            self.inner.get_shutdown_settlement_record(channel_id)
+        }
+        fn delete_shutdown_settlement_record(&self, channel_id: &Hash256) {
+            self.inner.delete_shutdown_settlement_record(channel_id)
+        }
+    }
+
+    impl InvoiceStore for CountingStore {
+        fn get_invoice(&self, id: &Hash256) -> Option<crate::invoice::CkbInvoice> {
+            self.inner.get_invoice(id)
+        }
+        fn get_invoices_with_limit(
+            &self,
+            limit: usize,
+            after: Option<Hash256>,
+        ) -> Result<
+            Vec<(crate::invoice::CkbInvoice, crate::invoice::CkbInvoiceStatus)>,
+            crate::invoice::InvoiceError,
+        > {
+            self.inner.get_invoices_with_limit(limit, after)
+        }
+        fn insert_invoice(
+            &self,
+            invoice: crate::invoice::CkbInvoice,
+            preimage: Option<Hash256>,
+        ) -> Result<(), crate::invoice::InvoiceError> {
+            self.inner.insert_invoice(invoice, preimage)
+        }
+        fn update_invoice_status(
+            &self,
+            id: &Hash256,
+            status: crate::invoice::CkbInvoiceStatus,
+        ) -> Result<(), crate::invoice::InvoiceError> {
+            self.inner.update_invoice_status(id, status)
+        }
+        fn get_invoice_status(&self, id: &Hash256) -> Option<crate::invoice::CkbInvoiceStatus> {
+            self.inner.get_invoice_status(id)
+        }
+    }
+
+    impl PreimageStore for CountingStore {
+        fn insert_preimage(&self, payment_hash: Hash256, preimage: Hash256) {
+            self.inner.insert_preimage(payment_hash, preimage)
+        }
+        fn remove_preimage(&self, payment_hash: &Hash256) {
+            self.inner.remove_preimage(payment_hash)
+        }
+        fn get_preimage(&self, payment_hash: &Hash256) -> Option<Hash256> {
+            self.inner.get_preimage(payment_hash)
+        }
+    }
+
+    let (raw_store, _dir) = crate::tests::test_utils::generate_store();
+    let (network, task) = Actor::spawn(None, PaymentNoticeCounter, ()).await.unwrap();
+    let (myself, channel_task) = Actor::spawn(None, NoticeChannelMailbox, ()).await.unwrap();
+
+    // Populate 20 closed historical channels.
+    for i in 1u8..=20 {
+        let mut closed =
+            channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+        closed.id = Hash256::from([i; 32]);
+        closed.state = ChannelState::Closed(CloseFlags::COOPERATIVE);
+        raw_store.insert_channel_actor_state_for_test(closed);
+    }
+
+    let payment_hash = Hash256::from([0x99; 32]);
+    let mut upstream =
+        channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+    upstream.id = Hash256::from([0x88; 32]);
+    upstream.state = ChannelState::ChannelReady;
+    upstream
+        .waiting_forward_tlc_tasks
+        .insert(TLCId::Received(5), [0x11; 32]);
+
+    // Also insert one downstream channel with a queued AddTlc for this payment_hash.
+    let mut downstream =
+        channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+    downstream.id = Hash256::from([0x77; 32]);
+    downstream.state = ChannelState::ChannelReady;
+    downstream
+        .retryable_tlc_operations
+        .push_back(RetryableTlcOperation::AddTlc(AddTlcCommand {
+            upstream_tlc_key: None,
+            amount: 100,
+            payment_hash,
+            attempt_id: None,
+            expiry: 1_000_000,
+            hash_algorithm: HashAlgorithm::CkbHash,
+            onion_packet: None,
+            shared_secret: [0; 32],
+            is_trampoline_hop: false,
+            previous_tlc: Some(PrevTlcInfo {
+                prev_channel_id: upstream.id,
+                prev_tlc_id: 5,
+                forwarding_fee: 0,
+                shared_secret: Some([0; 32]),
+            }),
+        }));
+    raw_store.insert_channel_actor_state_for_test(downstream);
+
+    let full_scans = Arc::new(AtomicUsize::new(0));
+    let actor_reads = Arc::new(AtomicUsize::new(0));
+    let counting = CountingStore {
+        inner: raw_store,
+        full_scans: Arc::clone(&full_scans),
+        actor_reads: Arc::clone(&actor_reads),
+    };
+    let actor = ChannelActor::new(
+        upstream.local_pubkey,
+        upstream.remote_pubkey,
+        network.clone(),
+        counting,
+        None,
+    );
+
+    let upstream_id = upstream.id;
+    actor.handle_forward_tlc_result(
+        &myself,
+        &mut upstream,
+        ForwardTlcResult {
+            channel_id: upstream_id,
+            tlc_id: 5,
+            payment_hash,
+            add_tlc_result: Err((
+                ProcessingChannelError::InvalidParameter("transient".to_string()),
+                TlcErr::new(TlcErrorCode::TemporaryChannelFailure),
+            )),
+        },
+    );
+
+    assert_eq!(
+        full_scans.load(Ordering::Relaxed),
+        0,
+        "handle_forward_tlc_result hot path must not call get_channel_states(None)"
+    );
+    assert!(
+        actor_reads.load(Ordering::Relaxed) <= 2,
+        "handle_forward_tlc_result must not read closed historical channels (read {})",
+        actor_reads.load(Ordering::Relaxed)
+    );
+    assert!(
+        upstream
+            .waiting_forward_tlc_tasks
+            .contains_key(&TLCId::Received(5)),
+        "queued downstream AddTlc must still be detected via payment_hash index"
+    );
+
+    myself.stop(None);
+    network.stop(None);
+    let _ = channel_task.await;
+    let _ = task.await;
+}

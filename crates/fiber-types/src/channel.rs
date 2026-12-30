@@ -2083,33 +2083,56 @@ pub struct ChannelMutableData {
     pub session: ChannelSessionV2,
 }
 
-/// Payment hashes of the TLCs and V2 remove effects a channel still records.
+/// Payment hashes of the TLCs, V2 remove effects, and open-channel queued `AddTlc` operations
+/// a channel still records.
 fn pending_payment_hashes(
+    state: &ChannelState,
     tlc_state: &TlcState,
     session: &ChannelSessionV2,
+    retryable_tlc_operations: &std::collections::VecDeque<RetryableTlcOperation>,
 ) -> std::collections::BTreeSet<Hash256> {
-    tlc_state
+    let mut hashes: std::collections::BTreeSet<Hash256> = tlc_state
         .all_tlcs()
         .chain(session.remove_effects.iter().map(|(tlc, _)| tlc))
         .map(|tlc| tlc.payment_hash)
-        .collect()
+        .collect();
+    if !state.is_closed() {
+        for operation in retryable_tlc_operations {
+            if let RetryableTlcOperation::AddTlc(command) = operation {
+                hashes.insert(command.payment_hash);
+            }
+        }
+    }
+    hashes
 }
 
 impl ChannelMutableData {
-    /// Payment hashes of the TLCs and V2 remove effects this channel still records.
+    /// Payment hashes of the TLCs, V2 remove effects, and open-channel queued `AddTlc` operations
+    /// this channel still records.
     ///
     /// A preimage is kept while any channel lists its hash here.
     pub fn pending_payment_hashes(&self) -> std::collections::BTreeSet<Hash256> {
-        pending_payment_hashes(&self.tlc_state, &self.session)
+        pending_payment_hashes(
+            &self.state,
+            &self.tlc_state,
+            &self.session,
+            &self.retryable_tlc_operations,
+        )
     }
 }
 
 impl ChannelActorData {
-    /// Payment hashes of the TLCs and V2 remove effects this channel still records.
+    /// Payment hashes of the TLCs, V2 remove effects, and open-channel queued `AddTlc` operations
+    /// this channel still records.
     ///
     /// A preimage is kept while any channel lists its hash here.
     pub fn pending_payment_hashes(&self) -> std::collections::BTreeSet<Hash256> {
-        pending_payment_hashes(&self.tlc_state, &self.session)
+        pending_payment_hashes(
+            &self.state,
+            &self.tlc_state,
+            &self.session,
+            &self.retryable_tlc_operations,
+        )
     }
 }
 
