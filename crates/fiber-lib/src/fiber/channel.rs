@@ -526,7 +526,7 @@ pub enum OfflineChannelRestoreMode {
     WatchChain,
 }
 
-enum ForwardTlcRecovery {
+pub(crate) enum ForwardTlcRecovery {
     Created { channel_id: Hash256, tlc_id: u64 },
     Queued,
 }
@@ -2264,19 +2264,12 @@ where
         // channel to fail the incoming TLC while the live downstream TLC can still be fulfilled
         // by the next hop, causing permanent relay fund loss.
         if let Some(prev_tlc_info) = command.previous_tlc {
-            if let Some(existing) = state
-                .tlc_state
-                .offered_tlcs
-                .tlcs
-                .iter()
-                .chain(state.session.remove_effects.iter().map(|(tlc, _)| tlc))
-                .find(|tlc| {
-                    tlc.forwarding_tlc
-                        == Some((prev_tlc_info.prev_channel_id, prev_tlc_info.prev_tlc_id))
-                        && tlc.payment_hash == command.payment_hash
-                })
-            {
-                return Ok(u64::from(existing.tlc_id));
+            if let Some(ForwardTlcRecovery::Created { tlc_id, .. }) = state.forwarded_tlc_recovery(
+                prev_tlc_info.prev_channel_id,
+                prev_tlc_info.prev_tlc_id,
+                command.payment_hash,
+            ) {
+                return Ok(tlc_id);
             }
         }
         let tlc_id = self.add_tlc_update(state, command)?;
@@ -2909,36 +2902,10 @@ where
             let Some(channel) = self.store.get_channel_actor_state(&channel_id) else {
                 continue;
             };
-            if let Some(tlc) = channel
-                .tlc_state
-                .offered_tlcs
-                .tlcs
-                .iter()
-                .chain(channel.session.remove_effects.iter().map(|(tlc, _)| tlc))
-                .find(|tlc| {
-                    tlc.forwarding_tlc == Some((prev_channel_id, prev_tlc_id))
-                        && tlc.payment_hash == payment_hash
-                })
-            {
-                return Some(ForwardTlcRecovery::Created {
-                    channel_id,
-                    tlc_id: u64::from(tlc.tlc_id),
-                });
-            }
-            if !channel.is_closed()
-                && channel.retryable_tlc_operations.iter().any(|operation| {
-                    matches!(
-                        operation,
-                        RetryableTlcOperation::AddTlc(command)
-                            if command.payment_hash == payment_hash
-                                && command.previous_tlc.is_some_and(|prev| {
-                                    prev.prev_channel_id == prev_channel_id
-                                        && prev.prev_tlc_id == prev_tlc_id
-                                })
-                    )
-                })
-            {
-                queued = true;
+            match channel.forwarded_tlc_recovery(prev_channel_id, prev_tlc_id, payment_hash) {
+                Some(created @ ForwardTlcRecovery::Created { .. }) => return Some(created),
+                Some(ForwardTlcRecovery::Queued) => queued = true,
+                None => {}
             }
         }
         queued.then_some(ForwardTlcRecovery::Queued)
@@ -8193,6 +8160,49 @@ impl ChannelActorState {
         self.state.is_closed()
     }
 
+    /// Returns durable downstream forwarding ownership for `(prev_channel_id, prev_tlc_id, payment_hash)`
+    /// if this channel already created the outgoing TLC (active or in V2 `remove_effects`) or has an
+    /// open-channel queued `AddTlc` for it.
+    pub(crate) fn forwarded_tlc_recovery(
+        &self,
+        prev_channel_id: Hash256,
+        prev_tlc_id: u64,
+        payment_hash: Hash256,
+    ) -> Option<ForwardTlcRecovery> {
+        if let Some(tlc) = self
+            .tlc_state
+            .offered_tlcs
+            .tlcs
+            .iter()
+            .chain(self.session.remove_effects.iter().map(|(tlc, _)| tlc))
+            .find(|tlc| {
+                tlc.forwarding_tlc == Some((prev_channel_id, prev_tlc_id))
+                    && tlc.payment_hash == payment_hash
+            })
+        {
+            return Some(ForwardTlcRecovery::Created {
+                channel_id: self.id,
+                tlc_id: u64::from(tlc.tlc_id),
+            });
+        }
+        if !self.is_closed()
+            && self.retryable_tlc_operations.iter().any(|operation| {
+                matches!(
+                    operation,
+                    RetryableTlcOperation::AddTlc(command)
+                        if command.payment_hash == payment_hash
+                            && command.previous_tlc.is_some_and(|prev| {
+                                prev.prev_channel_id == prev_channel_id
+                                    && prev.prev_tlc_id == prev_tlc_id
+                            })
+                )
+            })
+        {
+            return Some(ForwardTlcRecovery::Queued);
+        }
+        None
+    }
+
     pub(crate) fn update_state(&mut self, new_state: ChannelState) {
         if self.state != new_state {
             debug!(
@@ -11084,22 +11094,13 @@ where
 }
 
 fn channel_has_pending_payment_hash(state: &ChannelActorState, payment_hash: &Hash256) -> bool {
-    state
-        .tlc_state
-        .all_tlcs()
-        .any(|tlc| tlc.payment_hash == *payment_hash)
-        || state
-            .session
-            .remove_effects
-            .iter()
-            .any(|(tlc, _)| tlc.payment_hash == *payment_hash)
-        || (!state.is_closed()
-            && state.retryable_tlc_operations.iter().any(|op| {
-                matches!(
-                    op,
-                    RetryableTlcOperation::AddTlc(cmd) if cmd.payment_hash == *payment_hash
-                )
-            }))
+    fiber_types::has_pending_payment_hash(
+        &state.state,
+        &state.tlc_state,
+        &state.session,
+        &state.retryable_tlc_operations,
+        payment_hash,
+    )
 }
 
 pub trait ChannelActorStateStore {

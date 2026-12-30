@@ -5354,19 +5354,10 @@ where
                 continue;
             };
             for tlc in &actor_state.tlc_state.received_tlcs.tlcs {
-                let should_republish = match &tlc.removed_reason {
-                    Some(RemoveTlcReason::RemoveTlcFulfill(_)) => true,
-                    Some(RemoveTlcReason::RemoveTlcFail(_)) => false,
-                    None => !matches!(
-                        self.store.get_invoice_status(&tlc.payment_hash),
-                        Some(
-                            CkbInvoiceStatus::Open
-                                | CkbInvoiceStatus::Cancelled
-                                | CkbInvoiceStatus::Expired
-                        )
-                    ),
-                };
-                if !should_republish || !published.insert(tlc.payment_hash) {
+                let invoice_status = self.store.get_invoice_status(&tlc.payment_hash);
+                if !should_republish_received_tlc_preimage(tlc, invoice_status)
+                    || !published.insert(tlc.payment_hash)
+                {
                     continue;
                 }
                 if let Some(preimage) = self.store.get_preimage(&tlc.payment_hash) {
@@ -6096,41 +6087,32 @@ where
                 // relay fund loss.
                 if let Some(prev) = previous_tlc {
                     if let Some(ch) = self.store.get_channel_state_by_outpoint(&channel_outpoint) {
-                        if let Some(existing) = ch
-                            .tlc_state
-                            .offered_tlcs
-                            .tlcs
-                            .iter()
-                            .chain(ch.session.remove_effects.iter().map(|(tlc, _)| tlc))
-                            .find(|tlc| {
-                                tlc.forwarding_tlc == Some((prev.prev_channel_id, prev.prev_tlc_id))
-                                    && tlc.payment_hash == payment_hash
-                            })
-                        {
-                            let _ = state.network.send_message(FiberActorMessage::new_event(
-                                FiberActorEvent::AddTlcResult(
-                                    PaymentSessionKey {
-                                        payment_hash,
-                                        upstream_tlc_key,
-                                    },
-                                    attempt_id,
-                                    Ok((ch.get_id(), u64::from(existing.tlc_id))),
-                                    previous_tlc,
-                                ),
-                            ));
-                            return Ok(None);
-                        }
-                        if !ch.is_closed()
-                            && ch.retryable_tlc_operations.iter().any(|op| {
-                                matches!(
-                                    op,
-                                    fiber_types::RetryableTlcOperation::AddTlc(cmd)
-                                        if cmd.previous_tlc == Some(prev)
-                                            && cmd.payment_hash == payment_hash
-                                )
-                            })
-                        {
-                            return Ok(None);
+                        match ch.forwarded_tlc_recovery(
+                            prev.prev_channel_id,
+                            prev.prev_tlc_id,
+                            payment_hash,
+                        ) {
+                            Some(crate::fiber::channel::ForwardTlcRecovery::Created {
+                                channel_id,
+                                tlc_id,
+                            }) => {
+                                let _ = state.network.send_message(FiberActorMessage::new_event(
+                                    FiberActorEvent::AddTlcResult(
+                                        PaymentSessionKey {
+                                            payment_hash,
+                                            upstream_tlc_key,
+                                        },
+                                        attempt_id,
+                                        Ok((channel_id, tlc_id)),
+                                        previous_tlc,
+                                    ),
+                                ));
+                                return Ok(None);
+                            }
+                            Some(crate::fiber::channel::ForwardTlcRecovery::Queued) => {
+                                return Ok(None);
+                            }
+                            None => {}
                         }
                     }
                 }
@@ -12393,5 +12375,21 @@ impl ToBeAcceptedChannels {
             ),
         );
         Ok(())
+    }
+}
+
+/// Whether a received TLC's persisted preimage may safely be republished to the watchtower on
+/// startup. Never republishes failed TLCs or unpaid `Open`/`Cancelled`/`Expired` local invoices.
+pub(crate) fn should_republish_received_tlc_preimage(
+    tlc: &fiber_types::TlcInfo,
+    invoice_status: Option<CkbInvoiceStatus>,
+) -> bool {
+    match &tlc.removed_reason {
+        Some(RemoveTlcReason::RemoveTlcFulfill(_)) => true,
+        Some(RemoveTlcReason::RemoveTlcFail(_)) => false,
+        None => matches!(
+            invoice_status,
+            None | Some(CkbInvoiceStatus::Received | CkbInvoiceStatus::Paid)
+        ),
     }
 }

@@ -2083,6 +2083,25 @@ pub struct ChannelMutableData {
     pub session: ChannelSessionV2,
 }
 
+/// Iterator over payment hashes of the TLCs, V2 remove effects, and open-channel queued `AddTlc`
+/// operations a channel still records.
+fn pending_payment_hash_iter<'a>(
+    state: &'a ChannelState,
+    tlc_state: &'a TlcState,
+    session: &'a ChannelSessionV2,
+    retryable_tlc_operations: &'a std::collections::VecDeque<RetryableTlcOperation>,
+) -> impl Iterator<Item = Hash256> + 'a {
+    let queued = (!state.is_closed()).then_some(retryable_tlc_operations);
+    tlc_state
+        .all_tlcs()
+        .chain(session.remove_effects.iter().map(|(tlc, _)| tlc))
+        .map(|tlc| tlc.payment_hash)
+        .chain(queued.into_iter().flatten().filter_map(|op| match op {
+            RetryableTlcOperation::AddTlc(command) => Some(command.payment_hash),
+            _ => None,
+        }))
+}
+
 /// Payment hashes of the TLCs, V2 remove effects, and open-channel queued `AddTlc` operations
 /// a channel still records.
 fn pending_payment_hashes(
@@ -2091,19 +2110,20 @@ fn pending_payment_hashes(
     session: &ChannelSessionV2,
     retryable_tlc_operations: &std::collections::VecDeque<RetryableTlcOperation>,
 ) -> std::collections::BTreeSet<Hash256> {
-    let mut hashes: std::collections::BTreeSet<Hash256> = tlc_state
-        .all_tlcs()
-        .chain(session.remove_effects.iter().map(|(tlc, _)| tlc))
-        .map(|tlc| tlc.payment_hash)
-        .collect();
-    if !state.is_closed() {
-        for operation in retryable_tlc_operations {
-            if let RetryableTlcOperation::AddTlc(command) = operation {
-                hashes.insert(command.payment_hash);
-            }
-        }
-    }
-    hashes
+    pending_payment_hash_iter(state, tlc_state, session, retryable_tlc_operations).collect()
+}
+
+/// Whether the channel records `payment_hash` in any TLC, V2 remove effect, or open-channel
+/// queued `AddTlc` operation.
+pub fn has_pending_payment_hash(
+    state: &ChannelState,
+    tlc_state: &TlcState,
+    session: &ChannelSessionV2,
+    retryable_tlc_operations: &std::collections::VecDeque<RetryableTlcOperation>,
+    payment_hash: &Hash256,
+) -> bool {
+    pending_payment_hash_iter(state, tlc_state, session, retryable_tlc_operations)
+        .any(|hash| hash == *payment_hash)
 }
 
 impl ChannelMutableData {

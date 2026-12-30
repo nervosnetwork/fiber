@@ -402,3 +402,80 @@ pub(crate) fn hold_fiber_message<S, C>(
     state.test_state.held_messages.push_back(message.clone());
     true
 }
+
+#[test]
+fn test_should_republish_received_tlc_preimage() {
+    use crate::fiber::types::{HashAlgorithm, RemoveTlcReason, TlcErr};
+    use crate::invoice::CkbInvoiceStatus;
+    use fiber_types::{
+        AppliedFlags, CommitmentNumbers, InboundTlcStatus, RemoveTlcFulfill, TLCId, TlcErrPacket,
+        TlcErrorCode, TlcInfo, TlcStatus,
+    };
+
+    let mut tlc = TlcInfo {
+        status: TlcStatus::Inbound(InboundTlcStatus::Committed),
+        tlc_id: TLCId::Received(0),
+        amount: 1_000,
+        payment_hash: Hash256::from([0x11; 32]),
+        total_amount: None,
+        payment_secret: None,
+        attempt_id: None,
+        expiry: 10_000,
+        hash_algorithm: HashAlgorithm::CkbHash,
+        onion_packet: None,
+        shared_secret: [0; 32],
+        is_trampoline_hop: false,
+        created_at: CommitmentNumbers {
+            local: 0,
+            remote: 0,
+        },
+        removed_reason: None,
+        forwarding_tlc: None,
+        removed_confirmed_at: None,
+        upstream_tlc_key: None,
+        applied_flags: AppliedFlags::empty(),
+    };
+
+    // Active received TLC: allow relayed (None) and Received/Paid invoices; block Open/Cancelled/Expired.
+    assert!(should_republish_received_tlc_preimage(&tlc, None));
+    assert!(should_republish_received_tlc_preimage(
+        &tlc,
+        Some(CkbInvoiceStatus::Received)
+    ));
+    assert!(should_republish_received_tlc_preimage(
+        &tlc,
+        Some(CkbInvoiceStatus::Paid)
+    ));
+    assert!(!should_republish_received_tlc_preimage(
+        &tlc,
+        Some(CkbInvoiceStatus::Open)
+    ));
+    assert!(!should_republish_received_tlc_preimage(
+        &tlc,
+        Some(CkbInvoiceStatus::Cancelled)
+    ));
+    assert!(!should_republish_received_tlc_preimage(
+        &tlc,
+        Some(CkbInvoiceStatus::Expired)
+    ));
+
+    // Failed TLC must never republish even if invoice status is Paid or None.
+    tlc.removed_reason = Some(RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+        TlcErr::new(TlcErrorCode::IncorrectOrUnknownPaymentDetails),
+        &[0; 32],
+    )));
+    assert!(!should_republish_received_tlc_preimage(&tlc, None));
+    assert!(!should_republish_received_tlc_preimage(
+        &tlc,
+        Some(CkbInvoiceStatus::Paid)
+    ));
+
+    // Fulfilled TLC must always republish so watchtower can claim on force-close.
+    tlc.removed_reason = Some(RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
+        payment_preimage: Hash256::from([0x22; 32]),
+    }));
+    assert!(should_republish_received_tlc_preimage(
+        &tlc,
+        Some(CkbInvoiceStatus::Open)
+    ));
+}
