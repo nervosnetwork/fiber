@@ -5,6 +5,9 @@
 //! digesting, and smoke-suite execution.
 
 pub mod exhaustigen;
+pub mod gossip_policy;
+pub mod payment_mpp_router;
+pub mod watchtower_settlement;
 
 #[cfg(test)]
 mod tests;
@@ -67,7 +70,11 @@ pub struct FuzzRunner;
 impl FuzzRunner {
     /// Returns all registered production fuzzers.
     pub fn registered_fuzzers() -> Vec<Box<dyn DeterministicFuzzer>> {
-        Vec::new()
+        vec![
+            Box::new(watchtower_settlement::WatchtowerSettlementFuzzer),
+            Box::new(payment_mpp_router::PaymentMppRouterFuzzer),
+            Box::new(gossip_policy::GossipPolicyFuzzer),
+        ]
     }
 
     /// Looks up a registered fuzzer by its exact [`DeterministicFuzzer::name`].
