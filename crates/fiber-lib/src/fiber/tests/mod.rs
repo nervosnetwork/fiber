@@ -15,6 +15,7 @@ mod in_flight_ckb_tx_actor_tests;
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "watchtower")]
 mod invoice_settlement;
+#[cfg(not(target_arch = "wasm32"))]
 mod jit;
 mod jit_session;
 #[cfg(not(target_arch = "wasm32"))]

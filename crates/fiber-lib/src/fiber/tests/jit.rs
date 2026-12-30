@@ -34,6 +34,35 @@ fn sample_pubkey_hex() -> (String, crate::fiber::types::Pubkey) {
     (hex::encode(pubkey.serialize()), pubkey)
 }
 
+async fn wait_for_local_balance(node: &NetworkNode, channel_id: Hash256, expected: u128) -> u128 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let bal = node.get_local_balance_from_channel(channel_id);
+        if bal == expected || tokio::time::Instant::now() >= deadline {
+            return bal;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_for_total_local_balance(
+    node: &NetworkNode,
+    channel_ids: &[Hash256],
+    expected: u128,
+) -> u128 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let bal: u128 = channel_ids
+            .iter()
+            .map(|id| node.get_local_balance_from_channel(*id))
+            .sum();
+        if bal == expected || tokio::time::Instant::now() >= deadline {
+            return bal;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[test]
 fn test_jit_config_defaults_do_not_advertise() {
     let config = FiberConfig::default();
@@ -1323,7 +1352,10 @@ async fn test_jit_payment_opens_private_channel_and_succeeds() {
     assert_eq!(receiver_state.state, ChannelState::ChannelReady);
     assert!(!receiver_state.is_public());
     assert!(!receiver_state.is_one_way);
-    assert_eq!(receiver.get_local_balance_from_channel(channel_id), amount);
+    assert_eq!(
+        wait_for_local_balance(&receiver, channel_id, amount).await,
+        amount
+    );
     assert_eq!(channel_ids_with_peer(&receiver, lsp.pubkey).len(), 1);
     assert_eq!(
         lsp.get_channel_actor_state(channel_id)
@@ -1383,7 +1415,10 @@ async fn test_jit_payment_retries_after_open_fee_refusal() {
     );
     assert!(session.fee_paid() >= open_fee);
     assert!(session.fee_paid() <= 10_000);
-    assert_eq!(receiver.get_local_balance_from_channel(channel_id), amount);
+    assert_eq!(
+        wait_for_local_balance(&receiver, channel_id, amount).await,
+        amount
+    );
     assert_eq!(channel_ids_with_peer(&receiver, lsp.pubkey).len(), 1);
 }
 
@@ -1427,7 +1462,10 @@ async fn test_jit_payment_completes_after_lsp_restart() {
     wait_channel_ready(&receiver, channel_id).await;
     payer.wait_until_success(payment_hash).await;
 
-    assert_eq!(receiver.get_local_balance_from_channel(channel_id), amount);
+    assert_eq!(
+        wait_for_local_balance(&receiver, channel_id, amount).await,
+        amount
+    );
     assert_eq!(channel_ids_with_peer(&receiver, lsp.pubkey).len(), 1);
     assert_eq!(channel_ids_with_peer(&lsp, receiver.pubkey).len(), 1);
 }
@@ -1799,10 +1837,7 @@ async fn test_jit_second_inbound_payment_opens_another_channel() {
     payer.wait_until_success(second_payment.payment_hash).await;
     let channel_ids = channel_ids_with_peer(&receiver, lsp.pubkey);
     assert_eq!(channel_ids.len(), 2);
-    let received: u128 = channel_ids
-        .iter()
-        .map(|channel_id| receiver.get_local_balance_from_channel(*channel_id))
-        .sum();
+    let received = wait_for_total_local_balance(&receiver, &channel_ids, amount * 2).await;
     assert_eq!(received, amount * 2);
 }
 
@@ -2035,7 +2070,10 @@ async fn test_udt_jit_payment_opens_private_channel_and_pays_the_token_amount() 
         Some(&jit_udt_script())
     );
     assert!(receiver_state.local_reserved_ckb_amount > 0);
-    assert_eq!(receiver.get_local_balance_from_channel(channel_id), amount);
+    assert_eq!(
+        wait_for_local_balance(&receiver, channel_id, amount).await,
+        amount
+    );
     assert_eq!(channel_ids_with_peer(&receiver, lsp.pubkey).len(), 1);
 }
 
@@ -2075,15 +2113,9 @@ async fn test_udt_jit_second_payment_opens_another_channel_without_a_token_cushi
 
     let channel_ids = channel_ids_with_peer(&receiver, lsp.pubkey);
     assert_eq!(channel_ids.len(), 2);
-    let received: u128 = channel_ids
-        .iter()
-        .map(|channel_id| receiver.get_local_balance_from_channel(*channel_id))
-        .sum();
+    let received = wait_for_total_local_balance(&receiver, &channel_ids, amount * 2).await;
     assert_eq!(received, amount * 2);
-    let lsp_left: u128 = channel_ids
-        .iter()
-        .map(|channel_id| lsp.get_local_balance_from_channel(*channel_id))
-        .sum();
+    let lsp_left = wait_for_total_local_balance(&lsp, &channel_ids, 0).await;
     assert_eq!(lsp_left, 0);
 }
 
@@ -2212,7 +2244,10 @@ async fn test_udt_jit_existing_channel_forwards_with_routing_fee_without_opening
     let channel_ids = channel_ids_with_peer(&receiver, lsp.pubkey);
     assert_eq!(channel_ids.len(), 1);
     assert_eq!(channel_ids[0], channel_id);
-    assert_eq!(receiver.get_local_balance_from_channel(channel_id), amount);
+    assert_eq!(
+        wait_for_local_balance(&receiver, channel_id, amount).await,
+        amount
+    );
 }
 
 #[tokio::test]
@@ -2494,10 +2529,10 @@ async fn test_dual_asset_lsp_isolates_ckb_settings_and_tlc_min_value_from_udt_ji
     let channel_ids = channel_ids_with_peer(&receiver, lsp.pubkey);
     assert_eq!(channel_ids.len(), 1);
     assert_eq!(
-        receiver.get_local_balance_from_channel(channel_ids[0]),
+        wait_for_local_balance(&receiver, channel_ids[0], amount).await,
         amount
     );
-    assert_eq!(lsp.get_local_balance_from_channel(channel_ids[0]), 0);
+    assert_eq!(wait_for_local_balance(&lsp, channel_ids[0], 0).await, 0);
     assert_eq!(
         lsp.get_channel_actor_state(channel_ids[0])
             .local_tlc_info
@@ -2688,7 +2723,10 @@ async fn test_jit_zero_ckb_receiver_succeeds_when_lsp_sponsors_reserve() {
     let channel_id = channel_ids[0];
     let receiver_state = receiver.get_channel_actor_state(channel_id);
     assert_eq!(receiver_state.state, ChannelState::ChannelReady);
-    assert_eq!(receiver.get_local_balance_from_channel(channel_id), amount);
+    assert_eq!(
+        wait_for_local_balance(&receiver, channel_id, amount).await,
+        amount
+    );
     assert_eq!(
         fund_calls.load(std::sync::atomic::Ordering::SeqCst),
         0,
@@ -2990,8 +3028,11 @@ async fn test_udt_jit_zero_ckb_receiver_succeeds_when_lsp_sponsors_reserve() {
     let channel_ids = channel_ids_with_peer(&receiver, lsp.pubkey);
     assert_eq!(channel_ids.len(), 1);
     let channel_id = channel_ids[0];
-    assert_eq!(receiver.get_local_balance_from_channel(channel_id), amount);
-    assert_eq!(lsp.get_local_balance_from_channel(channel_id), 0);
+    assert_eq!(
+        wait_for_local_balance(&receiver, channel_id, amount).await,
+        amount
+    );
+    assert_eq!(wait_for_local_balance(&lsp, channel_id, 0).await, 0);
     assert_eq!(
         fund_calls.load(std::sync::atomic::Ordering::SeqCst),
         0,
@@ -3538,7 +3579,10 @@ async fn test_jit_restore_rehydrates_sponsor_cap_and_timeout() {
     wait_channel_ready(&receiver, channel_id).await;
     payer.wait_until_success(payment_hash).await;
 
-    assert_eq!(receiver.get_local_balance_from_channel(channel_id), amount);
+    assert_eq!(
+        wait_for_local_balance(&receiver, channel_id, amount).await,
+        amount
+    );
     assert_eq!(fund_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
@@ -3616,7 +3660,7 @@ async fn test_jit_two_hop_trampoline_retries_after_open_fee_refusal() {
     let channel_ids = channel_ids_with_peer(&receiver, lsp.pubkey);
     assert_eq!(channel_ids.len(), 1);
     assert_eq!(
-        receiver.get_local_balance_from_channel(channel_ids[0]),
+        wait_for_local_balance(&receiver, channel_ids[0], amount).await,
         amount
     );
     let session = payer.get_payment_session(res.payment_hash).unwrap();
@@ -3687,7 +3731,10 @@ async fn test_jit_existing_nonzero_fee_channel_exceeding_nonzero_open_fee_succee
 
     let channel_ids = channel_ids_with_peer(&receiver, lsp.pubkey);
     assert_eq!(channel_ids, vec![channel_id]);
-    assert_eq!(receiver.get_local_balance_from_channel(channel_id), amount);
+    assert_eq!(
+        wait_for_local_balance(&receiver, channel_id, amount).await,
+        amount
+    );
 }
 
 #[tokio::test]
@@ -3950,7 +3997,10 @@ async fn test_jit_lsp_can_pay_own_receiver_invoice() {
         .await
         .expect("LSP must be allowed to pay its own receiver JIT invoice directly");
     lsp.wait_until_success(res.payment_hash).await;
-    assert_eq!(receiver.get_local_balance_from_channel(channel_id), amount);
+    assert_eq!(
+        wait_for_local_balance(&receiver, channel_id, amount).await,
+        amount
+    );
 }
 
 #[tokio::test]
@@ -4203,7 +4253,10 @@ async fn test_jit_queued_payment_drains_after_restart_when_orphan_open_becomes_r
         1,
         "P2 must reuse orphaned C1 instead of opening a second channel"
     );
-    assert_eq!(receiver.get_local_balance_from_channel(channels[0]), 1_000);
+    assert_eq!(
+        wait_for_local_balance(&receiver, channels[0], 1_000).await,
+        1_000
+    );
 }
 
 #[derive(Clone, Debug)]
@@ -4334,14 +4387,35 @@ async fn test_jit_self_funded_reserve_open_without_allowlist_and_exact_accountin
         receiver_state.local_reserved_ckb_amount,
         lsp_state.remote_reserved_ckb_amount
     );
+    let expected_balance = amount - reserve - open_fee;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if receiver.get_local_balance_from_channel(channel_id) == expected_balance
+            && receiver
+                .get_channel_actor_state(channel_id)
+                .jit_reserve_credit_remaining
+                == 0
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let receiver_state = receiver.get_channel_actor_state(channel_id);
     assert_eq!(
         receiver.get_local_balance_from_channel(channel_id),
-        amount - reserve - open_fee
+        expected_balance
     );
     assert_eq!(receiver_state.jit_reserve_credit_remaining, 0);
     assert_eq!(fund_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-    let lsp_upstream_after = lsp.get_local_balance_from_channel(payer_lsp_chan);
+    let upstream_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut lsp_upstream_after = lsp.get_local_balance_from_channel(payer_lsp_chan);
+    while lsp_upstream_after <= lsp_upstream_before
+        && tokio::time::Instant::now() < upstream_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        lsp_upstream_after = lsp.get_local_balance_from_channel(payer_lsp_chan);
+    }
     let lsp_upstream_delta = lsp_upstream_after - lsp_upstream_before;
     assert!(
         lsp_upstream_delta >= amount && lsp_upstream_delta <= amount + max_fee,
@@ -4506,7 +4580,7 @@ async fn test_jit_self_funded_reserve_falls_back_to_unsponsored_when_receiver_ha
     assert_eq!(channels.len(), 1);
     let channel_id = channels[0];
     assert_eq!(
-        receiver.get_local_balance_from_channel(channel_id),
+        wait_for_local_balance(&receiver, channel_id, amount).await,
         amount,
         "funded receiver must fund its own reserve and fall back to payer-paid open_fee"
     );
