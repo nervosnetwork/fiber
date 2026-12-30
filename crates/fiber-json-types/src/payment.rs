@@ -103,17 +103,18 @@ pub struct GetPaymentCommandResult {
 /// Parameters for listing payments ordered by creation time.
 #[serde_as]
 #[derive(Serialize, Deserialize, Debug, Default, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ListPaymentsParams {
     /// Match any of these statuses. Omit to include all statuses. Must not be empty.
     pub statuses: Option<Vec<PaymentStatus>>,
     /// Inclusive lower bound on payment creation time, in Unix milliseconds.
-    #[serde_as(as = "Option<U64Hex>")]
+    #[serde_as(as = "Option<U128Hex>")]
     #[schemars(schema_with = "schema_as_uint_hex_optional")]
-    pub created_at_start: Option<u64>,
+    pub created_at_start: Option<u128>,
     /// Inclusive upper bound on payment creation time, in Unix milliseconds.
-    #[serde_as(as = "Option<U64Hex>")]
+    #[serde_as(as = "Option<U128Hex>")]
     #[schemars(schema_with = "schema_as_uint_hex_optional")]
-    pub created_at_end: Option<u64>,
+    pub created_at_end: Option<u128>,
     /// Sort order by creation time (`desc` newest first, `asc` oldest first). Defaults to `desc`.
     pub order: Option<SortOrder>,
     /// Maximum number of matches to return. Defaults to 15, capped at 500. Must be positive.

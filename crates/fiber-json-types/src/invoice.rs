@@ -202,6 +202,7 @@ pub struct GetInvoiceParams {
 /// Parameters for listing invoices ordered by creation time.
 #[serde_as]
 #[derive(Serialize, Deserialize, Debug, Default, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ListInvoicesParams {
     /// Match any of these statuses. Omit to include all statuses. Must not be empty.
     pub statuses: Option<Vec<CkbInvoiceStatus>>,

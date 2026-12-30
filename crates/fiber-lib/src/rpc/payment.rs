@@ -455,20 +455,40 @@ where
             .map(|cursor| decode_payment_list_cursor(cursor, order))
             .transpose()?;
 
+        // PaymentSession.created_at is stored as u64 milliseconds. If the requested
+        // lower bound exceeds u64::MAX, no payment can fall within the range.
+        let created_at_start = match params.created_at_start {
+            Some(start) if start > u64::MAX as u128 => {
+                return Ok(ListPaymentsResult {
+                    payments: Vec::new(),
+                    last_cursor: None,
+                });
+            }
+            Some(start) => Some(start as u64),
+            None => None,
+        };
+        let created_at_end = params
+            .created_at_end
+            .map(|end| end.min(u64::MAX as u128) as u64);
+
         let filtered = statuses.is_some();
         let mut payments = Vec::with_capacity(limit);
         for _ in 0..MAX_SCAN / BATCH_SIZE {
             let remaining = limit - payments.len();
+            // When unfiltered, fetch one extra entry on the final batch so an
+            // exact-limit page can detect EOF and return `last_cursor: None`.
             let scan_limit = if filtered {
                 BATCH_SIZE
+            } else if remaining <= BATCH_SIZE {
+                remaining + 1
             } else {
-                BATCH_SIZE.min(remaining)
+                BATCH_SIZE
             };
             let (batch, last_scanned, exhausted) = self.store.scan_payment_sessions_by_created_at(
                 scan_limit,
                 remaining,
-                params.created_at_start,
-                params.created_at_end,
+                created_at_start,
+                created_at_end,
                 after,
                 descending,
                 statuses.as_ref(),
@@ -483,11 +503,11 @@ where
                 );
                 payments.push(send_payment_response_to_json(&response));
             }
-            if payments.len() == limit {
-                break;
-            }
             if exhausted {
                 after = None;
+                break;
+            }
+            if payments.len() == limit {
                 break;
             }
         }

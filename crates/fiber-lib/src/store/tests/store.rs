@@ -4589,21 +4589,10 @@ async fn test_payment_list_index_gate_does_not_change_settlement_status() {
                 .unwrap();
             assert_eq!(response.payments.len(), 1);
             assert_eq!(response.payments[0].status, expected.into());
-            assert!(response.last_cursor.is_some());
-            let next = rpc
-                .list_payments(
-                    &jsonrpsee::Extensions::new(),
-                    crate::rpc::payment::ListPaymentsParams {
-                        statuses: filter.map(|s| vec![s.into()]),
-                        limit: Some(1),
-                        after: response.last_cursor,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-            assert!(next.payments.is_empty());
-            assert!(next.last_cursor.is_none());
+            assert!(
+                response.last_cursor.is_none(),
+                "exact-limit final page must return None cursor when store is exhausted"
+            );
         }
         let session = store.get_payment_session(hash).unwrap();
         assert_eq!(session.effective_status(&store), PaymentStatus::Inflight);

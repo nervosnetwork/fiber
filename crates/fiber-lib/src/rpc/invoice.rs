@@ -644,10 +644,15 @@ where
         let filtered = statuses.is_some();
         let mut invoices = Vec::with_capacity(limit);
         'scan: for _ in 0..MAX_SCAN / BATCH_SIZE {
+            let remaining = limit - invoices.len();
+            // When unfiltered, fetch one extra entry on the final batch so an
+            // exact-limit page can detect EOF and return `last_cursor: None`.
             let batch_size = if filtered {
                 BATCH_SIZE
+            } else if remaining <= BATCH_SIZE {
+                remaining + 1
             } else {
-                BATCH_SIZE.min(limit - invoices.len())
+                BATCH_SIZE
             };
             let batch = self
                 .store
@@ -661,23 +666,30 @@ where
                 .rpc_err()?;
             let exhausted = batch.len() < batch_size;
             for (invoice, stored_status) in batch {
-                // Sparse filters can exhaust the scan budget without a match. Advance
-                // past rejected rows too, so the next request always makes progress.
-                after = Some((invoice.data.timestamp, *invoice.payment_hash()));
+                let cursor = (invoice.data.timestamp, *invoice.payment_hash());
                 let status = effective_invoice_status(&invoice, stored_status);
                 if statuses
                     .as_ref()
                     .is_some_and(|allowed| !allowed.contains(&status))
                 {
+                    // Sparse filters can exhaust the scan budget without a match. Advance
+                    // past rejected rows too, so the next request always makes progress.
+                    after = Some(cursor);
                     continue;
                 }
-                invoices.push(invoice_result(invoice, status));
                 if invoices.len() == limit {
+                    // Another matching entry exists after this page; leave `after`
+                    // strictly before this entry so the next page resumes here.
                     break 'scan;
                 }
+                after = Some(cursor);
+                invoices.push(invoice_result(invoice, status));
             }
             if exhausted {
                 after = None;
+                break;
+            }
+            if invoices.len() == limit {
                 break;
             }
         }

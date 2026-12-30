@@ -262,6 +262,7 @@ fn list_invoices_filters_on_effective_expiry_only_for_open_invoices() {
                 statuses: Some(vec![status]),
                 created_at_start: Some(1),
                 created_at_end: Some(1),
+                limit: Some(1),
                 ..Default::default()
             })
             .unwrap();
@@ -271,8 +272,22 @@ fn list_invoices_filters_on_effective_expiry_only_for_open_invoices() {
             Hash256::from(page.invoices[0].invoice.data.payment_hash),
             Hash256::from([tag; 32])
         );
-        assert_eq!(page.last_cursor, None);
+        assert_eq!(
+            page.last_cursor, None,
+            "exact-limit final filtered page must return None cursor when range is exhausted"
+        );
     }
+    let exact_all = backend
+        .list_invoices(ListInvoicesParams {
+            limit: Some(4),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(exact_all.invoices.len(), 4);
+    assert_eq!(
+        exact_all.last_cursor, None,
+        "exact-limit final unfiltered page must return None cursor when range is exhausted"
+    );
     assert_eq!(
         store.get_invoice_status(&[1; 32].into()),
         Some(CkbInvoiceStatus::Open)

@@ -2543,21 +2543,28 @@ impl NetworkGraphStateStore for Store {
         let mut matched = Vec::with_capacity(match_limit.min(parsed.len()));
         let mut last_scanned = None;
         for ((created_at, payment_hash), raw_session) in parsed.into_iter().zip(raw_sessions) {
-            last_scanned = Some((created_at, payment_hash));
+            let cursor = (created_at, payment_hash);
             let Some(bytes) = raw_session else {
+                last_scanned = Some(cursor);
                 continue;
             };
             let session: PaymentSession = deserialize_from(&bytes, "PaymentSession");
             // Skip hosted relay sessions and any stale index entry whose primary
             // row was concurrently replaced by a retried payment with a newer created_at.
             if session.request.upstream_tlc_key.is_some() || session.created_at != created_at {
+                last_scanned = Some(cursor);
                 continue;
             }
             if let Some(session) = self.filter_payment_session_with_statuses(session, statuses) {
-                matched.push(session);
                 if matched.len() == match_limit {
+                    // Another matching session exists after this page; leave `last_scanned`
+                    // strictly before this entry so the next page resumes here.
                     return (matched, last_scanned, false);
                 }
+                last_scanned = Some(cursor);
+                matched.push(session);
+            } else {
+                last_scanned = Some(cursor);
             }
         }
         (matched, last_scanned, batch_exhausted)

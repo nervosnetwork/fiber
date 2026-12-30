@@ -60,6 +60,7 @@ async fn test_list_invoices_rejects_invalid_filters() {
             json!({"created_at_start": "0x2", "created_at_end": "0x1"}),
             "created_at_start must not exceed created_at_end",
         ),
+        (json!({"status": "Open"}), "unknown field"),
     ] {
         let err = node
             .send_rpc_request_raw("list_invoices", params)
@@ -104,7 +105,7 @@ async fn test_list_invoices_filters_before_paging_and_matches_get_invoice() {
         if let Some(order) = order {
             params["order"] = json!(order);
         }
-        for tag in expected_tags {
+        for (idx, tag) in expected_tags.into_iter().enumerate() {
             let page = node
                 .send_rpc_request_raw("list_invoices", &params)
                 .await
@@ -120,20 +121,23 @@ async fn test_list_invoices_filters_before_paging_and_matches_get_invoice() {
                 .await
                 .unwrap();
             assert_eq!(page["invoices"], json!([expected]));
-            assert!(
-                page["last_cursor"]
-                    .as_str()
-                    .is_some_and(|cursor| cursor.starts_with("0x")),
-                "expected opaque hex cursor, got {:?}",
-                page["last_cursor"]
-            );
-            params["after"] = page["last_cursor"].clone();
+            if idx + 1 < expected_tags.len() {
+                assert!(
+                    page["last_cursor"]
+                        .as_str()
+                        .is_some_and(|cursor| cursor.starts_with("0x")),
+                    "expected opaque hex cursor on non-final page, got {:?}",
+                    page["last_cursor"]
+                );
+                params["after"] = page["last_cursor"].clone();
+            } else {
+                assert_eq!(
+                    page["last_cursor"],
+                    json!(null),
+                    "exact-limit final page must return null last_cursor when exhausted"
+                );
+            }
         }
-        let end = node
-            .send_rpc_request_raw("list_invoices", &params)
-            .await
-            .unwrap();
-        assert_eq!(end, json!({"invoices": [], "last_cursor": null}));
     }
 }
 
@@ -186,14 +190,15 @@ async fn test_list_payments_filters_effective_status_with_cursor() {
         (JsonPaymentStatus::Inflight, [7, 5, 3, 1]),
     ] {
         let mut after = None;
-        for expected in tags.chunks(2) {
+        let chunks: Vec<&[u8]> = tags.chunks(2).collect();
+        for (idx, expected) in chunks.iter().enumerate() {
             let result: ListPaymentsResult = node
                 .send_rpc_request(
                     "list_payments",
                     ListPaymentsParams {
                         statuses: Some(vec![status]),
                         limit: Some(2),
-                        after,
+                        after: after.take(),
                         ..Default::default()
                     },
                 )
@@ -214,24 +219,66 @@ async fn test_list_payments_filters_effective_status_with_cursor() {
                 .payments
                 .iter()
                 .all(|payment| payment.status == status));
-            assert!(result.last_cursor.is_some());
-            after = result.last_cursor;
+            if idx + 1 < chunks.len() {
+                assert!(result.last_cursor.is_some());
+                after = result.last_cursor;
+            } else {
+                assert!(
+                    result.last_cursor.is_none(),
+                    "exact-limit final page must return null last_cursor when exhausted"
+                );
+            }
         }
-        let end: ListPaymentsResult = node
-            .send_rpc_request(
-                "list_payments",
-                ListPaymentsParams {
-                    statuses: Some(vec![status]),
-                    limit: Some(2),
-                    after,
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        assert!(end.payments.is_empty());
-        assert!(end.last_cursor.is_none());
     }
+
+    // Exact-limit unfiltered page (limit == total payments) also detects EOF immediately.
+    let exact_all: ListPaymentsResult = node
+        .send_rpc_request(
+            "list_payments",
+            ListPaymentsParams {
+                limit: Some(8),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(exact_all.payments.len(), 8);
+    assert!(exact_all.last_cursor.is_none());
+
+    // Deprecated `status` field and other unknown fields must fail fast.
+    let unknown_err = node
+        .send_rpc_request_raw("list_payments", serde_json::json!({"status": "Created"}))
+        .await
+        .unwrap_err();
+    assert!(unknown_err.contains("unknown field"), "{unknown_err}");
+
+    // Unified u128 timestamp bounds (> u64::MAX) work consistently with list_invoices.
+    let wide_end: ListPaymentsResult = node
+        .send_rpc_request(
+            "list_payments",
+            ListPaymentsParams {
+                created_at_end: Some(u64::MAX as u128 + 1),
+                limit: Some(8),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(wide_end.payments.len(), 8);
+    assert!(wide_end.last_cursor.is_none());
+
+    let beyond_u64_start: ListPaymentsResult = node
+        .send_rpc_request(
+            "list_payments",
+            ListPaymentsParams {
+                created_at_start: Some(u64::MAX as u128 + 1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(beyond_u64_start.payments.is_empty());
+    assert!(beyond_u64_start.last_cursor.is_none());
 
     // Multi-status + created_at range + ascending order.
     let asc_range: ListPaymentsResult = node

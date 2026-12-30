@@ -1326,8 +1326,8 @@ Lists payments ordered by creation time (`desc` newest first by default, or `asc
 ##### Params
 
 * `statuses` - <em>Option<Vec<[PaymentStatus](#type-paymentstatus)>></em>, Match any of these statuses. Omit to include all statuses. Must not be empty.
-* `created_at_start` - <em>`Option<u64>`</em>, Inclusive lower bound on payment creation time, in Unix milliseconds.
-* `created_at_end` - <em>`Option<u64>`</em>, Inclusive upper bound on payment creation time, in Unix milliseconds.
+* `created_at_start` - <em>`Option<u128>`</em>, Inclusive lower bound on payment creation time, in Unix milliseconds.
+* `created_at_end` - <em>`Option<u128>`</em>, Inclusive upper bound on payment creation time, in Unix milliseconds.
 * `order` - <em>Option<[SortOrder](#type-sortorder)></em>, Sort order by creation time (`desc` newest first, `asc` oldest first). Defaults to `desc`.
 * `limit` - <em>`Option<u64>`</em>, Maximum number of matches to return. Defaults to 15, capped at 500. Must be positive.
 * `after` - <em>`Option<JsonBytes>`</em>, Opaque pagination cursor from the previous page's `last_cursor`. Must match `order`.
