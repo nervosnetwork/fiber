@@ -83,6 +83,79 @@ async fn test_send_mpp_basic_two_channels_one_time() {
 }
 
 #[tokio::test]
+async fn test_mpp_full_tlc_slot_reroutes_only_the_refused_part() {
+    use super::payment::fill_two_tlc_slots_with_hold_payments;
+
+    let ckb = u128::from(CKB_SHANNONS);
+    let funding = ChannelParameters::new(MIN_RESERVED_CKB + 1_000 * ckb, MIN_RESERVED_CKB);
+    // The payer prefers the zero-fee relay channel. Only it accepts the 1 CKB holds.
+    let full = ChannelParameters {
+        b_max_tlc_number_in_flight: Some(2),
+        a_tlc_fee_proportional_millionths: Some(0),
+        ..funding.clone()
+    };
+    let backup = ChannelParameters {
+        a_tlc_min_value: Some(2 * ckb),
+        ..funding.clone()
+    };
+    let (nodes, channels) = create_n_nodes_network_with_params(
+        &[
+            (
+                (0, 1),
+                ChannelParameters::new(MIN_RESERVED_CKB + 800 * ckb, MIN_RESERVED_CKB),
+            ),
+            ((1, 2), full),
+            ((1, 2), backup),
+            ((0, 2), funding),
+        ],
+        3,
+        None,
+    )
+    .await;
+    let [payer, relay, payee] = nodes.try_into().expect("three nodes");
+    let [_, full, backup, direct] = channels.try_into().expect("four channels");
+    fill_two_tlc_slots_with_hold_payments(&relay, &payee, full).await;
+
+    // The direct channel carries 1,000 CKB; the other 500 must go via the relay.
+    let payment = payer
+        .send_mpp_payment(&payee, 1_500 * ckb, Some(2))
+        .await
+        .unwrap();
+    let hash = payment.payment_hash;
+    let to_payee = [full, backup, direct];
+    assert_eq!(
+        payer
+            .routers_used_channels(&payment.routers, &to_payee)
+            .await,
+        [full, direct]
+    );
+
+    payer.wait_until_payment_finished(hash).await;
+    let result = payer.get_payment_result(hash).await;
+    assert_eq!(
+        payer
+            .routers_used_channels(&result.routers, &to_payee)
+            .await,
+        [backup, direct]
+    );
+    let session = payer.get_payment_session(hash).unwrap();
+    assert_eq!(session.attempts_count(), 2);
+    let direct = payer.get_channel_outpoint(&direct).unwrap();
+    for part in session.attempts() {
+        let expected = if part.first_hop_channel_outpoint_eq(&direct) {
+            1
+        } else {
+            2
+        };
+        assert_eq!(part.tried_times, expected);
+    }
+    wait_until_timeout(10_000, || {
+        payee.get_invoice_status(&hash) == Some(CkbInvoiceStatus::Paid)
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn test_mpp_full_tlc_slot_preserves_failure_while_sibling_drains() {
     use super::payment::{create_two_slot_direct_channel, fill_two_tlc_slots_with_hold_payments};
     use crate::fiber::TlcErrorCode;
