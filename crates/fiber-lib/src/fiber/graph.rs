@@ -666,7 +666,24 @@ where
     // Process the events that are relevant for our own channels, and update the graph accordingly.
     pub(crate) fn process_owned_channel_update_event(&mut self, event: OwnedChannelUpdateEvent) {
         match event {
-            OwnedChannelUpdateEvent::Up(channel_info) => {
+            OwnedChannelUpdateEvent::Up(mut channel_info) => {
+                for update in [
+                    &mut channel_info.update_of_node1,
+                    &mut channel_info.update_of_node2,
+                ] {
+                    if let Some(u) = update.as_ref() {
+                        if let Err(err) = validate_channel_update_tlc_params(
+                            u.tlc_expiry_delta,
+                            u.fee_rate as u128,
+                        ) {
+                            error!(
+                                "Ignoring invalid owned channel update on Up ({}): outpoint {:?}",
+                                err, &channel_info.channel_outpoint
+                            );
+                            *update = None;
+                        }
+                    }
+                }
                 // Normally the channel_info passed here is the latest channel info,
                 // so we can just overwrite the old channel info.
                 self.history
@@ -703,12 +720,13 @@ where
                 self.channel_stats.lock().remove_channel(&channel_outpoint);
             }
             OwnedChannelUpdateEvent::Updated(channel_outpoint, node, channel_update) => {
-                if channel_update.tlc_expiry_delta > MAX_PAYMENT_TLC_EXPIRY_LIMIT {
+                if let Err(err) = validate_channel_update_tlc_params(
+                    channel_update.tlc_expiry_delta,
+                    channel_update.fee_rate as u128,
+                ) {
                     error!(
-                        "Owned channel update has too large expiry delta: {} > {}, outpoint: {:?}",
-                        channel_update.tlc_expiry_delta,
-                        MAX_PAYMENT_TLC_EXPIRY_LIMIT,
-                        &channel_outpoint
+                        "Owned channel update rejected ({}): outpoint: {:?}",
+                        err, &channel_outpoint
                     );
                     return;
                 }
@@ -3184,6 +3202,21 @@ pub trait NetworkGraphStateStore {
     /// when the channel state does not already own a matching TLC or queued AddTlc.
     fn get_pending_attempts_by_channel_outpoint(&self, channel_outpoint: &OutPoint)
         -> Vec<Attempt>;
+}
+
+/// Validate TLC expiry delta and proportional fee bounds for owned/peer channel updates.
+pub(crate) fn validate_channel_update_tlc_params(
+    tlc_expiry_delta: u64,
+    tlc_fee_proportional_millionths: u128,
+) -> Result<(), String> {
+    if tlc_expiry_delta > MAX_PAYMENT_TLC_EXPIRY_LIMIT {
+        return Err(format!(
+            "tlc_expiry_delta {} exceeds limit {}",
+            tlc_expiry_delta, MAX_PAYMENT_TLC_EXPIRY_LIMIT
+        ));
+    }
+    crate::fiber::fee::check_tlc_fee_proportional_millionths(tlc_fee_proportional_millionths)
+        .map_err(|err| err.to_string())
 }
 
 #[cfg(test)]

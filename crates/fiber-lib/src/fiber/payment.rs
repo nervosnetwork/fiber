@@ -1024,7 +1024,9 @@ pub enum PaymentActorMessage {
 pub struct PaymentActorState {
     session_key: PaymentSessionKey,
     init_command: Option<PaymentActorMessage>,
-    is_dry_run: bool,
+    /// True while the initial `Created` session has not yet been atomically persisted alongside
+    /// its first indexed attempt.
+    pending_initial_session_persist: bool,
     last_error_packet: Option<TlcErrPacket>,
 
     // the number of pending retrying send payments, we track it for
@@ -1051,14 +1053,10 @@ impl PaymentActorState {
             session_key,
             init_command,
         } = args;
-        let is_dry_run = matches!(
-            &init_command,
-            PaymentActorMessage::SendPayment(data, _) if data.dry_run
-        );
         Self {
             session_key,
             init_command: Some(init_command),
-            is_dry_run,
+            pending_initial_session_persist: false,
             last_error_packet: None,
             retry_send_payment_count: 0,
             processed_onchain_removals: HashSet::new(),
@@ -1113,15 +1111,13 @@ where
         myself: ActorRef<Self::Msg>,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
-        if !state.is_dry_run {
-            // Set up periodic status check for timeout detection
-            myself.send_interval(PAYMENT_STATUS_CHECK_INTERVAL, || {
-                PaymentActorMessage::CheckPaymentStatus
-            });
+        // Set up periodic status check for timeout detection
+        myself.send_interval(PAYMENT_STATUS_CHECK_INTERVAL, || {
+            PaymentActorMessage::CheckPaymentStatus
+        });
 
-            // Recover fulfillment proof before an old failure or retry is consumed.
-            self.observe_tlc_preimages(state.session_key);
-        }
+        // Recover fulfillment proof before an old failure or retry is consumed.
+        self.observe_tlc_preimages(state.session_key);
         let init_msg = state
             .init_command
             .take()
@@ -1135,9 +1131,6 @@ where
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
         debug!("Payment actor is stopped {:?}", myself.get_name());
-        if state.is_dry_run {
-            return Ok(());
-        }
         self.network
             .send_message(FiberActorMessage::Event(
                 FiberActorEvent::PaymentActorStopped(
@@ -1251,24 +1244,6 @@ where
         state: &mut PaymentActorState,
         command: PaymentActorMessage,
     ) -> crate::Result<()> {
-        if state.is_dry_run {
-            if let PaymentActorMessage::SendPayment(payment_request, reply) = command {
-                match self
-                    .on_send_payment(myself.clone(), state, payment_request)
-                    .await
-                {
-                    Ok(payment) => {
-                        let _ = reply.send(Ok(payment));
-                    }
-                    Err(e) => {
-                        error!("Failed to dry-run payment: {}", e.message);
-                        let _ = reply.send(Err(e));
-                    }
-                }
-            }
-            myself.stop(Some("Dry run payment complete".to_string()));
-            return Ok(());
-        }
         let completion_actor = myself.clone();
         let previous_result = self
             .store
@@ -1679,8 +1654,7 @@ where
             attempt.update_route(hops);
         }
 
-        self.send_attempt(myself, state, session, attempt, &mut false)
-            .await?;
+        self.send_attempt(myself, state, session, attempt).await?;
         Ok(())
     }
 
@@ -1947,9 +1921,9 @@ where
 
     async fn send_payment_onion_packet(
         &self,
+        state: &mut PaymentActorState,
         session: &mut PaymentSession,
         attempt: &mut Attempt,
-        persist_session_with_attempt: &mut bool,
     ) -> Result<(), Error> {
         check_trampoline_outgoing_tlc_expiry(session, &attempt.route_hops)?;
 
@@ -1970,7 +1944,7 @@ where
                     "Failed to create onion packet: {:?}, error: {:?}",
                     attempt.hash, e
                 );
-                if !*persist_session_with_attempt {
+                if !state.pending_initial_session_persist {
                     self.set_attempt_fail_with_error(session, attempt, None, &err, false);
                 }
                 return Err(Error::FirstHopError(err, false));
@@ -1978,10 +1952,10 @@ where
         };
 
         if !session.is_dry_run() {
-            if *persist_session_with_attempt {
+            if state.pending_initial_session_persist {
                 self.store
                     .insert_payment_session_and_attempt(session.clone(), attempt.clone());
-                *persist_session_with_attempt = false;
+                state.pending_initial_session_persist = false;
             } else {
                 self.store.insert_attempt(attempt.clone());
             }
@@ -2124,10 +2098,9 @@ where
         state: &mut PaymentActorState,
         session: &mut PaymentSession,
         attempt: &mut Attempt,
-        persist_session_with_attempt: &mut bool,
     ) -> Result<(), Error> {
         if let Err(err) = self
-            .send_payment_onion_packet(session, attempt, persist_session_with_attempt)
+            .send_payment_onion_packet(state, session, attempt)
             .await
         {
             if matches!(err, Error::PaymentAdmissionInterrupted(_)) {
@@ -2142,7 +2115,7 @@ where
                 self.register_payment_retry(myself, state, Some(attempt.id));
                 return Ok(());
             } else {
-                if !*persist_session_with_attempt {
+                if !state.pending_initial_session_persist {
                     self.set_attempt_fail_with_error(
                         session,
                         attempt,
@@ -2172,7 +2145,7 @@ where
             return Err(Error::InvalidParameter(session_key.to_string()));
         };
 
-        self.resume_loaded_payment_session(myself, state, &mut session, attempt_id, false)
+        self.resume_loaded_payment_session(myself, state, &mut session, attempt_id)
             .await
     }
 
@@ -2182,7 +2155,6 @@ where
         state: &mut PaymentActorState,
         session: &mut PaymentSession,
         attempt_id: Option<u64>,
-        mut persist_session_with_first_attempt: bool,
     ) -> Result<(), Error> {
         if !session.can_retry() {
             return Ok(());
@@ -2208,14 +2180,8 @@ where
             // A dispatch error can end this loop. Later planned shards must not
             // count as active work when deciding how to handle that error.
             session.append_attempt(attempt.clone());
-            self.send_attempt(
-                myself.clone(),
-                state,
-                session,
-                attempt,
-                &mut persist_session_with_first_attempt,
-            )
-            .await?;
+            self.send_attempt(myself.clone(), state, session, attempt)
+                .await?;
         }
 
         if let Ok(true) = self.payment_need_more_retry(session) {
@@ -2290,7 +2256,7 @@ where
                         attempt_id = attempt.id,
                         "Retrying orphan Created payment attempt"
                     );
-                    self.send_attempt(myself, state, session, &mut attempt, &mut false)
+                    self.send_attempt(myself, state, session, &mut attempt)
                         .await?;
                 }
             }
@@ -2792,34 +2758,41 @@ where
         res
     }
 
+    /// Evaluate a `dry_run` payment purely in memory without spawning a `PaymentActor`,
+    /// touching `inflight_payments`, or reading/mutating persisted payment sessions or attempts.
+    pub(crate) async fn dry_run_payment(
+        &self,
+        payment_data: SendPaymentData,
+    ) -> PaymentStartResult {
+        let now = now_timestamp_as_millis_u64();
+        let mut payment_session = PaymentSession {
+            request: payment_data,
+            last_error: None,
+            last_error_code: None,
+            try_limit: 0,
+            status: PaymentStatus::Created,
+            created_at: now,
+            last_updated_at: now,
+            cached_attempts: vec![],
+        };
+        let attempts = self.build_payment_routes(&mut payment_session).await?;
+        for attempt in attempts {
+            payment_session.append_attempt(attempt);
+        }
+        Ok(SendPaymentResponse::from_session_with_status(
+            payment_session,
+            PaymentStatus::Created,
+        ))
+    }
+
     async fn send_payment_with_payment_data(
         &self,
         myself: ActorRef<PaymentActorMessage>,
         state: &mut PaymentActorState,
         payment_data: SendPaymentData,
     ) -> PaymentStartResult {
-        // For dry_run, build routes purely in memory without reading or mutating any live
-        // persisted payment session or attempts for the same payment_hash.
         if payment_data.dry_run {
-            let now = now_timestamp_as_millis_u64();
-            let mut payment_session = PaymentSession {
-                request: payment_data,
-                last_error: None,
-                last_error_code: None,
-                try_limit: 0,
-                status: PaymentStatus::Created,
-                created_at: now,
-                last_updated_at: now,
-                cached_attempts: vec![],
-            };
-            let attempts = self.build_payment_routes(&mut payment_session).await?;
-            for attempt in attempts {
-                payment_session.append_attempt(attempt);
-            }
-            return Ok(SendPaymentResponse::from_session_with_status(
-                payment_session,
-                PaymentStatus::Created,
-            ));
+            return self.dry_run_payment(payment_data).await;
         }
 
         // initialize the payment session in db and begin the payment process lifecycle
@@ -2887,9 +2860,11 @@ where
         // during graph refresh or route building leaves an unindexed `Created`
         // session that restart recovery skips forever.
         self.update_graph().await;
+        state.pending_initial_session_persist = true;
         let dispatch = self
-            .resume_loaded_payment_session(myself, state, &mut payment_session, None, true)
+            .resume_loaded_payment_session(myself, state, &mut payment_session, None)
             .await;
+        state.pending_initial_session_persist = false;
         self.advance_payment_result(state);
         payment_session.flush_attempts(&self.store);
         if let Err(error) = dispatch {

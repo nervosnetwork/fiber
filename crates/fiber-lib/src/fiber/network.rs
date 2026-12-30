@@ -6775,13 +6775,20 @@ where
         myself: FiberActorRef,
         state: &mut FiberActorState<S, C>,
         session_key: PaymentSessionKey,
-        init_command: PaymentActorMessage,
+        mut init_command: PaymentActorMessage,
     ) -> Result<(), String> {
-        let is_dry_run = matches!(
-            init_command,
-            PaymentActorMessage::SendPayment(ref data, _) if data.dry_run
-        );
-        if !is_dry_run && state.inflight_payments.contains_key(&session_key) {
+        if let PaymentActorMessage::SendPayment(data, reply) = init_command {
+            if data.dry_run {
+                let payment_actor =
+                    PaymentActor::new(self.store.clone(), self.network_graph.clone(), myself);
+                crate::tasks::spawn(async move {
+                    let _ = reply.send(payment_actor.dry_run_payment(data).await);
+                });
+                return Ok(());
+            }
+            init_command = PaymentActorMessage::SendPayment(data, reply);
+        }
+        if state.inflight_payments.contains_key(&session_key) {
             error!("Already had a payment actor with the same hash {session_key:?}");
 
             if let PaymentActorMessage::SendPayment(_, reply) = init_command {
@@ -6799,17 +6806,12 @@ where
             session_key,
             init_command,
         };
-        let actor_name = if is_dry_run {
-            None
-        } else {
+        match Actor::spawn_linked(
             Some(format!(
                 "Payment-{} Node({:?})",
                 session_key,
                 myself.get_name(),
-            ))
-        };
-        match Actor::spawn_linked(
-            actor_name,
+            )),
             PaymentActor::new(
                 self.store.clone(),
                 self.network_graph.clone(),
@@ -6827,9 +6829,7 @@ where
                     state.network,
                     format!("payment actor start: {session_key:?}")
                 );
-                if !is_dry_run {
-                    state.inflight_payments.insert(session_key, actor);
-                }
+                state.inflight_payments.insert(session_key, actor);
                 Ok(())
             }
             Err(err) => {
@@ -6882,24 +6882,22 @@ where
             request.funding_fee_rate,
             request.udt_type_script.is_some(),
         );
-        if !state.channels.contains_key(&channel_id)
-            || state.store.get_channel_actor_state(&channel_id).is_none()
-        {
+        let Some(channel_state) = state
+            .channels
+            .contains_key(&channel_id)
+            .then(|| state.store.get_channel_actor_state(&channel_id))
+            .flatten()
+        else {
             debug!(
                 "Skipping do_update_channel_funding: channel {:?} no longer exists (likely aborted)",
                 channel_id
             );
             return Ok(());
-        }
-        let prev_funding_tx_hash = state
-            .store
-            .get_channel_actor_state(&channel_id)
-            .and_then(|s| {
-                s.funding_tx.as_ref().map(|tx| {
-                    let hash: Hash256 = tx.calc_tx_hash().into();
-                    hash
-                })
-            });
+        };
+        let prev_funding_tx_hash = channel_state.funding_tx.as_ref().map(|tx| {
+            let hash: Hash256 = tx.calc_tx_hash().into();
+            hash
+        });
         let tx_for_retry = transaction.clone();
         let request_for_retry = request.clone();
         let old_tx = transaction.into_view();

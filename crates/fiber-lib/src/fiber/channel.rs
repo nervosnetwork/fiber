@@ -1199,16 +1199,8 @@ where
                     );
                     return Ok(());
                 }
-                if update_tlc_info.tlc_expiry_delta > MAX_PAYMENT_TLC_EXPIRY_LIMIT {
-                    warn!(
-                        "[Channel {}] Ignoring UpdateTlcInfo with too large tlc_expiry_delta: {} > {}",
-                        state.get_id(),
-                        update_tlc_info.tlc_expiry_delta,
-                        MAX_PAYMENT_TLC_EXPIRY_LIMIT
-                    );
-                    return Ok(());
-                }
-                if let Err(err) = check_tlc_fee_proportional_millionths(
+                if let Err(err) = crate::fiber::graph::validate_channel_update_tlc_params(
+                    update_tlc_info.tlc_expiry_delta,
                     update_tlc_info.tlc_fee_proportional_millionths,
                 ) {
                     warn!(

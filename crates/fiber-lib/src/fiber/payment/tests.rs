@@ -235,7 +235,7 @@ async fn test_lost_admission_reply_does_not_fail_or_retry_attempt() {
     });
     let (myself, task) = Actor::spawn(None, RetryMailbox, ()).await.unwrap();
     let result = actor
-        .send_attempt(myself, &mut state, &mut session, &mut attempt, &mut false)
+        .send_attempt(myself, &mut state, &mut session, &mut attempt)
         .await;
     assert!(matches!(
         result,

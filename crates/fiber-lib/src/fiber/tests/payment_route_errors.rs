@@ -306,7 +306,7 @@ async fn build_payment_routes_does_not_eagerly_append_attempts_to_session() {
 }
 
 #[tokio::test]
-async fn dry_run_against_inflight_session_exits_cleanly_on_error_without_leaking_actor() {
+async fn dry_run_against_inflight_session_runs_statelessly_without_touching_store_or_actor() {
     let mut node = NetworkNode::new_with_node_name("dry-run-inflight-isolation").await;
     let target = Privkey::from(&[6; 32]).pubkey();
     let payment_hash = crate::gen_rand_sha256_hash();
@@ -341,27 +341,15 @@ async fn dry_run_against_inflight_session_exits_cleanly_on_error_without_leaking
         .dry_run(true)
         .build()
         .unwrap();
-    let (reply_tx, reply_rx) = ractor::concurrency::oneshot();
-    let reply_port: ractor::RpcReplyPort<PaymentStartResult> = reply_tx.into();
     let actor = PaymentActor::new(
         node.store.clone(),
         node.network_graph.clone(),
         FiberActorRef::from_network(&node.network_actor),
     );
-    let (_actor_ref, actor_task) = Actor::spawn(
-        None,
-        actor,
-        PaymentActorArguments {
-            session_key,
-            init_command: PaymentActorMessage::SendPayment(dry_run_request.clone(), reply_port),
-        },
-    )
-    .await
-    .unwrap();
 
-    let err = reply_rx
+    let err = actor
+        .dry_run_payment(dry_run_request.clone())
         .await
-        .expect("dry_run reply")
         .expect_err("empty graph dry_run should return NoPathFound error");
     assert!(
         !err.message.contains("Payment session already exists")
@@ -369,11 +357,6 @@ async fn dry_run_against_inflight_session_exits_cleanly_on_error_without_leaking
         "dry_run must not read or be rejected by an existing live payment session/attempt: {}",
         err.message
     );
-
-    tokio::time::timeout(std::time::Duration::from_secs(2), actor_task)
-        .await
-        .expect("dry_run PaymentActor must stop immediately on Err without leaking")
-        .unwrap();
 
     // Now add a routable edge and confirm dry_run succeeds with the full 1_000 amount
     // despite the persisted full-amount Inflight attempt on the same payment_hash.
@@ -407,32 +390,11 @@ async fn dry_run_against_inflight_session_exits_cleanly_on_error_without_leaking
             },
         ));
 
-    let (ok_tx, ok_rx) = ractor::concurrency::oneshot();
-    let ok_port: ractor::RpcReplyPort<PaymentStartResult> = ok_tx.into();
-    let ok_actor = PaymentActor::new(
-        node.store.clone(),
-        node.network_graph.clone(),
-        FiberActorRef::from_network(&node.network_actor),
-    );
-    let (_ok_ref, ok_task) = Actor::spawn(
-        None,
-        ok_actor,
-        PaymentActorArguments {
-            session_key,
-            init_command: PaymentActorMessage::SendPayment(dry_run_request, ok_port),
-        },
-    )
-    .await
-    .unwrap();
-    let resp = ok_rx
+    let resp = actor
+        .dry_run_payment(dry_run_request)
         .await
-        .expect("dry_run ok reply")
         .expect("dry_run must succeed even when a full-amount Inflight attempt exists in store");
     assert_eq!(resp.status, PaymentStatus::Created);
-    tokio::time::timeout(std::time::Duration::from_secs(2), ok_task)
-        .await
-        .expect("dry_run PaymentActor must stop immediately on Ok")
-        .unwrap();
 
     // Live session and its attempt must remain untouched in Inflight status.
     assert_eq!(

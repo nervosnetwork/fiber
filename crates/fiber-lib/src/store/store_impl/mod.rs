@@ -500,6 +500,40 @@ pub(super) fn channel_immutable_key(id: &Hash256) -> Vec<u8> {
     [&[CHANNEL_IMMUTABLE_STATE_PREFIX], id.as_ref()].concat()
 }
 
+/// Queue an attempt record and any `AttemptChannelIndex` diff into one atomic batch.
+fn stage_attempt(store: &Store, batch: &mut impl BatchWriter, attempt: &Attempt) {
+    assert_ne!(attempt.id, 0, "Attempt ID should not be zero");
+
+    let first_hop_outpoint = attempt.first_hop_channel_outpoint().cloned();
+    let previous = store.get_attempt(attempt.session_key(), attempt.id);
+    let previous_outpoint = previous
+        .as_ref()
+        .and_then(|a| a.first_hop_channel_outpoint());
+
+    let kv = KeyValue::Attempt((attempt.session_key(), attempt.id), attempt.clone());
+    batch.put(kv.key(), kv.value());
+
+    // Route changes and their wake-up index must become durable together.
+    // Status/preimage updates must not recreate an already retired index.
+    if previous.is_none() || previous_outpoint != first_hop_outpoint.as_ref() {
+        if let Some(outpoint) = previous_outpoint {
+            batch.delete(
+                KeyValue::AttemptChannelIndex((
+                    outpoint.clone(),
+                    attempt.session_key(),
+                    attempt.id,
+                ))
+                .key(),
+            );
+        }
+        if let Some(outpoint) = first_hop_outpoint {
+            let index_kv =
+                KeyValue::AttemptChannelIndex((outpoint, attempt.session_key(), attempt.id));
+            batch.put(index_kv.key(), index_kv.value());
+        }
+    }
+}
+
 /// Queue the two channel records plus their indexes into one atomic batch.
 pub(super) fn stage_channel_actor_state(
     store: &Store,
@@ -2432,7 +2466,6 @@ impl NetworkGraphStateStore for Store {
     }
 
     fn insert_payment_session_and_attempt(&self, session: PaymentSession, attempt: Attempt) {
-        assert_ne!(attempt.id, 0, "Attempt ID should not be zero");
         assert_eq!(
             session.session_key(),
             attempt.session_key(),
@@ -2441,41 +2474,15 @@ impl NetworkGraphStateStore for Store {
 
         let payment_hash = session.payment_hash();
         let is_public = session.request.upstream_tlc_key.is_none();
-        let first_hop_outpoint = attempt.first_hop_channel_outpoint().cloned();
-        let previous = self.get_attempt(attempt.session_key(), attempt.id);
-        let previous_outpoint = previous
-            .as_ref()
-            .and_then(|a| a.first_hop_channel_outpoint());
 
         let mut batch = self.batch();
-
         let session_kv = KeyValue::PaymentSession(session.session_key(), session);
         batch.put(session_kv.key(), session_kv.value());
-
-        let attempt_kv = KeyValue::Attempt((attempt.session_key(), attempt.id), attempt.clone());
-        batch.put(attempt_kv.key(), attempt_kv.value());
-
         // Keep session creation, first attempt, and wake-up index in one atomic batch
         // so a crash cannot leave an unindexed `Created` session that restart skips.
-        if previous.is_none() || previous_outpoint != first_hop_outpoint.as_ref() {
-            if let Some(outpoint) = previous_outpoint {
-                batch.delete(
-                    KeyValue::AttemptChannelIndex((
-                        outpoint.clone(),
-                        attempt.session_key(),
-                        attempt.id,
-                    ))
-                    .key(),
-                );
-            }
-            if let Some(outpoint) = first_hop_outpoint {
-                let index_kv =
-                    KeyValue::AttemptChannelIndex((outpoint, attempt.session_key(), attempt.id));
-                batch.put(index_kv.key(), index_kv.value());
-            }
-        }
-
+        stage_attempt(self, &mut batch, &attempt);
         batch.commit();
+
         if is_public {
             self.publish_payment_result(payment_hash);
         }
@@ -2523,40 +2530,8 @@ impl NetworkGraphStateStore for Store {
     }
 
     fn insert_attempt(&self, attempt: Attempt) {
-        assert_ne!(attempt.id, 0, "Attempt ID should not be zero");
-
-        let first_hop_outpoint = attempt.first_hop_channel_outpoint().cloned();
-        let previous = self.get_attempt(attempt.session_key(), attempt.id);
-        let previous_outpoint = previous
-            .as_ref()
-            .and_then(|a| a.first_hop_channel_outpoint());
-
         let mut batch = self.batch();
-
-        // Update the main attempt record
-        let kv = KeyValue::Attempt((attempt.session_key(), attempt.id), attempt.clone());
-        batch.put(kv.key(), kv.value());
-
-        // Route changes and their wake-up index must become durable together.
-        // Status/preimage updates must not recreate an already retired index.
-        if previous.is_none() || previous_outpoint != first_hop_outpoint.as_ref() {
-            if let Some(outpoint) = previous_outpoint {
-                batch.delete(
-                    KeyValue::AttemptChannelIndex((
-                        outpoint.clone(),
-                        attempt.session_key(),
-                        attempt.id,
-                    ))
-                    .key(),
-                );
-            }
-            if let Some(outpoint) = first_hop_outpoint {
-                let kv =
-                    KeyValue::AttemptChannelIndex((outpoint, attempt.session_key(), attempt.id));
-                batch.put(kv.key(), kv.value());
-            }
-        }
-
+        stage_attempt(self, &mut batch, &attempt);
         batch.commit();
         if attempt.upstream_tlc_key.is_none() {
             self.notify(StoreChange::PutAttempt {
