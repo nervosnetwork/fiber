@@ -22,12 +22,12 @@ if ([string]::IsNullOrWhiteSpace($script:InstallerScriptPath) -and $MyInvocation
 }
 
 $INSTALL_REPO = if ($env:INSTALL_REPO) { $env:INSTALL_REPO } else { "nervosnetwork/fiber" }
-$INSTALL_REF = if ($env:INSTALL_REF) { $env:INSTALL_REF } else { "main" }
+$INSTALL_REF = if ($env:INSTALL_REF) { $env:INSTALL_REF } else { "develop" }
 $INSTALL_SCRIPT_PATH = if ($env:INSTALL_SCRIPT_PATH) { $env:INSTALL_SCRIPT_PATH } else { "tools/install/install.ps1" }
 $INSTALL_SCRIPT_URL = if ($env:INSTALL_SCRIPT_URL) { $env:INSTALL_SCRIPT_URL } else { "https://raw.githubusercontent.com/$INSTALL_REPO/$INSTALL_REF/$INSTALL_SCRIPT_PATH" }
 
 # Configuration
-$FNN_VERSION = if ($env:FNN_VERSION) { $env:FNN_VERSION } else { "0.9.0" }
+$FNN_VERSION = if ($env:FNN_VERSION) { $env:FNN_VERSION } else { "0.10.1" }
 $CKB_CLI_VERSION = if ($env:CKB_CLI_VERSION) { $env:CKB_CLI_VERSION } else { "1.12.0" }
 $GITHUB_RELEASE_URL = "https://github.com/nervosnetwork/fiber/releases/download/v$FNN_VERSION"
 $CKB_CLI_RELEASE_URL = "https://github.com/nervosnetwork/ckb-cli/releases/download/v$CKB_CLI_VERSION"
