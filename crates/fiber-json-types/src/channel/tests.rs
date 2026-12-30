@@ -68,3 +68,16 @@ fn ordinary_external_funding_result_omits_opening_context() {
     let value = serde_json::to_value(result).expect("serialize ordinary result");
     assert!(value.get("opening_context").is_none());
 }
+
+#[test]
+fn channel_commitment_delay_epoch_schema_accepts_hex_or_null() {
+    let schema = serde_json::to_value(schemars::schema_for!(Channel)).expect("serialize schema");
+    let prop = &schema["properties"]["commitment_delay_epoch"];
+    let any_of = prop["anyOf"]
+        .as_array()
+        .expect("commitment_delay_epoch should use anyOf [hex string, null]");
+    assert_eq!(any_of.len(), 2);
+    assert_eq!(any_of[0]["type"], "string");
+    assert_eq!(any_of[0]["pattern"], "^0x(0|[1-9a-fA-F][0-9a-fA-F]*)$");
+    assert_eq!(any_of[1]["type"], "null");
+}

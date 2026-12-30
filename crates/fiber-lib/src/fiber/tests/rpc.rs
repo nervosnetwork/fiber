@@ -1812,7 +1812,7 @@ async fn test_rpc_list_channels_reports_default_commitment_delay_epoch() {
 
 #[tokio::test]
 async fn test_rpc_list_pending_channels_reports_initiator_commitment_delay_epoch() {
-    let delay = EpochNumberWithFraction::new(2, 0, 1);
+    let delay = EpochNumberWithFraction::new(1, 1, 2);
     let nodes = NetworkNode::new_interconnected_nodes(2, Some(gen_rpc_config())).await;
     let [node_a, mut node_b]: [NetworkNode; 2] = nodes.try_into().expect("2 nodes");
 
@@ -1847,7 +1847,7 @@ async fn test_rpc_list_pending_channels_reports_initiator_commitment_delay_epoch
 
 #[tokio::test]
 async fn test_rpc_list_pending_channels_without_channel_state_has_no_commitment_delay_epoch() {
-    let delay = EpochNumberWithFraction::new(2, 0, 1);
+    let delay = EpochNumberWithFraction::new(1, 1, 2);
     let nodes = NetworkNode::new_interconnected_nodes(2, Some(gen_rpc_config())).await;
     let [mut node_a, mut node_b]: [NetworkNode; 2] = nodes.try_into().expect("2 nodes");
 
@@ -1884,4 +1884,26 @@ async fn test_rpc_list_pending_channels_without_channel_state_has_no_commitment_
         ChannelState::Closed(flags) if flags.0 == CloseFlags::FUNDING_ABORTED.bits()
     ));
     assert_eq!(channel.commitment_delay_epoch, None);
+
+    let raw = node_a
+        .send_rpc_request_raw(
+            "list_channels",
+            ListChannelsParams {
+                pubkey: None,
+                include_closed: None,
+                only_pending: Some(true),
+            },
+        )
+        .await
+        .expect("list_channels raw");
+    let raw_channel = raw["channels"]
+        .as_array()
+        .expect("channels array")
+        .iter()
+        .find(|c| c["channel_id"] == serde_json::json!(temp_channel_id))
+        .expect("channel in raw response");
+    assert_eq!(
+        raw_channel["commitment_delay_epoch"],
+        serde_json::Value::Null
+    );
 }
