@@ -5,6 +5,7 @@
 //! digesting, and smoke-suite execution.
 
 pub mod exhaustigen;
+pub mod multi_channel_sync;
 
 #[cfg(test)]
 mod tests;
@@ -67,7 +68,7 @@ pub struct FuzzRunner;
 impl FuzzRunner {
     /// Returns all registered production fuzzers.
     pub fn registered_fuzzers() -> Vec<Box<dyn DeterministicFuzzer>> {
-        Vec::new()
+        vec![Box::new(multi_channel_sync::MultiChannelSyncFuzzer)]
     }
 
     /// Looks up a registered fuzzer by its exact [`DeterministicFuzzer::name`].
