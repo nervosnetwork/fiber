@@ -6285,7 +6285,7 @@ pub enum ProcessingChannelError {
     TlcForwardFeeIsTooLow,
     #[error("The invoice status is invalid")]
     FinalInvoiceInvalid(CkbInvoiceStatus),
-    #[error("The tlc number exceed limit of this channel")]
+    #[error("{}", TlcErrorCode::TlcNumberExceedLimit.as_ref())]
     TlcNumberExceedLimit,
     #[error("The tlc flight value exceed limit of this channel")]
     TlcValueInflightExceedLimit,

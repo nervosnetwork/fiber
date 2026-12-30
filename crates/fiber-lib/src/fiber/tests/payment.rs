@@ -13190,6 +13190,8 @@ async fn test_direct_tlc_slot_exhaustion_does_not_poison_amount_history() {
         .await
         .expect("full-slot payment should start before the channel refuses it");
     payer.wait_until_failed(blocked_hash).await;
+    let result = payer.get_payment_result(blocked_hash).await;
+    assert_eq!(result.failed_error.as_deref(), Some("TlcNumberExceedLimit"));
     let blocked_session = payer
         .get_payment_session(blocked_hash)
         .expect("full-slot payment session exists");
@@ -13308,6 +13310,8 @@ async fn test_forwarded_tlc_slot_exhaustion_does_not_poison_amount_history() {
         .await
         .expect("forwarded full-slot payment should start");
     payer.wait_until_failed(blocked_hash).await;
+    let result = payer.get_payment_result(blocked_hash).await;
+    assert_eq!(result.failed_error.as_deref(), Some("TlcNumberExceedLimit"));
     let blocked_session = payer
         .get_payment_session(blocked_hash)
         .expect("forwarded full-slot payment session exists");
