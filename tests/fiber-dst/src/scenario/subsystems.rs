@@ -5218,12 +5218,14 @@ impl Driver {
                     .store(0)?
                     .get_channel_states(Some(peer_pubkey))
                     .into_iter()
-                    .all(|(_, ch_id, _)| {
-                        [0, peer_idx].iter().all(|&node| {
-                            s.runtime
-                                .channel(node, &ch_id)
-                                .is_none_or(|st| !st.tlc_state.waiting_ack)
-                        })
+                    .all(|(_, ch_id, state)| {
+                        !matches!(state, fnn::fiber::ChannelState::ChannelReady)
+                            || [0, peer_idx].iter().all(|&node| {
+                                s.runtime.channel(node, &ch_id).is_none_or(|st| {
+                                    !matches!(st.state, fnn::fiber::ChannelState::ChannelReady)
+                                        || !st.tlc_state.waiting_ack
+                                })
+                            })
                     });
                 Ok((received && acked).then_some(()))
             },

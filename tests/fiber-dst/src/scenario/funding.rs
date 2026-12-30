@@ -260,35 +260,58 @@ impl Driver {
         commitment_delay_epoch: Option<ckb_types::core::EpochNumberWithFraction>,
     ) -> Result<Hash256> {
         let payee = self.runtime.peers[b];
-        let reply = self.runtime.request(a, |reply| {
-            FiberActorCommand::OpenChannel(
-                OpenChannelCommand {
-                    pubkey: payee,
-                    funding_amount: amount,
-                    public,
-                    one_way: false,
-                    shutdown_script: None,
-                    funding_udt_type_script: None,
-                    commitment_fee_rate: None,
-                    commitment_delay_epoch,
-                    funding_fee_rate: None,
-                    tlc_expiry_delta: None,
-                    tlc_min_value: None,
-                    tlc_fee_proportional_millionths: Some(fee),
-                    max_tlc_value_in_flight: None,
-                    max_tlc_number_in_flight: None,
-                },
-                reply,
-            )
-        })?;
-        let temporary = self.reply("open channel", reply)?.channel_id;
-        self.until("acceptance request", |s| {
-            Ok(s.runtime.nodes.borrow()[b]
-                .pending_channels
-                .contains(&temporary)
+        // Retry if ambient WAN packet loss drops the initial `OpenChannelV2` frame
+        // (causing the opener to abort before the acceptor ever sees `temporary`).
+        for attempt in 0..3 {
+            let reply = self.runtime.request(a, |reply| {
+                FiberActorCommand::OpenChannel(
+                    OpenChannelCommand {
+                        pubkey: payee,
+                        funding_amount: amount,
+                        public,
+                        one_way: false,
+                        shutdown_script: None,
+                        funding_udt_type_script: None,
+                        commitment_fee_rate: None,
+                        commitment_delay_epoch,
+                        funding_fee_rate: None,
+                        tlc_expiry_delta: None,
+                        tlc_min_value: None,
+                        tlc_fee_proportional_millionths: Some(fee),
+                        max_tlc_value_in_flight: None,
+                        max_tlc_number_in_flight: None,
+                    },
+                    reply,
+                )
+            })?;
+            let temporary = self.reply("open channel", reply)?.channel_id;
+            let accepted = self.until("acceptance request", |s| {
+                let nodes = s.runtime.nodes.borrow();
+                if nodes[b].pending_channels.contains(&temporary) {
+                    return Ok(Some(true));
+                }
+                if nodes[a].aborted_channels.contains(&temporary) {
+                    return Ok(Some(false));
+                }
+                Ok(None)
+            })?;
+            if accepted {
+                return Ok(temporary);
+            }
+            ensure!(
+                attempt + 1 < 3,
+                "open channel {}-{} aborted before acceptance request",
+                NAMES[a],
+                NAMES[b]
+            );
+            self.until("link restored before retrying open channel", |s| {
+                Ok((s.runtime.node_available(a)
+                    && s.runtime.node_available(b)
+                    && s.runtime.link(a, b))
                 .then_some(()))
-        })?;
-        Ok(temporary)
+            })?;
+        }
+        unreachable!("loop returns or bails on final attempt")
     }
 
     pub(super) fn accept_open(

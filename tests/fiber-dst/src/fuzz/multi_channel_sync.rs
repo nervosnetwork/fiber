@@ -561,6 +561,7 @@ struct TrackedPayment {
     target_outcome: TargetOutcome,
     legs: Vec<RelayLeg>,
     terminal_outcome: Option<SettlementStatus>,
+    preimage_revealed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -605,8 +606,10 @@ pub(crate) struct MultiChannelWorld {
     last_link_tick: BTreeMap<(usize, usize), u64>,
     payments: BTreeMap<u64, TrackedPayment>,
     mpp_groups: BTreeMap<u64, MppGroup>,
-    /// Maps `(channel_idx, sender_side, tlc_id)` -> `(payment_id, leg_idx)`.
-    tlc_to_leg: BTreeMap<(usize, usize, u64), (u64, usize)>,
+    /// Maps `(channel_idx, sender_side, tlc_id, payment_hash)` -> `(payment_id, leg_idx)`.
+    /// Including `payment_hash` prevents stale/reused `tlc_id` values after a volatile crash
+    /// rollback from being misattributed to a different payment.
+    tlc_to_leg: BTreeMap<(usize, usize, u64, Hash256), (u64, usize)>,
     /// Global MuSig2 signing nonce registry for Invariant #4.
     nonce_ledger: BTreeMap<[u8; 66], NonceBinding>,
     /// Set if any nonce reuse is detected (also returned immediately from check_all_invariants).
@@ -1463,6 +1466,7 @@ impl MultiChannelWorld {
                 target_outcome,
                 legs,
                 terminal_outcome: None,
+                preimage_revealed: false,
             },
         );
         self.metrics.relays_started += 1;
@@ -1547,7 +1551,7 @@ impl MultiChannelWorld {
             p.legs[leg_idx].tlc_id = Some(tlc_id);
         }
         self.tlc_to_leg
-            .insert((ch_idx, side, tlc_id), (payment_id, leg_idx));
+            .insert((ch_idx, side, tlc_id, payment_hash), (payment_id, leg_idx));
         self.metrics.tlcs_added += 1;
 
         self.enqueue_message(
@@ -2114,7 +2118,7 @@ impl MultiChannelWorld {
                 RemoveTlcReason::RemoveTlcFulfill(_) => self.metrics.tlcs_fulfilled += 1,
                 RemoveTlcReason::RemoveTlcFail(_) => self.metrics.tlcs_failed += 1,
             }
-            self.on_outbound_tlc_settled(ch_idx, side, tlc.id(), reason)?;
+            self.on_outbound_tlc_settled(ch_idx, side, tlc.id(), tlc.payment_hash, reason)?;
         }
         for tlc in newly_removed_received {
             let _ = tlc;
@@ -2140,7 +2144,9 @@ impl MultiChannelWorld {
             return Ok(());
         }
         let sender_side = 1 - side;
-        let Some(&(payment_id, leg_idx)) = self.tlc_to_leg.get(&(ch_idx, sender_side, tlc.id()))
+        let Some(&(payment_id, leg_idx)) =
+            self.tlc_to_leg
+                .get(&(ch_idx, sender_side, tlc.id(), tlc.payment_hash))
         else {
             return Ok(());
         };
@@ -2243,13 +2249,20 @@ impl MultiChannelWorld {
                 self.decide_mpp_group(group_id, decision)?;
             }
         } else {
+            let upstream_failed = payment
+                .legs
+                .iter()
+                .any(|l| l.status == SettlementStatus::Failed);
             let reason = match payment.target_outcome {
-                TargetOutcome::Fulfill => RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
-                    payment_preimage: payment.preimage,
-                }),
-                TargetOutcome::Fail => {
-                    make_fail_reason(TlcErrorCode::IncorrectOrUnknownPaymentDetails)
+                TargetOutcome::Fulfill if !upstream_failed => {
+                    if let Some(p) = self.payments.get_mut(&payment_id) {
+                        p.preimage_revealed = true;
+                    }
+                    RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
+                        payment_preimage: payment.preimage,
+                    })
                 }
+                _ => make_fail_reason(TlcErrorCode::IncorrectOrUnknownPaymentDetails),
             };
             self.send_remove_tlc(ch_idx, side, tlc.id(), reason)?;
         }
@@ -2269,6 +2282,11 @@ impl MultiChannelWorld {
         };
 
         for pid in part_ids {
+            if decision == TargetOutcome::Fulfill {
+                if let Some(p) = self.payments.get_mut(&pid) {
+                    p.preimage_revealed = true;
+                }
+            }
             let Some(payment) = self.payments.get(&pid).cloned() else {
                 continue;
             };
@@ -2294,9 +2312,12 @@ impl MultiChannelWorld {
         ch_idx: usize,
         side: usize,
         tlc_id: u64,
+        payment_hash: Hash256,
         reason: RemoveTlcReason,
     ) -> Result<()> {
-        let Some(&(payment_id, leg_idx)) = self.tlc_to_leg.get(&(ch_idx, side, tlc_id)) else {
+        let Some(&(payment_id, leg_idx)) =
+            self.tlc_to_leg.get(&(ch_idx, side, tlc_id, payment_hash))
+        else {
             return Ok(());
         };
         let status = match &reason {
@@ -2672,10 +2693,11 @@ impl MultiChannelWorld {
             if !touches_ch {
                 continue;
             }
-            let any_fulfilled = payment
-                .legs
-                .iter()
-                .any(|l| l.status == SettlementStatus::Fulfilled);
+            let any_fulfilled = payment.preimage_revealed
+                || payment
+                    .legs
+                    .iter()
+                    .any(|l| l.status == SettlementStatus::Fulfilled);
             let will_fulfill = match payment.mpp_group_id {
                 None => payment.target_outcome == TargetOutcome::Fulfill,
                 Some(gid) => self
@@ -2684,17 +2706,17 @@ impl MultiChannelWorld {
                     .is_some_and(|g| g.decided == Some(TargetOutcome::Fulfill)),
             };
             if any_fulfilled || will_fulfill {
-                // Only claim on-chain if the TLC has actually reached the counterparty (or a
-                // downstream leg already fulfilled).
+                // Only claim on-chain if a downstream leg already revealed the preimage, OR
+                // the final destination payee already holds the TLC (per HTLC expiry ordering,
+                // the payee reveals the preimage before any upstream channel timelock expires).
                 let has_received_or_downstream = any_fulfilled
-                    || payment.legs.iter().any(|l| {
-                        l.channel_idx == ch_idx
-                            && l.tlc_id.is_some_and(|tid| {
-                                self.channels[ch_idx].endpoints[1 - l.sender_side]
-                                    .tlc_state
-                                    .get(&TLCId::Received(tid))
-                                    .is_some()
-                            })
+                    || payment.legs.last().is_some_and(|last| {
+                        last.tlc_id.is_some_and(|tid| {
+                            self.channels[last.channel_idx].endpoints[1 - last.sender_side]
+                                .tlc_state
+                                .get(&TLCId::Received(tid))
+                                .is_some()
+                        })
                     });
                 if has_received_or_downstream {
                     onchain_preimages.insert(payment.payment_hash, payment.preimage);
@@ -2753,10 +2775,11 @@ impl MultiChannelWorld {
             map.insert(h, p);
         }
         for payment in self.payments.values() {
-            if payment
-                .legs
-                .iter()
-                .any(|l| l.status == SettlementStatus::Fulfilled)
+            if payment.preimage_revealed
+                || payment
+                    .legs
+                    .iter()
+                    .any(|l| l.status == SettlementStatus::Fulfilled)
             {
                 map.insert(payment.payment_hash, payment.preimage);
             }
@@ -2774,7 +2797,7 @@ impl MultiChannelWorld {
             return Ok(());
         }
 
-        let settled_outbound: Vec<(u64, RemoveTlcReason)> = {
+        let settled_outbound: Vec<(u64, Hash256, RemoveTlcReason)> = {
             let ep = &mut self.channels[ch_idx].endpoints[side];
             ep.state = ChannelState::Closed(
                 CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::ONCHAIN_SETTLEMENT_CONFIRMED,
@@ -2815,7 +2838,7 @@ impl MultiChannelWorld {
                     make_fail_reason(TlcErrorCode::TemporaryChannelFailure)
                 };
                 if tlc.is_offered() {
-                    out.push((tlc.id(), reason));
+                    out.push((tlc.id(), tlc.payment_hash, reason));
                 }
                 ep.tlc_state.apply_remove_tlc(tlc.tlc_id);
             }
@@ -2823,12 +2846,12 @@ impl MultiChannelWorld {
             out
         };
 
-        for (tlc_id, reason) in settled_outbound {
+        for (tlc_id, payment_hash, reason) in settled_outbound {
             match &reason {
                 RemoveTlcReason::RemoveTlcFulfill(_) => self.metrics.tlcs_fulfilled += 1,
                 RemoveTlcReason::RemoveTlcFail(_) => self.metrics.tlcs_failed += 1,
             }
-            self.on_outbound_tlc_settled(ch_idx, side, tlc_id, reason)?;
+            self.on_outbound_tlc_settled(ch_idx, side, tlc_id, payment_hash, reason)?;
         }
         Ok(())
     }
