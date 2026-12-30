@@ -1712,10 +1712,15 @@ where
         state
             .full_tlc_channels
             .insert((node.pubkey, node.channel_outpoint.clone()));
-        // Only spend retry budget if the unpaid amount can be rerouted, possibly
-        // across several MPP parts. Keep sibling amounts and fees reserved.
+        // Probe all shards waiting for a route together so they can't count the
+        // same spare capacity twice. A reissued Add stays Retrying until its reply.
         let mut remaining = session.clone();
-        remaining.cached_attempts.retain(|a| a.id != attempt.id);
+        remaining.cached_attempts.retain(|part| {
+            part.id != attempt.id
+                && (!part.is_retrying()
+                    || state.pending_add_results.contains(&part.id)
+                    || self.channel_owns_attempt(part))
+        });
         self.build_payment_routes(&mut remaining, state)
             .await
             .is_ok()
