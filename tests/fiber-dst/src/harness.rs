@@ -73,6 +73,7 @@ pub(crate) struct Harness {
     pub(crate) node_freeze_pauses: Vec<Arc<std::sync::atomic::AtomicU64>>,
     pub(crate) shadow: RefCell<crate::oracle::ShadowModel>,
     last_shadow_batches: RefCell<Vec<u64>>,
+    pub(crate) invariant_engine: RefCell<crate::oracle::InvariantEngine>,
     partitioned_links: BTreeMap<(usize, usize), usize>,
     partitioned_towers: RefCell<BTreeMap<(usize, bool), usize>>,
     // A fixture can take ownership of peer advertisement delivery.
@@ -396,6 +397,7 @@ impl Harness {
             node_freeze_pauses,
             shadow: RefCell::new(crate::oracle::ShadowModel::default()),
             last_shadow_batches: RefCell::new(vec![0; count]),
+            invariant_engine: RefCell::new(crate::oracle::InvariantEngine::new()),
             partitioned_links: BTreeMap::new(),
             partitioned_towers: RefCell::new(BTreeMap::new()),
             captured_gossip: None,
@@ -559,6 +561,7 @@ impl Harness {
         }
         self.audit_midrun_storage_and_recovery()?;
         self.audit_shadow_model_incremental()?;
+        self.invariant_engine.borrow_mut().check_tick(self)?;
         Ok(())
     }
 
@@ -588,6 +591,9 @@ impl Harness {
     /// probe intentionally injects an offline `Stale` or synthetic `Closed` mutation.
     pub(crate) fn invalidate_shadow_channel(&self, node: usize, channel_id: &Hash256) {
         self.shadow.borrow_mut().invalidate_channel(node, channel_id);
+        self.invariant_engine
+            .borrow_mut()
+            .invalidate_channel(node, channel_id);
     }
 
     /// Forget tracked online [`crate::oracle::ShadowModel`] invoice state for `(node, hash)` when
@@ -602,6 +608,7 @@ impl Harness {
     /// intentionally rolls back `node`'s disk via `restore_disk_snapshot`.
     pub(crate) fn invalidate_shadow_node(&self, node: usize) {
         self.shadow.borrow_mut().invalidate_node(node);
+        self.invariant_engine.borrow_mut().invalidate_node(node);
     }
 
     /// Incrementally audit the global online [`crate::oracle::ShadowModel`] whenever a live node
