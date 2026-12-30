@@ -1135,19 +1135,15 @@ impl Actor for LspService {
                     .invoice_registry
                     .get(&request.next_node_id, &request.payment_hash)
                 {
-                    Ok(None) => Ok(DeliveryDecision::NotHosted),
+                    Ok(None) => {
+                        super::port::missing_invoice_decision(&state.store, &request.next_node_id)
+                    }
                     Ok(Some(registration)) => match state.registry.get(&registration.tenant_id) {
-                        Ok(Some(_)) if registration.hint.payload.buffer_duration_ms == 0 => {
-                            Ok(DeliveryDecision::NotHosted)
-                        }
-                        // A hosted invoice is only the target when the trampoline hop
-                        // asks for this tenant. Another node may issue an invoice that
-                        // reuses a hosted payment hash; taking that delivery over sends
-                        // an onion the tenant cannot peel, failing a payment that was
-                        // never ours. Hosted invoices are minted by the tenant runtime,
-                        // so their payee is the tenant and this is the same check.
-                        Ok(Some(tenant)) if request.next_node_id != tenant.tenant_pubkey => {
-                            Ok(DeliveryDecision::NotHosted)
+                        Ok(Some(tenant))
+                            if request.next_node_id != tenant.tenant_pubkey
+                                || registration.hint.payload.buffer_duration_ms == 0 =>
+                        {
+                            Ok(DeliveryDecision::Rejected)
                         }
                         Ok(Some(tenant)) => (|| {
                             if let Some(existing) =

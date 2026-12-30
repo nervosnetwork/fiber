@@ -6826,10 +6826,11 @@ where
                 self.dispatch_trampoline_payment(state, request).await
             }
             Ok(DeliveryDecision::Buffered) => Ok(()),
+            Ok(DeliveryDecision::Rejected) => Err(TlcErr::new_node_fail(
+                TlcErrorCode::IncorrectOrUnknownPaymentDetails,
+                state.get_public_key(),
+            )),
             Err(error) => {
-                // The port reports both "the service rejected this delivery" and
-                // "the service is unreachable"; either way the TLC cannot be
-                // forwarded now.
                 warn!("Hosted trampoline delivery unavailable: {error}");
                 Err(TlcErr::new_node_fail(
                     TlcErrorCode::TemporaryNodeFailure,

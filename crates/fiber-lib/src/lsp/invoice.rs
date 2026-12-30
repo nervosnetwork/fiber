@@ -263,6 +263,9 @@ impl<S: LspInvoiceStore> LspInvoiceRegistry<S> {
             ));
         }
         let buffer_duration_ms = requested_buffer_duration_ms.min(self.max_buffer_duration_ms);
+        if buffer_duration_ms == 0 {
+            return Err("hosted invoice buffer duration must be positive".to_string());
+        }
         if signer.pubkey() != lsp_node_id {
             return Err("LSP hint signing key does not match Public T identity".to_string());
         }

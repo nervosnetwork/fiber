@@ -222,10 +222,12 @@ the invoice with the tenant protocol key, inserts Public T as its signed
 `LspInvoiceHint` before replying. The latter binds the signed invoice digest,
 Public T, payment hash, buffer duration, and invoice expiry; it is **not**
 embedded in the invoice or trampoline onion. Payers treat this as an ordinary
-trampoline invoice and need not know that the payee is hosted. Public T looks
-up its internal registration when a corresponding upstream TLC arrives. An
-unregistered payment follows ordinary trampoline forwarding rather than being
-buffered.
+trampoline invoice and need not know that the payee is hosted. Public T checks
+the target public key and payment hash against its invoice registry. For a
+hosted target, it rejects an unregistered payment before adding a TLC to the
+private channel, even when the tenant is offline. Only non-hosted targets use
+ordinary trampoline forwarding.
+
 Payer implementations must understand the invoice's `TrampolineRouteHint`
 attribute; older invoice decoders that do not recognize it cannot pay such an
 invoice.
@@ -271,7 +273,8 @@ max_outgoing_tlc_expiry - tlc_expiry_delta - 30 seconds
 ```
 
 The service uses a 24-hour default buffer duration, capped by the operator's
-`max_buffer_duration_ms` (at most seven days). The current tenant `new_invoice`
+`max_buffer_duration_ms` (1 ms to seven days). A zero buffer duration is not
+supported for hosted invoices. The current tenant `new_invoice`
 RPC does **not** request a per-invoice duration. Neither default nor cap
 guarantees a full-day wait: invoice and TLC expiries can end it sooner.
 The buffer deadline governs `Deferred` and `Dispatching`, not an already

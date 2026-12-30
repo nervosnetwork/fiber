@@ -48,8 +48,10 @@ impl std::error::Error for DeliveryDispatchError {}
 /// Result of consulting the hosted invoice registry for an incoming trampoline TLC.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeliveryDecision {
-    /// No hosted tenant owns this payment; the core forwards it itself.
+    /// The target is not a hosted tenant; the core forwards the payment itself.
     NotHosted,
+    /// The target is hosted but has no eligible invoice for this payment.
+    Rejected,
     /// A hosted tenant owns it and buffered the TLC until it is ready.
     Buffered,
 }

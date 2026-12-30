@@ -3342,11 +3342,13 @@ async fn test_forward_add_rejects_unbacked_or_already_forwarded_upstream() {
         "already_offered",
         "missing_channel",
         "same_channel_queued_remove",
+        "hosted_channel",
         "valid",
     ] {
         let mut state = initial.clone();
         state.network = Some(network.clone().into());
         let mut command = retry_batch_add(42, 1000);
+        state.ephemeral_config.is_internal_channel = case == "hosted_channel";
         let upstream_id = if case == "same_channel_queued_remove" {
             id
         } else {
@@ -3482,6 +3484,7 @@ async fn test_hosted_payment_add_requires_live_upstream_tlc() {
     for case in ["pending", "removed", "closed"] {
         let mut state = initial.clone();
         state.network = Some(network.clone().into());
+        state.ephemeral_config.is_internal_channel = true;
         let mut command = retry_batch_add(42, 1_000);
         let upstream_id = crate::gen_rand_sha256_hash();
         command.upstream_tlc_key = Some(fiber_types::UpstreamTlcKey {
@@ -3541,11 +3544,15 @@ async fn test_ordinary_trampoline_add_requires_live_upstream_tlc() {
         "closed",
         "wrong_algorithm",
         "same_channel_removed",
+        "hosted_channel",
+        "hosted_reestablishing",
     ] {
         let mut state = initial.clone();
         state.network = Some(network.clone().into());
         let mut command = retry_batch_add(43, 1_000);
         command.attempt_id = Some(1);
+        state.ephemeral_config.is_internal_channel = case.starts_with("hosted");
+        state.reestablishing = case == "hosted_reestablishing";
         let upstream_id = if case == "same_channel_removed" {
             id
         } else {
@@ -3632,6 +3639,13 @@ async fn test_ordinary_trampoline_add_requires_live_upstream_tlc() {
             ));
 
         let result = actor.add_tlc_update(&mut state, &command);
+        if state.ephemeral_config.is_internal_channel {
+            // WaitingTlcAck would queue this Add for replay after reestablishment.
+            assert!(
+                matches!(result, Err(ProcessingChannelError::InvalidParameter(_))),
+                "{case}: {result:?}"
+            );
+        }
         assert_eq!(result.is_ok(), case == "pending", "{case}: {result:?}");
         assert_eq!(
             state.tlc_state.offered_tlcs.tlcs.len(),

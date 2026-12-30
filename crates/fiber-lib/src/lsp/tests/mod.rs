@@ -993,7 +993,7 @@ fn hosted_invoice_hint_detects_tampering_and_expiry() {
 }
 
 #[test]
-fn hosted_invoice_buffer_duration_is_capped_at_seven_days() {
+fn hosted_invoice_buffer_duration_must_be_positive_and_at_most_seven_days() {
     let root = tempdir().expect("temporary directory");
     let config = lsp_config(root.path().join("lsp"));
     let store = open_lsp_store(&config);
@@ -1008,6 +1008,18 @@ fn hosted_invoice_buffer_duration_is_capped_at_seven_days() {
         token_epoch: 0,
     };
 
+    assert_eq!(
+        invoices
+            .register(
+                &tenant,
+                signed_invoice(&tenant_key, Hash256::from([15; 32])),
+                Some(0),
+                lsp_key.pubkey(),
+                &lsp_key,
+            )
+            .unwrap_err(),
+        "hosted invoice buffer duration must be positive"
+    );
     let result = invoices.register(
         &tenant,
         signed_invoice(&tenant_key, Hash256::from([15; 32])),
@@ -2359,24 +2371,7 @@ async fn register_test_invoice(
     tenant_key: &Privkey,
     payment_hash: Hash256,
 ) {
-    register_test_invoice_with_buffer(service, tenant_id, tenant_key, payment_hash, None).await;
-}
-
-async fn register_test_invoice_with_buffer(
-    service: &ActorRef<LspServiceMessage>,
-    tenant_id: TenantId,
-    tenant_key: &Privkey,
-    payment_hash: Hash256,
-    buffer_duration_ms: Option<u64>,
-) {
-    register_test_invoice_for_tenant(
-        service,
-        tenant_id,
-        tenant_key,
-        payment_hash,
-        buffer_duration_ms,
-    )
-    .await;
+    register_test_invoice_for_tenant(service, tenant_id, tenant_key, payment_hash, None).await;
 }
 
 async fn register_test_invoice_for_tenant(
@@ -3307,77 +3302,66 @@ async fn restart_fails_deferred_delivery_after_upstream_tlc_removal() {
 }
 
 #[tokio::test]
-async fn zero_buffer_hint_keeps_immediate_trampoline_behavior() {
-    let root = tempdir().expect("temporary directory");
-    let config = lsp_config(root.path().join("lsp"));
-    let store = open_lsp_store(&config);
-    let manager = LspPaymentDeliveryManager::new(store.clone());
-    let starts = Arc::new(AtomicUsize::new(0));
-    let factory = Arc::new(FakeRuntimeFactory::new(starts.clone()));
-    let dispatches = Arc::new(AtomicUsize::new(0));
-    let failures = Arc::new(AtomicUsize::new(0));
-    let tenant_key = Privkey::from(&[1; 32]);
-    let service = start_test_lsp_service(
-        store,
-        config,
-        factory,
-        Privkey::from(&[9; 32]),
-        dispatches.clone(),
-        failures.clone(),
-    )
-    .await;
-    let lsp_key = Privkey::from(&[9; 32]);
-    let tenant_id =
-        register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer()).await;
-    let payment_hash = Hash256::from([20; 32]);
-    register_test_invoice_with_buffer(
-        &service,
-        tenant_id.clone(),
-        &tenant_key,
-        payment_hash,
-        Some(0),
-    )
-    .await;
-    let private_channel_id = Hash256::from([27; 32]);
-    service
-        .send_message(LspServiceMessage::TenantChannelOnline(
-            tenant_key.pubkey(),
-            private_channel_id,
-        ))
-        .unwrap();
-    service
-        .send_message(LspServiceMessage::TenantChannelOffline(
-            tenant_key.pubkey(),
-            private_channel_id,
-        ))
-        .unwrap();
-    let tenant = HostedTenantRecord {
-        tenant_id: tenant_id.clone(),
-        root_signer_pubkey: None,
-        tenant_pubkey: tenant_key.pubkey(),
-        created_at: 42,
-        token_epoch: 0,
-    };
+async fn hosted_trampoline_requires_a_registered_invoice_even_when_cold() {
+    use crate::fiber::delivery::HostedDeliveryPort;
+    use crate::lsp::LspDeliveryPort;
 
+    let test = BufferedDeliveryTest::new().await;
+    let request = hosted_forwarding_request(
+        &test.tenant,
+        Hash256::from([20; 32]),
+        crate::now_timestamp_as_millis_u64(),
+    );
+    for port in [
+        LspDeliveryPort::new(test.service.clone(), test.store.clone()),
+        LspDeliveryPort::without_fast_path(test.service.clone()),
+    ] {
+        assert_eq!(
+            port.accept_trampoline_delivery(request.clone())
+                .await
+                .unwrap(),
+            DeliveryDecision::Rejected
+        );
+    }
+    assert!(!test
+        .manager
+        .has_pending_for_tenant(&test.tenant.tenant_id)
+        .unwrap());
+    assert_eq!(test.dispatches.load(Ordering::Relaxed), 0);
+
+    // The next payment to the same tenant still uses its registered invoice.
+    test.accept().await;
+}
+
+#[tokio::test]
+async fn stored_zero_buffer_hint_cannot_fall_back_to_ordinary_forwarding() {
+    use crate::lsp::{LspInvoiceHint, LspInvoiceStore};
+
+    let test = BufferedDeliveryTest::new().await;
+    let key = test.tenant.tenant_pubkey;
+    // Simulate a registration written before zero-duration hints were rejected.
+    let mut registration = test
+        .store
+        .get_lsp_invoice(&key, &test.request.payment_hash)
+        .unwrap()
+        .unwrap();
+    registration.hint.payload.buffer_duration_ms = 0;
+    registration.hint =
+        LspInvoiceHint::sign(registration.hint.payload, &Privkey::from(&[9; 32])).unwrap();
+    test.store.put_lsp_invoice(&key, &registration).unwrap();
     assert_eq!(
-        ractor::call!(service, |reply| {
-            LspServiceMessage::AcceptTrampolineDelivery(
-                hosted_forwarding_request(
-                    &tenant,
-                    payment_hash,
-                    crate::now_timestamp_as_millis_u64(),
-                ),
-                reply,
-            )
+        ractor::call!(test.service, |reply| {
+            LspServiceMessage::AcceptTrampolineDelivery(test.request.clone(), reply)
         })
         .unwrap()
         .unwrap(),
-        DeliveryDecision::NotHosted
+        DeliveryDecision::Rejected
     );
-    assert_eq!(manager.get_by_payment_hash(&payment_hash).unwrap(), None);
-    assert_eq!(starts.load(Ordering::Relaxed), 0);
-    assert_eq!(dispatches.load(Ordering::Relaxed), 0);
-    assert_eq!(failures.load(Ordering::Relaxed), 0);
+    assert!(!test
+        .manager
+        .has_pending_for_tenant(&test.tenant.tenant_id)
+        .unwrap());
+    assert_eq!(test.dispatches.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
@@ -6781,6 +6765,14 @@ async fn non_hosted_trampoline_delivery_port_bypasses_stalled_lsp_past_timeout()
 
     let port = crate::lsp::LspDeliveryPort::new(service.clone(), store.clone());
     let now = crate::now_timestamp_as_millis_u64();
+
+    let unregistered = hosted_forwarding_request(&tenant, Hash256::from([0x74; 32]), now);
+    assert_eq!(
+        port.accept_trampoline_delivery(unregistered)
+            .await
+            .expect("an invoice miss must not wait for the stalled LSP actor"),
+        DeliveryDecision::Rejected
+    );
 
     // Non-hosted trampoline forward must short-circuit via metadata_store without touching
     // the stalled LspService actor.
