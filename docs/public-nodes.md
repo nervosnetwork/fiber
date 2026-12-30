@@ -44,12 +44,12 @@ In this demo, nodeA and nodeB run on the same machine for convenience. In a real
 
 ## Channel Capacity
 
-When opening a channel, each side must reserve 99 CKB (98 CKB for [commitment lock occupied capacity](https://github.com/nervosnetwork/fiber/blob/2ab20ffb50243c25109a62ef2ac18b7e4f1a9e70/crates/fiber-lib/src/fiber/config.rs#L23) + 1 CKB for [shutdown transaction fee](https://github.com/nervosnetwork/fiber/blob/2ab20ffb50243c25109a62ef2ac18b7e4f1a9e70/crates/fiber-lib/src/fiber/config.rs#L18)) to ensure sufficient funds for on-chain settlement when the channel closes. This reserved amount is not available for off-chain payments.
+When opening a channel, each side must reserve 100 CKB (99 CKB for [commitment lock occupied capacity](https://github.com/nervosnetwork/fiber/blob/07ad446ae3f1ccb5aa416b4345a57a244df76d2a/crates/fiber-lib/src/fiber/config.rs#L29) + 1 CKB for [shutdown transaction fee](https://github.com/nervosnetwork/fiber/blob/07ad446ae3f1ccb5aa416b4345a57a244df76d2a/crates/fiber-lib/src/fiber/config.rs#L24)) to ensure sufficient funds for on-chain settlement when the channel closes. This reserved amount is not available for off-chain payments.
 
-For example, if nodeA funds 499 CKB and the public node contributes 250 CKB:
+For example, if nodeA funds 500 CKB and the public node contributes 250 CKB:
 
-- nodeA available: 499 - 99 = 400 CKB
-- public node available: 250 - 99 = 151 CKB
+- nodeA available: 500 - 100 = 400 CKB
+- public node available: 250 - 100 = 150 CKB
 
 
 
@@ -147,7 +147,7 @@ For example, if nodeA funds 499 CKB and the public node contributes 250 CKB:
 
    **Mainnet**
 
-   Transfer CKB to both nodeA's and nodeB's addresses. Each node needs enough CKB to open a channel. The funding amount is 499 CKB, but additional CKB is required for the change cell (a standard secp256k1-blake160 cell occupies a minimum of 61 CKB) and the on-chain funding transaction fee. We recommend transferring at least 561 CKB per node (499 + 61 + 1 fee).
+   Transfer CKB to both nodeA's and nodeB's addresses. Each node needs enough CKB to open a channel. The funding amount is 500 CKB, but additional CKB is required for the change cell (a standard secp256k1-blake160 cell occupies a minimum of 61 CKB) and the on-chain funding transaction fee. We recommend transferring at least 561 CKB per node (499 + 61 + 1 fee).
 
    **Testnet**
 
@@ -214,9 +214,9 @@ CURRENCY="Fibb"
 
 
 
-2. Open a channel with 499 CKB: nodeA (400 CKB) ⟺ node1 (151 CKB)
+2. Open a channel with 500 CKB: nodeA (400 CKB) ⟺ node1 (150 CKB)
 
-   _Both mainnet and testnet node1 have `open_channel_auto_accept_min_ckb_funding_amount` set to 400 CKB, so please provide 499 CKB or more._
+   _Both mainnet and testnet node1 have `open_channel_auto_accept_min_ckb_funding_amount` set to 400 CKB, so please provide 500 CKB or more._
 
    ```bash
    curl -s --location 'http://127.0.0.1:8227' --header 'Content-Type: application/json' --data '{
@@ -226,7 +226,7 @@ CURRENCY="Fibb"
        "params": [
            {
                "pubkey": "'$NODE1_PUBKEY'",
-               "funding_amount": "0xb9e459300",
+               "funding_amount": "0xba43b7400",
                "public": true
            }
        ]
@@ -263,10 +263,10 @@ CURRENCY="Fibb"
    Example response (testnet):
 
    ```json
-   {"jsonrpc":"2.0","id":3,"result":{"channels":[{"channel_id":"0x8cfd1718dace307c1c7eee756773fee9ded3bae8a3808fc207e078ac5f190413","is_public":true,"is_acceptor":false,"is_one_way":false,"channel_outpoint":"0x31b242023b98f2b460fc83cd0b9c3165c446bc129571dbc269d6e3f22d67b38600000000","pubkey":"02b6d4e3ab86a2ca2fad6fae0ecb2e1e559e0b911939872a90abdda6d20302be71","funding_udt_type_script":null,"state":{"state_name":"ChannelReady"},"local_balance":"0x9502f9000","offered_tlc_balance":"0x0","remote_balance":"0x38407b700","received_tlc_balance":"0x0","pending_tlcs":[],"latest_commitment_transaction_hash":"0x586a486509015da605d403f184885c69c0a16e5e651e93d7e03a7f1a5378710a","created_at":"0x19d72fe29f6","enabled":true,"tlc_expiry_delta":"0xdbba00","tlc_fee_proportional_millionths":"0x3e8","shutdown_transaction_hash":null,"failure_detail":null}]}}
+   {"jsonrpc":"2.0","id":3,"result":{"channels":[{"channel_id":"0x8cfd1718dace307c1c7eee756773fee9ded3bae8a3808fc207e078ac5f190413","is_public":true,"is_acceptor":false,"is_one_way":false,"channel_outpoint":"0x31b242023b98f2b460fc83cd0b9c3165c446bc129571dbc269d6e3f22d67b38600000000","pubkey":"02b6d4e3ab86a2ca2fad6fae0ecb2e1e559e0b911939872a90abdda6d20302be71","funding_udt_type_script":null,"state":{"state_name":"ChannelReady"},"local_balance":"0x9502f9000","offered_tlc_balance":"0x0","remote_balance":"0x37e11d600","received_tlc_balance":"0x0","pending_tlcs":[],"latest_commitment_transaction_hash":"0x586a486509015da605d403f184885c69c0a16e5e651e93d7e03a7f1a5378710a","created_at":"0x19d72fe29f6","enabled":true,"tlc_expiry_delta":"0xdbba00","tlc_fee_proportional_millionths":"0x3e8","shutdown_transaction_hash":null,"failure_detail":null}]}}
    ```
 
-   `local_balance` is `0x9502f9000` (400 CKB) and `remote_balance` is `0x38407b700` (151 CKB). See [Channel Capacity](#channel-capacity) for why these differ from the funded amounts. Take note of these initial balances for comparison after payments.
+   `local_balance` is `0x9502f9000` (400 CKB) and `remote_balance` is `0x37e11d600` (150 CKB). See [Channel Capacity](#channel-capacity) for why these differ from the funded amounts. Take note of these initial balances for comparison after payments.
 
 
 
@@ -291,9 +291,9 @@ CURRENCY="Fibb"
 
 
 
-2. Open a channel with 499 CKB: nodeB (400 CKB) ⟺ node2 (151 CKB)
+2. Open a channel with 500 CKB: nodeB (400 CKB) ⟺ node2 (150 CKB)
 
-   _Node2 also has `open_channel_auto_accept_min_ckb_funding_amount` set to 400 CKB, so please provide 499 CKB or more._
+   _Node2 also has `open_channel_auto_accept_min_ckb_funding_amount` set to 400 CKB, so please provide 500 CKB or more._
 
    ```bash
    curl -s --location 'http://127.0.0.1:8237' --header 'Content-Type: application/json' --data '{
@@ -303,7 +303,7 @@ CURRENCY="Fibb"
        "params": [
            {
                "pubkey": "'$NODE2_PUBKEY'",
-               "funding_amount": "0xb9e459300",
+               "funding_amount": "0xba43b7400",
                "public": true
            }
        ]
@@ -327,7 +327,7 @@ CURRENCY="Fibb"
    }'
    ```
 
-   Wait until the `state_name` changes to `ChannelReady`. Same as nodeA's channel: `local_balance` `0x9502f9000` (400 CKB), `remote_balance` `0x38407b700` (151 CKB).
+   Wait until the `state_name` changes to `ChannelReady`. Same as nodeA's channel: `local_balance` `0x9502f9000` (400 CKB), `remote_balance` `0x37e11d600` (150 CKB).
 
 
 
@@ -408,11 +408,11 @@ Now that both channels are established, we can send a multi-hop payment from nod
 
    nodeA ⟺ node1
 
-   Balances changed from `{"local_balance":"0x9502f9000","remote_balance":"0x38407b700"}` to `{"local_balance":"0x93e44c414","remote_balance":"0x395f282ec"}`
+   Balances changed from `{"local_balance":"0x9502f9000","remote_balance":"0x37e11d600"}` to `{"local_balance":"0x93e44c414","remote_balance":"0x38ffca1ec"}`
 
    nodeB ⟺ node2
 
-   Balances changed from `{"local_balance":"0x9502f9000","remote_balance":"0x38407b700"}` to `{"local_balance":"0x962113300","remote_balance":"0x372261400"}`
+   Balances changed from `{"local_balance":"0x9502f9000","remote_balance":"0x37e11d600"}` to `{"local_balance":"0x962113300","remote_balance":"0x36c303300"}`
 
 
 
