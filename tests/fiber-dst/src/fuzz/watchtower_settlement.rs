@@ -668,8 +668,13 @@ fn choose_unlock_plan(
     let mut unlocks = Vec::new();
     let mut expected_preimages = BTreeSet::new();
 
-    let can_local = state.local_pkh != [0u8; 20];
-    let can_remote = state.remote_pkh != [0u8; 20];
+    // Avoid settling the final remaining party while HTLCs are still pending so both pre-PR-1919
+    // (`develop`) and post-PR-1919 (`dst/next`, which requires `pending_htlc_count == 0` for
+    // `two_parties_all_settled`) agree on terminal vs successor classification.
+    let can_local = state.local_pkh != [0u8; 20]
+        && (state.htlcs.is_empty() || state.remote_pkh != [0u8; 20] || state.remote_amount != 0);
+    let can_remote = state.remote_pkh != [0u8; 20]
+        && (state.htlcs.is_empty() || state.local_pkh != [0u8; 20] || state.local_amount != 0);
 
     // Pick ascending HTLC subset (0..=state.htlcs.len()).
     let do_htlcs =
@@ -997,10 +1002,16 @@ fn build_udt_party_or_terminal_tx(
     let input_ckb: u64 = input_cell.capacity().unpack();
     let input_amount = u128::from_le_bytes(input_data[0..16].try_into().expect("len >= 16"));
 
-    // Pick an unsettled party so we can legally split CKB for the UDT payout output.
-    let party_ut = if state.local_pkh != [0u8; 20] {
+    // Pick an unsettled party so we can legally split CKB for the UDT payout output, while
+    // avoiding settling the final remaining party while HTLCs are still pending (cross-branch
+    // compatibility with PR #1919's `pending_htlc_count == 0` guard).
+    let can_local = state.local_pkh != [0u8; 20]
+        && (state.htlcs.is_empty() || state.remote_pkh != [0u8; 20] || state.remote_amount != 0);
+    let can_remote = state.remote_pkh != [0u8; 20]
+        && (state.htlcs.is_empty() || state.local_pkh != [0u8; 20] || state.local_amount != 0);
+    let party_ut = if can_local {
         Some(0xFFu8)
-    } else if state.remote_pkh != [0u8; 20] {
+    } else if can_remote {
         Some(0xFEu8)
     } else {
         None
