@@ -258,6 +258,9 @@ pub struct InvariantEngine {
     total_channels_checked: u64,
     /// Persistent log of all violations observed across the run (never cleared by later heals).
     violations: Vec<InvariantViolation>,
+    /// Last tick on which each node's `generation` advanced (restarted), used to allow
+    /// asynchronous startup orphan-index cleanup right after a crash-restart.
+    node_restart_tick: BTreeMap<usize, u64>,
 }
 
 impl InvariantEngine {
@@ -332,9 +335,13 @@ impl InvariantEngine {
             let generation = harness.nodes.borrow()[node].generation;
             let batch_commits = harness.disks[node].batch_commits();
             let version = (generation, batch_commits);
-            if self.node_disk_versions.get(&node) == Some(&version) {
+            let prev_version = self.node_disk_versions.get(&node).copied();
+            if prev_version == Some(version) {
                 report.nodes_skipped_unchanged += 1;
                 continue;
+            }
+            if prev_version.is_some_and(|(prev_gen, _)| generation > prev_gen) {
+                self.node_restart_tick.insert(node, tick);
             }
             self.node_disk_versions.insert(node, version);
             report.nodes_checked += 1;
@@ -397,6 +404,13 @@ impl InvariantEngine {
         live_sessions: &BTreeSet<PaymentSessionKey>,
         report: &mut TickInvariantReport,
     ) {
+        let node = match scope {
+            ChannelScope::Node(n) | ChannelScope::HostedTenant { lsp_node: n, .. } => n,
+        };
+        let in_restart_grace = self
+            .node_restart_tick
+            .get(&node)
+            .is_some_and(|&restarted_at| tick.saturating_sub(restarted_at) < 50);
         let mut channels = store.get_all_channel_states();
         channels.sort_unstable_by_key(|c| c.id);
         for ch in &channels {
@@ -413,6 +427,7 @@ impl InvariantEngine {
             &scope_label,
             store,
             live_sessions,
+            in_restart_grace,
             &mut report.violations,
         );
         report.attempt_index_entries_checked += checked;
@@ -748,6 +763,7 @@ impl InvariantEngine {
             scope,
             store,
             live_sessions,
+            false,
             &mut tick_violations,
         );
         if !tick_violations.is_empty() {
@@ -768,6 +784,7 @@ impl InvariantEngine {
         scope: &str,
         store: &Store,
         live_sessions: &BTreeSet<PaymentSessionKey>,
+        in_restart_grace: bool,
         violations: &mut Vec<InvariantViolation>,
     ) -> usize {
         let entries = simulation::all_attempt_channel_index_entries(store);
@@ -805,7 +822,8 @@ impl InvariantEngine {
                 });
                 continue;
             };
-            if session.status.is_final()
+            if !in_restart_grace
+                && session.status.is_final()
                 && !live_sessions.contains(&skey)
                 && !session.has_pending_payment_work(store)
             {
