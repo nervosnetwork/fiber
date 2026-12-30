@@ -175,6 +175,11 @@ impl SimulatedChainAccess {
             ChainFault::Timeout(duration) => {
                 tokio::time::sleep(duration).await;
                 self.record(endpoint, request, active);
+                if endpoint == ChainEndpoint::Actor && request == "CreateTxTracer" {
+                    // `CreateTxTracer` is an in-process registration (not a CKB RPC call);
+                    // delay it under Timeout, but never silently drop the registration.
+                    return Ok(());
+                }
                 anyhow::bail!("simulated CKB {request} timed out");
             }
             ChainFault::IndexerLag(_) => {
