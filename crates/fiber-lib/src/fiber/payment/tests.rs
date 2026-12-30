@@ -20,6 +20,56 @@ use super::{
 
 struct RetryMailbox;
 
+fn routing_state(session: &PaymentSession) -> PaymentActorState {
+    PaymentActorState::new(PaymentActorArguments {
+        session_key: session.session_key(),
+        init_command: PaymentActorMessage::TlcUpdated,
+    })
+}
+
+#[tokio::test]
+async fn test_full_tlc_slot_does_not_reuse_pending_sibling_capacity() {
+    let funding = (MIN_RESERVED_CKB + 100_000_000_000, MIN_RESERVED_CKB);
+    let (nodes, _) = create_n_nodes_network(&[((0, 1), funding), ((0, 1), funding)], 2).await;
+    let [payer, payee] = nodes.try_into().expect("two nodes");
+    let actor = PaymentActor::new(
+        payer.store.clone(),
+        payer.network_graph.clone(),
+        FiberActorRef::from_network(&payer.network_actor),
+    );
+    let request =
+        SendPaymentDataBuilder::new(payee.pubkey, 150_000_000_000, crate::gen_rand_sha256_hash())
+            .max_fee_amount(Some(100_000_000))
+            .allow_mpp(true)
+            .max_parts(Some(2))
+            .build()
+            .unwrap();
+    let mut session = PaymentSession::new_session(&payer.store, request, 6);
+    let mut state = routing_state(&session);
+    let [pending, refused] = actor
+        .build_payment_routes(&mut session, &state)
+        .await
+        .unwrap()
+        .try_into()
+        .expect("two parts");
+    // Only the second Add has replied. The first still occupies its planned
+    // capacity, even though the graph has not tracked the Add success yet.
+    state.pending_add_results.insert(pending.id);
+    session.append_attempt(pending);
+    session.append_attempt(refused.clone());
+    let error = TlcErr::new_channel_fail(
+        TlcErrorCode::TlcNumberExceedLimit,
+        payer.pubkey,
+        refused.first_hop_channel_outpoint().unwrap().clone(),
+        None,
+    );
+    assert!(
+        !actor
+            .can_retry_full_channel(&mut state, &session, &refused, &error, Some(0))
+            .await
+    );
+}
+
 #[tokio::test]
 async fn test_restart_replaces_failed_mpp_part_with_original_first_hop_offline() {
     use crate::invoice::{Currency, InvoiceBuilder};
@@ -62,8 +112,9 @@ async fn test_restart_replaces_failed_mpp_part_with_original_first_hop_offline()
         a.network_graph.clone(),
         FiberActorRef::from_network(&a.network_actor),
     );
+    let state = routing_state(&session);
     let mut attempt = actor
-        .build_payment_routes(&mut session)
+        .build_payment_routes(&mut session, &state)
         .await
         .unwrap()
         .pop()
@@ -1429,8 +1480,9 @@ async fn test_new_channel_ready_recovers_persisted_failed_mpp_part() {
         a.network_graph.clone(),
         FiberActorRef::from_network(&a.network_actor),
     );
+    let state = routing_state(&session);
     let mut attempt = actor
-        .build_payment_routes(&mut session)
+        .build_payment_routes(&mut session, &state)
         .await
         .unwrap()
         .pop()

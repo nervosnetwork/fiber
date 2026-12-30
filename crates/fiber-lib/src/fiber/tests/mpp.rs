@@ -82,6 +82,54 @@ async fn test_send_mpp_basic_two_channels_one_time() {
     assert_eq!(invoice, CkbInvoiceStatus::Paid);
 }
 
+#[tokio::test]
+async fn test_mpp_full_tlc_slot_preserves_failure_while_sibling_drains() {
+    use super::payment::{create_two_slot_direct_channel, fill_two_tlc_slots_with_hold_payments};
+    use crate::fiber::TlcErrorCode;
+
+    init_tracing();
+    let (mut payer, mut payee, full) = create_two_slot_direct_channel().await;
+    fill_two_tlc_slots_with_hold_payments(&payer, &payee, full).await;
+
+    // Neither channel alone can carry 1,500 CKB. The healthy shard must
+    // remain in flight while the other shard has no usable replacement.
+    let (healthy, _) = establish_channel_between_nodes(
+        &mut payer,
+        &mut payee,
+        ChannelParameters::new(1_000 * u128::from(CKB_SHANNONS), MIN_RESERVED_CKB),
+    )
+    .await;
+    let hash = payer
+        .send_mpp_payment(&payee, 1_500 * u128::from(CKB_SHANNONS), Some(2))
+        .await
+        .unwrap()
+        .payment_hash;
+    wait_until_timeout(10_000, || {
+        payee.store.get_payment_hold_tlcs(hash).len() == 1
+            && payer
+                .get_payment_session(hash)
+                .is_some_and(|s| s.status == PaymentStatus::Failed)
+    })
+    .await;
+    let slot_error = Some(TlcErrorCode::TlcNumberExceedLimit);
+    let pending = payer.get_payment_result(hash).await;
+    assert_eq!(pending.status, PaymentStatus::Inflight);
+    assert_eq!(pending.failed_error_code, slot_error);
+
+    // Drive the normal timeout without waiting for the MPP hold timer.
+    let hold = &payee.store.get_payment_hold_tlcs(hash)[0];
+    assert_eq!(hold.channel_id, healthy);
+    payee
+        .network_actor
+        .send_message(NetworkActorMessage::new_command(
+            FiberActorCommand::TimeoutHoldTlc(hash, healthy, hold.tlc_id),
+        ))
+        .unwrap();
+    payer.wait_until_failed(hash).await;
+    let result = payer.get_payment_result(hash).await;
+    assert_eq!(result.failed_error_code, slot_error);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_send_mpp_will_not_enabled_if_not_set_allow_mpp() {
     init_tracing();

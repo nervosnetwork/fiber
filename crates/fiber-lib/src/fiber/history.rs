@@ -299,8 +299,8 @@ impl InternalResult {
                     self.fail_pair_balanced(nodes, index + 1);
                 }
                 TlcErrorCode::TlcNumberExceedLimit => {
-                    // A full TLC slot says nothing about liquidity. Stop this payment
-                    // without recording a balance failure; a later payment may succeed.
+                    // Full slots say nothing about liquidity. The payment actor
+                    // checks for alternatives without penalizing this channel.
                     need_retry = false;
                 }
                 _ => {

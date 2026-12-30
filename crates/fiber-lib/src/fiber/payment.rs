@@ -1076,6 +1076,8 @@ pub struct PaymentActorState {
     // result arrives, the channel's persisted state may not own the attempt yet.
     // On restart those mailboxes disappear and durable channel ownership wins.
     pending_add_results: HashSet<u64>,
+    // Scope slot exhaustion to this payment, including any replacement MPP parts.
+    full_tlc_channels: HashSet<(Pubkey, OutPoint)>,
     // Avoid stopping the actor on periodic checks while an MPP resplit retry
     // timer is already armed.
     pending_resplit_retries: usize,
@@ -1096,6 +1098,7 @@ impl PaymentActorState {
             processed_closed_adds: HashSet::new(),
             attempts_with_retry_work: HashSet::new(),
             pending_add_results: HashSet::new(),
+            full_tlc_channels: HashSet::new(),
             pending_resplit_retries: 0,
         }
     }
@@ -1238,7 +1241,7 @@ where
     /// Spawn a blocking task to build route
     /// NOTE: build route is a CPU intensive task
     #[cfg(not(target_arch = "wasm32"))]
-    async fn build_route_in_spawn_task(
+    async fn build_route(
         &self,
         amount: u128,
         amount_low_bound: Option<u128>,
@@ -1662,6 +1665,62 @@ where
         }
     }
 
+    async fn routing_stats(
+        &self,
+        state: &PaymentActorState,
+        session: &PaymentSession,
+    ) -> (Pubkey, GraphChannelStat) {
+        let graph = self.network_graph.read().await;
+        let mut stats = GraphChannelStat::new(Some(graph.channel_stats()));
+        stats.full_tlc_channels.clone_from(&state.full_tlc_channels);
+        // A sibling's Add may still be queued. The shared graph starts tracking
+        // it only after the Add succeeds, so reserve it locally until then.
+        for part in session
+            .attempts()
+            .filter(|a| state.pending_add_results.contains(&a.id))
+        {
+            graph.reserve_attempt(&mut stats, part);
+        }
+        (graph.get_source_pubkey(), stats)
+    }
+
+    async fn can_retry_full_channel(
+        &self,
+        state: &mut PaymentActorState,
+        session: &PaymentSession,
+        attempt: &Attempt,
+        error: &TlcErr,
+        hop: Option<usize>,
+    ) -> bool {
+        if error.error_code != TlcErrorCode::TlcNumberExceedLimit
+            || session.is_payment_with_router()
+            || !session.can_retry()
+            || session.retry_times() >= session.try_limit
+        {
+            return false;
+        }
+        // Only exclude the reporting hop's own outgoing edge, not an arbitrary
+        // channel named in an error packet or a hidden trampoline route.
+        let Some([node, _]) = hop.and_then(|i| attempt.route.nodes.windows(2).nth(i)) else {
+            return false;
+        };
+        if error.error_node_id() != Some(node.pubkey)
+            || error.error_channel_outpoint().as_ref() != Some(&node.channel_outpoint)
+        {
+            return false;
+        }
+        state
+            .full_tlc_channels
+            .insert((node.pubkey, node.channel_outpoint.clone()));
+        // Only spend retry budget if the unpaid amount can be rerouted, possibly
+        // across several MPP parts. Keep sibling amounts and fees reserved.
+        let mut remaining = session.clone();
+        remaining.cached_attempts.retain(|a| a.id != attempt.id);
+        self.build_payment_routes(&mut remaining, state)
+            .await
+            .is_ok()
+    }
+
     async fn resend_payment_attempt(
         &self,
         myself: ActorRef<PaymentActorMessage>,
@@ -1678,22 +1737,13 @@ where
                 )
             })?;
             let max_fee = session.retry_fee_amount(attempt);
-            let (source, channel_stats) = {
-                let graph = self.network_graph.read().await;
-                (graph.get_source_pubkey(), graph.channel_stats())
-            };
-
-            let channel_stats = GraphChannelStat::new(Some(channel_stats));
+            let (source, channel_stats) = self.routing_stats(state, session).await;
             let payment_state =
                 SendPaymentState::with_channel_stats(session.request.clone(), channel_stats);
-            #[cfg(not(target_arch = "wasm32"))]
-            let route = self
-                .build_route_in_spawn_task(amount, None, max_fee, payment_state)
-                .await;
-
-            #[cfg(target_arch = "wasm32")]
-            let route = self.build_route(amount, None, max_fee, payment_state).await;
-            let mut hops = route.map_err(Error::BuildPaymentRouteError)?;
+            let mut hops = self
+                .build_route(amount, None, max_fee, payment_state)
+                .await
+                .map_err(Error::BuildPaymentRouteError)?;
 
             if let Some(trampoline) = &session.request.trampoline_context {
                 if let Some(last_hop) = hops.last_mut() {
@@ -1725,11 +1775,9 @@ where
     async fn build_payment_routes(
         &self,
         session: &mut PaymentSession,
+        state: &PaymentActorState,
     ) -> Result<Vec<Attempt>, Error> {
-        let (source, channel_stats) = {
-            let graph = self.network_graph.read().await;
-            (graph.get_source_pubkey(), graph.channel_stats())
-        };
+        let (source, mut channel_stats) = self.routing_stats(state, session).await;
         let active_parts = session.attempts().filter(|a| a.is_active()).count();
         let is_self_pay = source == session.request.target_pubkey;
         let mut remain_amount = session.remain_amount();
@@ -1741,7 +1789,6 @@ where
             return Err(Error::SendPaymentError(error));
         }
 
-        let mut channel_stats = GraphChannelStat::new(Some(channel_stats));
         let amount_low_bound = Some(1);
         // Derive the next id from the highest retained id: a retried session can
         // keep settled attempts, so ids may not be contiguous and `attempts_count`
@@ -1800,16 +1847,6 @@ where
                 session.request.clone(),
                 channel_stats.clone(),
             );
-            #[cfg(not(target_arch = "wasm32"))]
-            let build_route_result = self
-                .build_route_in_spawn_task(
-                    target_amount,
-                    amount_low_bound,
-                    max_fee,
-                    payment_state.clone(),
-                )
-                .await;
-            #[cfg(target_arch = "wasm32")]
             let build_route_result = self
                 .build_route(target_amount, amount_low_bound, max_fee, payment_state)
                 .await;
@@ -1853,23 +1890,10 @@ where
                     );
 
                     let session_route = &attempt.route;
-                    let route_channels: Vec<_> = session_route
-                        .channel_outpoints()
-                        .map(|(from, channel_outpoint, amount)| {
-                            (from, channel_outpoint.clone(), amount)
-                        })
-                        .collect();
-
-                    {
-                        let graph = self.network_graph.read().await;
-                        for (from, channel_outpoint, amount) in &route_channels {
-                            if let Some(sent_node) =
-                                graph.get_channel_sent_node(channel_outpoint, *from)
-                            {
-                                channel_stats.add_channel(channel_outpoint, sent_node, *amount);
-                            }
-                        }
-                    }
+                    self.network_graph
+                        .read()
+                        .await
+                        .reserve_attempt(&mut channel_stats, &attempt);
                     let current_amount = session_route.receiver_amount();
                     if session.request.use_trampoline_routing() {
                         remain_amount =
@@ -2304,7 +2328,7 @@ where
         // it depends on the path finding algorithm to create how many of attempts,
         // if a payment can not be met in the network graph, an build path error will be returned
         // and no attempts be stored in the payment session and db.
-        let mut attempts = match self.build_payment_routes(&mut session).await {
+        let mut attempts = match self.build_payment_routes(&mut session, state).await {
             Ok(attempts) => attempts,
             Err(error) => {
                 let unavailable_route = defer_unavailable_route
@@ -2594,6 +2618,10 @@ where
                     tlc_err.clone(),
                     true,
                 );
+                let need_to_retry = need_to_retry
+                    || self
+                        .can_retry_full_channel(state, &session, &attempt, &tlc_err, Some(0))
+                        .await;
                 self.set_attempt_fail_with_error(
                     &mut session,
                     &mut attempt,
@@ -2684,12 +2712,21 @@ where
                         let (tlc_error, route_index) =
                             self.decode_remove_tlc_fail(&attempt, err_packet, local_error, false);
                         failed_error_code = Some(tlc_error.error_code);
-                        let need_to_retry = Self::is_remove_tlc_fail_retryable(
-                            &session,
-                            &attempt,
-                            tlc_error,
-                            route_index,
-                        );
+                        let need_to_retry = self
+                            .can_retry_full_channel(
+                                state,
+                                &session,
+                                &attempt,
+                                &tlc_error,
+                                route_index,
+                            )
+                            .await
+                            || Self::is_remove_tlc_fail_retryable(
+                                &session,
+                                &attempt,
+                                tlc_error,
+                                route_index,
+                            );
                         terminal_fail =
                             Self::is_terminal_attempt_failure(&session, &attempt, need_to_retry);
                         Self::can_resplit_mpp_after_failure(&session, attempt.id, need_to_retry)
@@ -2740,6 +2777,16 @@ where
                             false,
                         )
                     };
+                    let need_to_retry = need_to_retry
+                        || self
+                            .can_retry_full_channel(
+                                state,
+                                &session,
+                                &attempt,
+                                &tlc_error,
+                                route_index,
+                            )
+                            .await;
                     debug!(
                         "payment_hash: {:?} set attempt failed with: {:?} need_to_retry: {:?}",
                         session_key,
@@ -3007,7 +3054,9 @@ where
         // will not store the payment session and send the onion packet
         if payment_data.dry_run {
             let mut payment_session = PaymentSession::new_session(&self.store, payment_data, 0);
-            let routes = self.build_payment_routes(&mut payment_session).await?;
+            let routes = self
+                .build_payment_routes(&mut payment_session, state)
+                .await?;
             for attempt in routes {
                 payment_session.append_attempt(attempt);
             }

@@ -1775,7 +1775,7 @@ fn test_tlc_slot_limit_does_not_record_liquidity_failure() {
         );
         assert!(
             !need_retry,
-            "full TLC slots must stop this payment at hop {index}"
+            "history must not request an unconditional slot retry at hop {index}"
         );
         assert!(result.fail_node.is_none());
         assert!(result.pairs.is_empty(), "liquidity penalty at hop {index}");

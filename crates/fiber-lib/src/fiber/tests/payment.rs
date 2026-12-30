@@ -13034,7 +13034,7 @@ async fn test_direct_channel_supports_max_tlc_number_in_flight_hold_payments() {
     }
 }
 
-async fn create_two_slot_direct_channel() -> (NetworkNode, NetworkNode, Hash256) {
+pub(super) async fn create_two_slot_direct_channel() -> (NetworkNode, NetworkNode, Hash256) {
     let [mut payer, mut payee] = NetworkNode::new_n_interconnected_nodes().await;
     let (channel_id, _) = establish_channel_between_nodes(
         &mut payer,
@@ -13051,7 +13051,7 @@ async fn create_two_slot_direct_channel() -> (NetworkNode, NetworkNode, Hash256)
     (payer, payee, channel_id)
 }
 
-async fn fill_two_tlc_slots_with_hold_payments(
+pub(super) async fn fill_two_tlc_slots_with_hold_payments(
     payer: &NetworkNode,
     payee: &NetworkNode,
     channel_id: Hash256,
@@ -13085,6 +13085,90 @@ async fn fill_two_tlc_slots_with_hold_payments(
     })
     .await;
     held
+}
+
+async fn assert_slot_failover(
+    payer: &NetworkNode,
+    payee: &NetworkNode,
+    full: Hash256,
+    backup: Hash256,
+) {
+    let payment = payer
+        .send_payment_keysend(payee, 200_000_000, false)
+        .await
+        .unwrap();
+    payer.expect_router_used_channel(&payment, full).await;
+    let hash = payment.payment_hash;
+    payer.wait_until_payment_finished(hash).await;
+    payer.expect_payment_used_channel(hash, backup).await;
+    assert_eq!(payer.get_payment_session(hash).unwrap().retry_times(), 2);
+}
+
+#[tokio::test]
+async fn test_full_tlc_slot_retries_around_direct_channel() {
+    let funding = ChannelParameters::new(100_000_000_000, MIN_RESERVED_CKB);
+    let full = ChannelParameters {
+        b_max_tlc_number_in_flight: Some(2),
+        ..funding.clone()
+    };
+    let (nodes, channels) = create_n_nodes_network_with_params(
+        &[((0, 2), full), ((0, 1), funding.clone()), ((1, 2), funding)],
+        3,
+        None,
+    )
+    .await;
+    let [payer, _relay, payee] = nodes.try_into().expect("three nodes");
+    fill_two_tlc_slots_with_hold_payments(&payer, &payee, channels[0]).await;
+    assert_slot_failover(&payer, &payee, channels[0], channels[1]).await;
+}
+
+#[tokio::test]
+async fn test_full_tlc_slot_retries_parallel_channel_at_relay() {
+    let funding = ChannelParameters::new(100_000_000_000, MIN_RESERVED_CKB);
+    let full = ChannelParameters {
+        b_max_tlc_number_in_flight: Some(2),
+        a_tlc_fee_proportional_millionths: Some(0),
+        ..funding.clone()
+    };
+    // Only the cheap channel accepts the 1 CKB holds. Both can carry 2 CKB.
+    let backup = ChannelParameters {
+        a_tlc_min_value: Some(200_000_000),
+        ..funding.clone()
+    };
+    let (nodes, channels) = create_n_nodes_network_with_params(
+        &[((0, 1), funding), ((1, 2), full), ((1, 2), backup)],
+        3,
+        None,
+    )
+    .await;
+    let [payer, relay, payee] = nodes.try_into().expect("three nodes");
+    fill_two_tlc_slots_with_hold_payments(&relay, &payee, channels[1]).await;
+
+    assert_slot_failover(&payer, &payee, channels[1], channels[2]).await;
+}
+
+#[tokio::test]
+async fn test_full_tlc_slot_retries_independent_path() {
+    let funding = ChannelParameters::new(100_000_000_000, MIN_RESERVED_CKB);
+    let full = ChannelParameters {
+        b_max_tlc_number_in_flight: Some(2),
+        a_tlc_fee_proportional_millionths: Some(0),
+        ..funding.clone()
+    };
+    let (nodes, channels) = create_n_nodes_network_with_params(
+        &[
+            ((0, 1), funding.clone()),
+            ((1, 2), full),
+            ((0, 3), funding.clone()),
+            ((3, 2), funding),
+        ],
+        4,
+        None,
+    )
+    .await;
+    let [payer, relay, payee, _backup] = nodes.try_into().expect("four nodes");
+    fill_two_tlc_slots_with_hold_payments(&relay, &payee, channels[1]).await;
+    assert_slot_failover(&payer, &payee, channels[1], channels[3]).await;
 }
 
 #[tokio::test]
