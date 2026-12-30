@@ -2548,7 +2548,9 @@ impl NetworkGraphStateStore for Store {
                 continue;
             };
             let session: PaymentSession = deserialize_from(&bytes, "PaymentSession");
-            if session.request.upstream_tlc_key.is_some() {
+            // Skip hosted relay sessions and any stale index entry whose primary
+            // row was concurrently replaced by a retried payment with a newer created_at.
+            if session.request.upstream_tlc_key.is_some() || session.created_at != created_at {
                 continue;
             }
             if let Some(session) = self.filter_payment_session_with_statuses(session, statuses) {

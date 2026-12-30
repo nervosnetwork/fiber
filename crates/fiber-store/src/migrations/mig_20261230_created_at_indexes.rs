@@ -15,7 +15,7 @@ use fiber_types::schema::{
 use fiber_types::{CkbInvoice, Hash256, PaymentSession};
 use serde::de::DeserializeOwned;
 
-use crate::migration::{Migration, MigrationStore, MIGRATION_VERSION_KEY};
+use crate::migration::{Migration, MigrationStore, INIT_DB_VERSION, MIGRATION_VERSION_KEY};
 
 const MIGRATION_DB_VERSION: &str = "20261230000001";
 const BATCH_SIZE: usize = 1024;
@@ -37,13 +37,17 @@ impl Migration for MigrationObj {
     }
 
     fn preflight(&self, store: &dyn MigrationStore) -> Result<(), String> {
-        // Skip full scans once this logical store has already been migrated.
-        if let Some(version_bytes) = store.get(MIGRATION_VERSION_KEY) {
-            if let Ok(version) = std::str::from_utf8(&version_bytes) {
-                if version >= MIGRATION_DB_VERSION {
-                    return Ok(());
-                }
-            }
+        // Defer missing/non-UTF-8 versions and pre-epoch stores (< INIT_DB_VERSION)
+        // to `Migrations::auto_migrate` so it can report `DatabaseTooOld` or the
+        // unversioned-store error, and skip full scans once already migrated.
+        let Some(version_bytes) = store.get(MIGRATION_VERSION_KEY) else {
+            return Ok(());
+        };
+        let Ok(version) = std::str::from_utf8(&version_bytes) else {
+            return Ok(());
+        };
+        if !(INIT_DB_VERSION..MIGRATION_DB_VERSION).contains(&version) {
+            return Ok(());
         }
         validate_store(store, true)
     }

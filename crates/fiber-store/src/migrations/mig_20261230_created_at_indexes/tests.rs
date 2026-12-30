@@ -12,7 +12,11 @@ use fiber_types::{
 };
 
 use super::{MigrationObj, MIGRATION_DB_VERSION};
-use crate::migration::{Migration, MigrationStore, MIGRATION_VERSION_KEY};
+use crate::db_migrate::DbMigrate;
+use crate::migration::{
+    MigrateError, Migration, MigrationStore, INIT_DB_VERSION, MIGRATION_VERSION_KEY,
+};
+use crate::migrations::register_all_migrations;
 
 #[derive(Default)]
 struct InMemoryMigrationStore {
@@ -178,6 +182,9 @@ fn migrate_backfills_invoice_and_public_payment_created_at_indexes_idempotently(
     store.put(&stale_inv_idx, &[]);
     store.put(&stale_pay_idx, &[]);
 
+    // Stamp a pre-migration version in INIT_DB_VERSION..MIGRATION_DB_VERSION so preflight runs.
+    store.put(MIGRATION_VERSION_KEY, b"20261202000001");
+
     let migration = MigrationObj::new();
     migration.preflight(&store).expect("preflight succeeds");
     migration.migrate(&store).expect("initial migrate succeeds");
@@ -221,6 +228,7 @@ fn migrate_fails_non_destructively_on_corrupt_record_and_preflight_skips_migrate
         b"corrupt-invoice-bytes",
     );
 
+    store.put(MIGRATION_VERSION_KEY, b"20261202000001");
     let migration = MigrationObj::new();
     assert!(migration.preflight(&store).is_err());
     assert!(migration.migrate(&store).is_err());
@@ -231,4 +239,40 @@ fn migrate_fails_non_destructively_on_corrupt_record_and_preflight_skips_migrate
     // and does not scan invoice/payment tables on startup.
     store.put(MIGRATION_VERSION_KEY, MIGRATION_DB_VERSION.as_bytes());
     assert!(migration.preflight(&store).is_ok());
+}
+
+#[test]
+fn auto_migrate_reports_database_too_old_for_pre_init_db_version_legacy_payment() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = crate::Store::open_db(dir.path()).expect("open store");
+    // Pre-v0.10.0 database version (< INIT_DB_VERSION) with an incompatible legacy
+    // PaymentSession layout that neither current nor fiber_types_0100 can decode.
+    let old_version = "20250101000000";
+    assert!(old_version < INIT_DB_VERSION);
+    store.put(MIGRATION_VERSION_KEY, old_version.as_bytes());
+    let payment_key = [&[PAYMENT_SESSION_PREFIX][..], Hash256::from([0x77; 32]).as_ref()].concat();
+    store.put(&payment_key, b"pre-v0.10.0-payment-session-bytes");
+
+    let mut migrate = DbMigrate::new();
+    register_all_migrations(&mut migrate);
+    let err = migrate
+        .auto_migrate(&store, Box::new(|_| true), Box::new(|_| {}))
+        .expect_err("pre-INIT_DB_VERSION store must fail with DatabaseTooOld");
+    assert!(
+        matches!(err, MigrateError::DatabaseTooOld { ref db_version, .. } if db_version == old_version),
+        "expected MigrateError::DatabaseTooOld, got {err:?}"
+    );
+
+    // An unversioned non-empty store must also fall through preflight to the
+    // unversioned-database error rather than failing decode in preflight.
+    let unversioned_dir = tempfile::tempdir().expect("tempdir");
+    let unversioned_store = crate::Store::open_db(unversioned_dir.path()).expect("open store");
+    unversioned_store.put(&payment_key, b"unversioned-legacy-payment-bytes");
+    let err = migrate
+        .auto_migrate(&unversioned_store, Box::new(|_| true), Box::new(|_| {}))
+        .expect_err("unversioned non-empty store must be rejected");
+    assert!(
+        err.to_string().contains("Unversioned nonempty database"),
+        "expected unversioned database error, got {err:?}"
+    );
 }

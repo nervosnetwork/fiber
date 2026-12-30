@@ -6249,3 +6249,45 @@ async fn test_list_payments_resumes_after_empty_max_scan_page() {
     );
     assert_eq!(second.last_cursor, None);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn test_scan_payment_sessions_skips_stale_index_entry_after_concurrent_retry() {
+    use fiber_types::schema::payment_session_created_at_index_key;
+
+    let (store, _dir) = generate_store();
+    let target = gen_rand_fiber_public_key();
+    let hash = Hash256::from([0x66; 32]);
+    let request = SendPaymentDataBuilder::new(target, 100, hash)
+        .max_fee_amount(Some(1000))
+        .build()
+        .unwrap();
+
+    // Primary row has the retried timestamp 5_000 (and its valid index key at 5_000).
+    let mut retried = PaymentSession::new_session(&store, request, 1);
+    retried.created_at = 5_000;
+    store.insert_payment_session(retried);
+
+    // Inject a stale index entry at 1_000 to simulate the race window where an
+    // index scan observed the old key right before a concurrent retry overwrote
+    // the primary PaymentSession with created_at = 5_000.
+    store.put(payment_session_created_at_index_key(1_000, &hash), []);
+
+    // Range [0, 2_000] must skip the mismatched session while still advancing
+    // last_scanned past the stale index entry.
+    let (in_old_window, last_scanned, exhausted) =
+        store.scan_payment_sessions_by_created_at(10, 10, Some(0), Some(2_000), None, false, None);
+    assert!(in_old_window.is_empty());
+    assert_eq!(last_scanned, Some((1_000, hash)));
+    assert!(exhausted);
+
+    // Full ascending scan must emit the payment once at its actual created_at = 5_000,
+    // never duplicated via the stale 1_000 index entry.
+    let (all_asc, last_scanned_asc, exhausted_asc) =
+        store.scan_payment_sessions_by_created_at(10, 10, None, None, None, false, None);
+    assert_eq!(all_asc.len(), 1);
+    assert_eq!(all_asc[0].payment_hash(), hash);
+    assert_eq!(all_asc[0].created_at, 5_000);
+    assert_eq!(last_scanned_asc, Some((5_000, hash)));
+    assert!(exhausted_asc);
+}
