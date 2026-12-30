@@ -2034,26 +2034,282 @@ fn udt_zero_remaining_amount_with_valid_successor_tracks_reserved_ckb_cell() {
         "valid 0-UDT successor carrying unsettled party's reserved CKB must stay tracked"
     );
 
-    // 2. Spoofed `output[0]` (wrong hash) at `new_amount == 0` -> Terminal (not tracked).
+    // 2. Invalid/missing successor variants at `new_amount == 0` -> Terminal (not tracked):
+    //    wrong hash, missing output[0], wrong UDT type, non-zero UDT amount, and short UDT data.
     let spoofed_lock = commitment_lock_with_witness(&prefix, &[0xFF; 73], 0x01);
-    let spoofed_tx = tx_with_outputs(
+    let wrong_udt_type = Script::new_builder()
+        .code_hash([0xCCu8; 32].pack())
+        .args([0xDDu8; 32])
+        .build();
+    let valid_next_lock = next_commitment_lock(&prefix, &sw0);
+    let terminal_cases: Vec<(&str, Transaction)> = vec![
+        (
+            "wrong hash",
+            tx_with_outputs(
+                vec![first_outpoint.clone()],
+                vec![udt_output(18_000, spoofed_lock, udt_type.clone(), 0)],
+                vec![witness.clone()],
+            ),
+        ),
+        (
+            "missing output[0]",
+            tx_with_outputs(vec![first_outpoint.clone()], vec![], vec![witness.clone()]),
+        ),
+        (
+            "wrong UDT type",
+            tx_with_outputs(
+                vec![first_outpoint.clone()],
+                vec![udt_output(
+                    18_000,
+                    valid_next_lock.clone(),
+                    wrong_udt_type,
+                    0,
+                )],
+                vec![witness.clone()],
+            ),
+        ),
+        (
+            "non-zero UDT amount",
+            tx_with_outputs(
+                vec![first_outpoint.clone()],
+                vec![udt_output(
+                    18_000,
+                    valid_next_lock.clone(),
+                    udt_type.clone(),
+                    1,
+                )],
+                vec![witness.clone()],
+            ),
+        ),
+        (
+            "short UDT data",
+            tx_with_outputs(
+                vec![first_outpoint.clone()],
+                vec![(
+                    CellOutput::new_builder()
+                        .capacity(18_000u64)
+                        .lock(valid_next_lock)
+                        .type_(Some(udt_type).pack())
+                        .build(),
+                    vec![0u8; 8],
+                )],
+                vec![witness],
+            ),
+        ),
+    ];
+
+    for (label, tx) in terminal_cases {
+        assert!(
+            matches!(
+                classify_settlement_transition(
+                    &input_cell.output,
+                    input_cell.output_data.raw_data().as_ref(),
+                    &tx,
+                    0,
+                ),
+                SettlementTransition::Terminal { .. }
+            ),
+            "expected Terminal for 0-UDT case: {label}"
+        );
+        let (processed, watched, _store) =
+            run_single_watched_tx(&channel_id, first_outpoint.clone(), input_cell.clone(), &tx);
+        assert_eq!(processed, Some(0), "case: {label}");
+        assert!(watched.is_empty(), "case: {label}");
+    }
+}
+
+#[test]
+fn udt_zero_remaining_amount_htlc_unlock_with_fee_deducted_tracks_reserved_ckb_cell() {
+    // Reproduces an all-in-flight UDT channel where an HTLC unlock (`!is_party_settlement`)
+    // drains UDT to 0 while deducting a small miner fee from the commitment cell's excess CKB.
+    let prefix = commitment_lock_prefix();
+    let channel_id = Hash256::from([0xE2u8; 32]);
+    let udt_type = Script::new_builder()
+        .code_hash([0xAAu8; 32].pack())
+        .args([0xBBu8; 32])
+        .build();
+    let first_outpoint = OutPoint::new(Byte32::from([0xE3u8; 32]), 0);
+    let payment_hash = [0x42u8; 32];
+    let (sw0, witness) = build_settlement_witness_parts(
+        &[payment_hash],
+        [0x11; 20],
+        0,
+        [0x22; 20],
+        0,
+        vec![unlock(0)],
+    );
+    let htlc_amount = sw0.pending_htlcs[0].payment_amount;
+    let tracked = vec![tracked_tlc(payment_hash, 0)];
+    let input_cell = watched_udt_cell(
+        &prefix,
+        &sw0,
+        36_200,
+        udt_type.clone(),
+        htlc_amount,
+        tracked,
+        0x00,
+    );
+    let next_lock = next_commitment_lock(&prefix, &sw0);
+
+    // Valid 0-UDT successor with 1,000 shannons fee deducted -> Successor (must remain tracked).
+    let fee_deducted_tx = tx_with_outputs(
         vec![first_outpoint.clone()],
-        vec![udt_output(18_000, spoofed_lock, udt_type, 0)],
-        vec![witness],
+        vec![udt_output(35_200, next_lock.clone(), udt_type.clone(), 0)],
+        vec![witness.clone()],
     );
     assert!(matches!(
         classify_settlement_transition(
             &input_cell.output,
             input_cell.output_data.raw_data().as_ref(),
-            &spoofed_tx,
+            &fee_deducted_tx,
             0,
         ),
-        SettlementTransition::Terminal { .. }
+        SettlementTransition::Successor { .. }
     ));
-    let (processed, watched, _store) =
-        run_single_watched_tx(&channel_id, first_outpoint, input_cell, &spoofed_tx);
+    let (processed, watched, _store) = run_single_watched_tx(
+        &channel_id,
+        first_outpoint.clone(),
+        input_cell,
+        &fee_deducted_tx,
+    );
     assert_eq!(processed, Some(0));
-    assert!(watched.is_empty());
+    assert!(
+        watched.contains_key(&OutPoint::new(fee_deducted_tx.calc_tx_hash(), 0)),
+        "fee-deducted 0-UDT HTLC successor must remain tracked so unsettled parties recover CKB"
+    );
+
+    // Guardrail: when `new_amount > 0` on an HTLC unlock, capacity mismatch must still be Invalid.
+    let partial_input_cell = watched_udt_cell(
+        &prefix,
+        &sw0,
+        36_200,
+        udt_type.clone(),
+        htlc_amount + 500,
+        vec![],
+        0x00,
+    );
+    let partial_bad_cap_tx = tx_with_outputs(
+        vec![first_outpoint],
+        vec![udt_output(35_200, next_lock, udt_type, 500)],
+        vec![witness],
+    );
+    assert_eq!(
+        classify_settlement_transition(
+            &partial_input_cell.output,
+            partial_input_cell.output_data.raw_data().as_ref(),
+            &partial_bad_cap_tx,
+            0,
+        ),
+        SettlementTransition::Invalid("successor output[0] UDT capacity mismatch")
+    );
+}
+
+#[test]
+fn test_udt_settlement_rejects_unlock_exceeding_remaining_input_amount() {
+    // When a UDT settlement unlock amount exceeds the commitment cell's remaining UDT data
+    // (and `!two_parties_all_settled`), `build_settlement_tx` must not panic on subtraction
+    // underflow and `CheckedTx::verify_settlement` must reject the tx before broadcast.
+    let udt_type = Script::new_builder()
+        .code_hash([0xAAu8; 32].pack())
+        .args([0xBBu8; 32])
+        .build();
+    let settlement = SettlementData {
+        local_amount: 1_000,
+        remote_amount: 500,
+        tlcs: vec![],
+    };
+    let channel_data = ChannelData {
+        channel_id: [0x9Au8; 32].into(),
+        funding_udt_type_script: Some(udt_type.clone()),
+        local_settlement_key: Some(Privkey::from(&[1; 32])),
+        local_settlement_key_pubkey: None,
+        remote_settlement_key: Privkey::from(&[2; 32]).pubkey(),
+        local_funding_pubkey: Privkey::from(&[5; 32]).pubkey(),
+        remote_funding_pubkey: Privkey::from(&[6; 32]).pubkey(),
+        remote_settlement_data: settlement.clone(),
+        pending_remote_settlement_data: settlement.clone(),
+        local_settlement_data: settlement.clone(),
+        revocation_data: None,
+        channel_features: ChannelFeatures::V2,
+    };
+    let witness = settlement_data_to_witness(
+        &settlement,
+        true,
+        channel_data.local_settlement_pubkey(),
+        channel_data.remote_settlement_key,
+    );
+    let since = Since::new(
+        SinceType::EpochNumberWithFraction,
+        EpochNumberWithFraction::new(3, 0, 1).full_value(),
+        true,
+    )
+    .value();
+    let mut args =
+        ckb_hash::blake2b_256(channel_data_x_only_aggregated_pubkey(&channel_data, false))[..20]
+            .to_vec();
+    args.extend_from_slice(&since.to_le_bytes());
+    args.extend_from_slice(&1u64.to_be_bytes());
+    args.extend_from_slice(&blake160(&witness).0);
+    args.push(0);
+    args.push(ChannelFeatures::V2.bits());
+    let commitment_lock = get_script_by_contract(Contract::CommitmentLock, &args);
+    let remaining_input_udt: u128 = 400; // < local_amount (1,000)
+    let commitment_cell = Cell {
+        output: CellOutput::new_builder()
+            .capacity(40_000_000_000u64)
+            .lock(commitment_lock)
+            .type_(Some(udt_type).pack())
+            .build()
+            .into(),
+        output_data: Some(ckb_jsonrpc_types::JsonBytes::from_vec(
+            remaining_input_udt.to_le_bytes().to_vec(),
+        )),
+        out_point: OutPoint::new(Byte32::from([8u8; 32]), 0).into(),
+        block_number: 1u64.into(),
+        tx_index: 1u32.into(),
+    };
+    let signer = LocalSigner::new(SecretKey::from_slice(&[7u8; 32]).unwrap());
+    let mut collector = SettlementFeeCollector(ckb_sdk::traits::LiveCell {
+        output: CellOutput::new_builder()
+            .capacity(200_000_000_000u64)
+            .lock(get_script_by_contract(
+                Contract::Secp256k1Lock,
+                signer.pubkey_hash(),
+            ))
+            .build(),
+        output_data: Default::default(),
+        out_point: OutPoint::new(Byte32::from([7u8; 32]), 0),
+        block_number: 1,
+        tx_index: 1,
+    });
+    let store = TestWatchtowerStore::default();
+    store
+        .channels
+        .lock()
+        .unwrap()
+        .push((NodeId::local(), channel_data.clone()));
+
+    let err = build_settlement_tx(
+        &Default::default(),
+        commitment_cell,
+        EpochNumberWithFraction::new(10, 0, 1),
+        EpochNumberWithFraction::new(13, 0, 1),
+        0,
+        &NodeId::local(),
+        true,
+        channel_data,
+        &settlement,
+        None,
+        &[],
+        &signer,
+        &mut collector,
+        &store,
+    )
+    .expect_err("CheckedTx::verify_settlement must reject underflowing UDT unlock");
+    assert!(
+        err.to_string().contains("exceeds commitment input amount"),
+        "unexpected error: {err}"
+    );
 }
 
 pub(crate) fn expire_external_signing_requests<S: WatchtowerStore>(

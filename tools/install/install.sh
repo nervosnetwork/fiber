@@ -4,12 +4,12 @@
 # Usage:
 #   ./tools/install/install.sh [install-directory] [network]
 #   ./tools/install/install.sh --local-binary /path/to/fnn [install-directory] [network]
-#   curl -sSfL https://raw.githubusercontent.com/nervosnetwork/fiber/main/tools/install/install.sh | bash
+#   curl -sSfL https://raw.githubusercontent.com/nervosnetwork/fiber/develop/tools/install/install.sh | bash
 
 INSTALL_REPO_DEFAULT="nervosnetwork/fiber"
-INSTALL_REF_DEFAULT="main"
+INSTALL_REF_DEFAULT="develop"
 INSTALL_URL_DEFAULT=""
-FNN_VERSION_DEFAULT="0.9.0"
+FNN_VERSION_DEFAULT="0.10.1"
 CKB_CLI_VERSION_DEFAULT="1.12.0"
 NETWORK_MARKER_FILE_NAME=".fiber-network"
 CKB_RPC_PREFLIGHT_TIMEOUT_SECONDS_DEFAULT="30"
@@ -798,7 +798,7 @@ Usage:
   ./tools/install/install.sh [install-directory] [network]
   ./tools/install/install.sh --local-binary /path/to/fnn [install-directory] [network]
   ./tools/install/install.sh --mode bootstrap [install-directory] [network]
-  curl -sSfL ${INSTALL_URL:-https://raw.githubusercontent.com/nervosnetwork/fiber/main/tools/install/install.sh} | bash
+  curl -sSfL ${INSTALL_URL} | bash
 
 Options:
   --mode MODE           Select installer mode: guided or bootstrap.

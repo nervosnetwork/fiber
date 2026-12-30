@@ -7,7 +7,9 @@
 
 use crate::cch::actor::redacted_store_change_summary;
 use crate::cch::order::state_machine::CchOrderEvent;
-use crate::cch::trackers::{CchTrackingEvent, InvoiceSource, RedactedCchTrackingEvent};
+use crate::cch::trackers::{
+    CchTrackingEvent, InvoiceSource, PaymentSource, RedactedCchTrackingEvent,
+};
 use crate::store::store_impl::StoreChange;
 use fiber_types::invoice::CkbInvoiceStatus;
 use fiber_types::{AttemptStatus, CchOrderStatus, Hash256, PaymentStatus};
@@ -77,6 +79,7 @@ fn test_payment_changed_event_converts_to_outgoing_payment_changed() {
     let preimage = test_payment_hash(42);
     let tracking_event = CchTrackingEvent::PaymentChanged {
         payment_hash,
+        source: PaymentSource::Lightning,
         status: PaymentStatus::Success,
         payment_preimage: Some(preimage),
         failure_reason: None,
@@ -103,6 +106,7 @@ fn test_payment_changed_event_preserves_failure_reason() {
     let payment_hash = test_payment_hash(1);
     let tracking_event = CchTrackingEvent::PaymentChanged {
         payment_hash,
+        source: PaymentSource::Fiber,
         status: PaymentStatus::Failed,
         payment_preimage: None,
         failure_reason: Some("no route found".to_string()),
@@ -138,6 +142,7 @@ fn test_tracking_event_payment_hash_accessor() {
 
     let payment_event = CchTrackingEvent::PaymentChanged {
         payment_hash,
+        source: PaymentSource::Lightning,
         status: PaymentStatus::Created,
         payment_preimage: None,
         failure_reason: None,
@@ -151,6 +156,7 @@ fn test_redacted_tracking_event_debug_masks_preimage() {
     let preimage = test_payment_hash(42);
     let tracking_event = CchTrackingEvent::PaymentChanged {
         payment_hash,
+        source: PaymentSource::Lightning,
         status: PaymentStatus::Success,
         payment_preimage: Some(preimage),
         failure_reason: None,

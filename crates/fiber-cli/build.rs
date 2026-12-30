@@ -217,11 +217,7 @@ fn gen_arg_tokens(f: &FieldInfo) -> proc_macro2::TokenStream {
     let required = f.required;
 
     if f.parse_mode == "bool_flag" {
-        let default_val = if f.bool_default.unwrap_or(false) {
-            "true"
-        } else {
-            "false"
-        };
+        // A bare flag means true, whatever the RPC default for an omitted one is.
         if required && !f.is_option {
             quote! {
                 .arg(
@@ -229,7 +225,8 @@ fn gen_arg_tokens(f: &FieldInfo) -> proc_macro2::TokenStream {
                         .long(#long_name)
                         .required(true)
                         .num_args(0..=1)
-                        .default_missing_value(#default_val)
+                        .default_missing_value("true")
+                        .value_parser(::clap::value_parser!(bool))
                         .help(#help)
                 )
             }
@@ -239,7 +236,8 @@ fn gen_arg_tokens(f: &FieldInfo) -> proc_macro2::TokenStream {
                     ::clap::Arg::new(#field_name_str)
                         .long(#long_name)
                         .num_args(0..=1)
-                        .default_missing_value(#default_val)
+                        .default_missing_value("true")
+                        .value_parser(::clap::value_parser!(bool))
                         .help(#help)
                 )
             }
@@ -276,14 +274,14 @@ fn gen_parse_tokens(f: &FieldInfo) -> proc_macro2::TokenStream {
             if f.is_option {
                 quote! {
                     let #field_name: #ty = matches
-                        .get_one::<String>(#field_name_str)
-                        .map(|v| v.parse::<bool>().unwrap_or(#default_val));
+                        .get_one::<bool>(#field_name_str)
+                        .copied();
                 }
             } else {
                 quote! {
                     let #field_name: #ty = matches
-                        .get_one::<String>(#field_name_str)
-                        .map(|v| v.parse::<bool>().unwrap_or(#default_val))
+                        .get_one::<bool>(#field_name_str)
+                        .copied()
                         .unwrap_or(#default_val);
                 }
             }
