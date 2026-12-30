@@ -9936,7 +9936,6 @@ impl ChannelActorState {
         }
         self.notify_channel_connectivity(ChannelConnectivityState::Online);
         let pubkey = self.get_remote_pubkey();
-        self.on_owned_channel_updated(myself, false);
         self.network()
             .send_message(FiberActorMessage::new_event(FiberActorEvent::ChannelReady(
                 self.get_id(),
@@ -9944,6 +9943,7 @@ impl ChannelActorState {
                 self.must_get_funding_transaction_outpoint(),
             )))
             .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+        self.on_owned_channel_updated(myself, false);
     }
 
     fn on_reestablished_channel_ready(&mut self, myself: &ActorRef<ChannelActorMessage>) {

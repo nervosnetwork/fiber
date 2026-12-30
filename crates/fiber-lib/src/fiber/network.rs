@@ -110,9 +110,10 @@ use crate::fiber::onchain_tlc_reconcile::{
     OnChainConfirmedPayerTlc, OnChainTimeoutTlcRole,
 };
 use crate::fiber::payment::{
-    can_recover_failed_mpp_part, PaymentActor, PaymentActorArguments, PaymentActorMessage,
-    PaymentSessionExt, PaymentStartError, PaymentStartResult, PaymentTlcRemoveContext,
-    SendPaymentCommand, SendPaymentData, SendPaymentWithRouterCommand,
+    can_recover_failed_mpp_part, can_recover_failed_mpp_session, PaymentActor,
+    PaymentActorArguments, PaymentActorMessage, PaymentSessionExt, PaymentStartError,
+    PaymentStartResult, PaymentTlcRemoveContext, SendPaymentCommand, SendPaymentData,
+    SendPaymentWithRouterCommand,
 };
 use crate::fiber::peer_message_policy::{PeerMessageAdmission, PeerMessagePolicy};
 use crate::fiber::types::{
@@ -2141,6 +2142,7 @@ where
             },
             inflight_payments: Default::default(),
             pending_mpp_recoveries: Default::default(),
+            pending_closed_add_mpp_recoveries: Default::default(),
             last_mpp_recovery_scan: None,
             mpp_recovery_trailing_scheduled: false,
             pending_trampoline_settlements: Default::default(),
@@ -2683,7 +2685,7 @@ where
                 myself.clone(),
                 state,
                 key,
-                PaymentActorMessage::RecoverFailedMpp,
+                PaymentActorMessage::RecoverFailedMpp(None),
             ))
             .await;
         }
@@ -2706,11 +2708,16 @@ where
                 .await;
             }
             FiberActorEvent::RetrySendPayment(session_key, attempt_id) => {
+                let message = if state.pending_mpp_recoveries.contains(&session_key) {
+                    PaymentActorMessage::RecoverFailedMpp(attempt_id)
+                } else {
+                    PaymentActorMessage::RetrySendPayment(attempt_id)
+                };
                 Box::pin(self.resume_payment_actor_and_send_command(
                     myself,
                     state,
                     session_key,
-                    PaymentActorMessage::RetrySendPayment(attempt_id),
+                    message,
                 ))
                 .await;
             }
@@ -2771,6 +2778,7 @@ where
             }
             FiberActorEvent::PaymentSucceeded(session_key) => {
                 state.pending_mpp_recoveries.remove(&session_key);
+                state.pending_closed_add_mpp_recoveries.remove(&session_key);
                 Box::pin(state.resolve_trampoline_upstream(myself, session_key, None)).await;
             }
             FiberActorEvent::PaymentActorStopped(session_key, actor_id, last_error_packet) => {
@@ -2781,6 +2789,13 @@ where
                         .is_none_or(|session| !can_recover_failed_mpp_part(&session, &self.store))
                 {
                     state.pending_mpp_recoveries.remove(&session_key);
+                }
+                if self
+                    .store
+                    .get_payment_session(session_key)
+                    .is_none_or(|session| session.status.is_final())
+                {
+                    state.pending_closed_add_mpp_recoveries.remove(&session_key);
                 }
                 Box::pin(state.on_payment_actor_stopped(
                     myself,
@@ -4117,6 +4132,17 @@ where
                         self.store.publish_payment_result(session_key);
                     }
                 }
+                let trigger_mpp_recovery = state
+                    .pending_closed_add_mpp_recoveries
+                    .contains(&session_key)
+                    && self
+                        .store
+                        .get_payment_session(session_key)
+                        .is_some_and(|session| can_recover_failed_mpp_part(&session, &self.store));
+                if trigger_mpp_recovery {
+                    state.pending_closed_add_mpp_recoveries.remove(&session_key);
+                    state.pending_mpp_recoveries.insert(session_key);
+                }
                 // A draining actor must consume the final acknowledgement too.
                 if state.inflight_payments.contains_key(&session_key)
                     || self
@@ -4128,14 +4154,24 @@ where
                         })
                 {
                     Box::pin(self.resume_payment_actor_and_send_command(
-                        myself,
+                        myself.clone(),
                         state,
                         session_key,
                         PaymentActorMessage::TlcUpdated,
                     ))
                     .await;
                 } else {
-                    Box::pin(state.resolve_trampoline_upstream(myself, session_key, None)).await;
+                    Box::pin(state.resolve_trampoline_upstream(myself.clone(), session_key, None))
+                        .await;
+                }
+                if trigger_mpp_recovery {
+                    Box::pin(self.resume_payment_actor_and_send_command(
+                        myself,
+                        state,
+                        session_key,
+                        PaymentActorMessage::RecoverFailedMpp(None),
+                    ))
+                    .await;
                 }
             }
             FiberActorCommand::ReconcileOnChainPayerTlc {
@@ -4203,10 +4239,18 @@ where
                     let _ = reply.send(Err("Closed Add source has no funding outpoint".to_owned()));
                     return Ok(());
                 };
+                let session_key = command.session_key();
+                if self
+                    .store
+                    .get_payment_session(session_key)
+                    .is_some_and(|session| can_recover_failed_mpp_session(&session))
+                {
+                    state.pending_closed_add_mpp_recoveries.insert(session_key);
+                }
                 Box::pin(self.resume_payment_actor_and_send_command(
                     myself,
                     state,
-                    command.session_key(),
+                    session_key,
                     PaymentActorMessage::CompleteClosedLocalAdd {
                         channel_id,
                         channel_outpoint,
@@ -5735,6 +5779,25 @@ where
         state: &mut FiberActorState<S, C>,
         payment_hashes: HashSet<PaymentSessionKey>,
     ) {
+        // Mark persisted non-closed local channels as offline in NetworkGraph until their
+        // peers reestablish and emit OwnedChannelUpdateEvent::Up, so load_from_store()
+        // cannot expose offline public local channels to pathfinding during startup.
+        {
+            let mut graph = self.network_graph.write().await;
+            for (_, channel_id, _) in self.store.get_channel_states(None) {
+                if state.is_channel_online(&channel_id) {
+                    continue;
+                }
+                if let Some(outpoint) = self
+                    .store
+                    .get_channel_actor_state(&channel_id)
+                    .filter(|channel| !channel.is_closed())
+                    .and_then(|channel| channel.get_funding_transaction_outpoint())
+                {
+                    graph.mark_owned_channel_offline(outpoint);
+                }
+            }
+        }
         // Trigger hold tlc fulfill retry and timeout checks at startup.
         self.retry_hold_tlc_sets(myself, true);
         // Recover only channel-owned work and indexed attempts. Scanning payment
@@ -7078,7 +7141,7 @@ where
             PaymentActorMessage::TlcUpdated
                 | PaymentActorMessage::RetrySendPayment(_)
                 | PaymentActorMessage::ResumeAfterClosedChannel(_)
-                | PaymentActorMessage::RecoverFailedMpp
+                | PaymentActorMessage::RecoverFailedMpp(_)
         ) && self
             .store
             .get_payment_session(session_key)
@@ -8090,6 +8153,10 @@ pub struct FiberActorState<S, C> {
     inflight_payments: HashMap<PaymentSessionKey, ActorRef<PaymentActorMessage>>,
     // Startup-only MPP parts that can be replaced when a usable channel returns.
     pending_mpp_recoveries: HashSet<PaymentSessionKey>,
+    // Recoverable MPP sessions awaiting `PaymentTlcUpdated` after `CompleteClosedLocalAdd`
+    // drains a closed channel's queued `AddTlc` so live payments are never pulled into
+    // `pending_mpp_recoveries` by ordinary `PaymentTlcUpdated` events.
+    pending_closed_add_mpp_recoveries: HashSet<PaymentSessionKey>,
     last_mpp_recovery_scan: Option<u64>,
     mpp_recovery_trailing_scheduled: bool,
     // Final trampoline payments that still have an unresolved upstream TLC, indexed by channel.
