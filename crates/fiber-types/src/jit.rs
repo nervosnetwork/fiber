@@ -65,6 +65,8 @@ pub struct PersistedPreBroadcastJit {
     pub broadcast_authorized: bool,
     #[serde(default)]
     pub broadcast_started: bool,
+    #[serde(default)]
+    pub open_fee_carve_out: u128,
 }
 
 /// Receiver-side crash-recovery record for a JIT reserve-carve-out channel.

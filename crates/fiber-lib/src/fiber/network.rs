@@ -1099,6 +1099,7 @@ pub struct JitInvoiceTerms {
     pub receiver_pays_open_fee: bool,
     pub has_ready_channel: bool,
     pub local_ckb_reserve: u64,
+    pub local_tlc_min_value: u128,
 }
 
 fn extract_ip_from_multiaddr(addr: &Multiaddr) -> Option<IpAddr> {
@@ -4919,6 +4920,7 @@ where
                         receiver_pays_open_fee: lsp_terms.receiver_pays_open_fee,
                         has_ready_channel,
                         local_ckb_reserve,
+                        local_tlc_min_value: state.tlc_min_value,
                     })
                 });
                 let _ = reply.send(terms.ok_or_else(|| err.to_string()));
@@ -8032,13 +8034,11 @@ where
                     .await;
                 return Ok(());
             };
-            let peer_witnesses = partial_witnesses.clone();
             match call_t!(
                 channel_actor,
                 |reply| ChannelActorMessage::Command(ChannelCommand::EnterPreBroadcastJitReady {
                     payment_hash,
                     reserve_ckb,
-                    peer_witnesses,
                     reply,
                 }),
                 PEER_CHANNEL_RESPONSE_TIMEOUT
@@ -11347,8 +11347,10 @@ where
         if let Some(outpoint) = channel_actor_state.get_funding_transaction_outpoint() {
             self.outpoint_channel_map
                 .insert(outpoint.clone(), channel_id);
-            if channel_actor_state.state == ChannelState::ChannelReady
-                && channel_actor_state.funding_tx_confirmed_at.is_none()
+            if matches!(
+                channel_actor_state.state,
+                ChannelState::ChannelReady | ChannelState::ShuttingDown(_)
+            ) && channel_actor_state.funding_tx_confirmed_at.is_none()
                 && self
                     .store
                     .get_jit_reserve_credit(&channel_id)
@@ -14093,15 +14095,16 @@ where
                 if pb.payment_hash == payment_hash && !pb.broadcast_authorized {
                     if let Some(mut session) = self.store.get_payment_session(payment_hash) {
                         let original_amount = session.request.amount;
-                        let target_amount =
-                            original_amount.saturating_sub(u128::from(pb.reserve_ckb));
+                        let target_amount = original_amount
+                            .saturating_sub(pb.open_fee_carve_out)
+                            .saturating_sub(u128::from(pb.reserve_ckb));
                         session.request.amount = target_amount;
                         self.store.insert_payment_session(session);
                         self.jit.record_carve_out(PersistedJitCarveOut {
                             channel_id,
                             payment_hash,
                             original_amount,
-                            open_fee_carve_out: 0,
+                            open_fee_carve_out: pb.open_fee_carve_out,
                             reserve_carve_out: pb.reserve_ckb,
                         });
                     }
@@ -15398,6 +15401,7 @@ where
                             reserve_ckb,
                             broadcast_authorized: false,
                             broadcast_started: false,
+                            open_fee_carve_out,
                         });
                 } else if let Some(sponsored_cap) = sponsor_remote_reserve_max_ckb {
                     self.jit

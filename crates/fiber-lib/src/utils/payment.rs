@@ -62,7 +62,7 @@ where
         || invoice.allow_mpp()
         || invoice
             .amount
-            .is_some_and(|amt| amt <= u128::from(jit_reserve_credit))
+            .is_none_or(|amt| amt <= u128::from(jit_reserve_credit))
     {
         return is_invoice_fulfilled(invoice, tlcs);
     }

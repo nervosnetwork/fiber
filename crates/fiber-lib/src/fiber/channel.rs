@@ -259,7 +259,6 @@ pub enum ChannelCommand {
     EnterPreBroadcastJitReady {
         payment_hash: Hash256,
         reserve_ckb: u64,
-        peer_witnesses: Option<Vec<Vec<u8>>>,
         reply: RpcReplyPort<Result<(), String>>,
     },
     /// Synchronously abandon an unauthorized pre-broadcast JIT channel, or return `Ok(false)`
@@ -1021,8 +1020,7 @@ where
                             .into_iter()
                             .map(|w| w.unpack())
                             .collect();
-                        let existing_complete = state.funding_tx_broadcast
-                            && !funding_tx.raw().inputs().is_empty()
+                        let existing_complete = !funding_tx.raw().inputs().is_empty()
                             && funding_tx_witnesses_complete(&funding_tx);
                         if existing_complete {
                             if existing_witnesses == tx_signatures.witnesses {
@@ -1229,13 +1227,17 @@ where
                     } else {
                         new_witnesses
                     };
-                    state.funding_tx = Some(
-                        funding_tx
-                            .as_advanced_builder()
-                            .set_witnesses(witnesses)
-                            .build()
-                            .data(),
-                    );
+                    let updated_tx = funding_tx
+                        .as_advanced_builder()
+                        .set_witnesses(witnesses)
+                        .build()
+                        .data();
+                    if !updated_tx.raw().inputs().is_empty()
+                        && funding_tx_witnesses_complete(&updated_tx)
+                    {
+                        state.funding_tx_broadcast = true;
+                    }
+                    state.funding_tx = Some(updated_tx);
                     self.network
                         .send_message(FiberActorMessage::new_event(
                             FiberActorEvent::FundingTransactionPending(
@@ -1359,10 +1361,9 @@ where
             }
 
             FiberChannelMessage::TxAbort(tx_abort) => {
-                let has_complete_funding_witnesses = state.funding_tx_broadcast
-                    && state.funding_tx.as_ref().is_some_and(|tx| {
-                        !tx.raw().inputs().is_empty() && funding_tx_witnesses_complete(tx)
-                    });
+                let has_complete_funding_witnesses = state.funding_tx.as_ref().is_some_and(|tx| {
+                    !tx.raw().inputs().is_empty() && funding_tx_witnesses_complete(tx)
+                });
                 let pre_broadcast_abortable = state.is_acceptor
                     && state.awaiting_funding_confirmation
                     && state.jit_reserve_credit_remaining > 0
@@ -1393,6 +1394,11 @@ where
                     self.store
                         .persist_channel_open_failure_detail(&state.get_id(), detail);
                     self.store.delete_jit_reserve_credit(&state.get_id());
+                    state.jit_reserve_credit_remaining = 0;
+                    state.awaiting_funding_confirmation = false;
+                    state.jit_credit_reserved_tlc = None;
+                    state.jit_applied_credit = None;
+                    state.jit_reserve_credit_dirty = false;
                     state.update_state(ChannelState::Closed(CloseFlags::FUNDING_ABORTED));
                     myself.stop(Some("Funding abort".to_string()));
                 }
@@ -1703,11 +1709,12 @@ where
             _ => {
                 let is_mpp = invoice.allow_mpp();
                 let has_preimage = self.store.get_preimage(&tlc.payment_hash).is_some();
+                let has_invoice_preimage = self.store.has_invoice_preimage(&tlc.payment_hash);
                 let available_credit = state.available_jit_credit_for_tlc(
                     tlc.id(),
                     tlc.payment_hash,
                     Some(&invoice),
-                    has_preimage,
+                    has_invoice_preimage,
                 );
 
                 if (state.jit_reserve_credit_remaining > 0 || state.awaiting_funding_confirmation)
@@ -2018,12 +2025,12 @@ where
         let mut final_custom_records = peeled_onion_packet.current.custom_records.clone();
         let mut mpp_record = peeled_packet_mpp_custom_records(peeled_onion_packet);
 
-        let has_preimage = self.store.get_preimage(&payment_hash).is_some();
+        let has_invoice_preimage = self.store.has_invoice_preimage(&payment_hash);
         let jit_credit = u128::from(state.available_jit_credit_for_tlc(
             add_tlc.id(),
             payment_hash,
             invoice.as_ref(),
-            has_preimage,
+            has_invoice_preimage,
         ));
         let mut needs_credit_reservation = false;
         if let Some(TrampolineHopPayload::Final {
@@ -2034,11 +2041,28 @@ where
         }) = last_hop_inner_onion
         {
             let inner_mpp_record = custom_records.as_ref().and_then(BasicMppPaymentData::read);
+            let allow_mpp = invoice.as_ref().is_some_and(|inv| inv.allow_mpp());
             let final_amount_matches = if let Some(record) = inner_mpp_record.as_ref() {
-                record.total_amount == final_amount && add_tlc.amount <= final_amount
+                if allow_mpp {
+                    record.total_amount == final_amount && add_tlc.amount <= final_amount
+                } else if record.total_amount != final_amount {
+                    false
+                } else if add_tlc.amount == final_amount {
+                    true
+                } else if jit_credit > 0
+                    && add_tlc.amount < final_amount
+                    && add_tlc.amount.saturating_add(jit_credit) >= final_amount
+                {
+                    needs_credit_reservation = true;
+                    true
+                } else {
+                    false
+                }
             } else if add_tlc.amount == final_amount {
                 true
-            } else if jit_credit > 0 && add_tlc.amount.checked_add(jit_credit) == Some(final_amount)
+            } else if jit_credit > 0
+                && add_tlc.amount < final_amount
+                && add_tlc.amount.saturating_add(jit_credit) >= final_amount
             {
                 needs_credit_reservation = true;
                 true
@@ -2108,7 +2132,7 @@ where
             add_tlc.id(),
             payment_hash,
             invoice.as_ref(),
-            has_preimage,
+            has_invoice_preimage,
         );
         let tlc_amount_for_reservation = add_tlc.amount;
         let invoice_needs_credit = invoice.as_ref().is_some_and(|inv| {
@@ -2161,6 +2185,19 @@ where
 
                 tlc.payment_secret = Some(record.payment_secret);
                 tlc.total_amount = Some(record.total_amount);
+                if !invoice.allow_mpp() {
+                    if !is_invoice_fulfilled_with_jit_credit(
+                        invoice,
+                        std::iter::once(&*tlc),
+                        available_jit_credit,
+                    ) {
+                        error!("invoice is not fulfilled for payment: {:?}", payment_hash);
+                        return Err(ProcessingChannelError::FinalIncorrectHTLCAmount);
+                    }
+                    if invoice_needs_credit && available_jit_credit > 0 {
+                        needs_credit_reservation = true;
+                    }
+                }
             }
             (Some(invoice), None) => {
                 if invoice.allow_mpp() || invoice.payment_secret().is_some() {
@@ -2208,7 +2245,7 @@ where
         }
 
         if (state.jit_reserve_credit_remaining > 0 || state.awaiting_funding_confirmation)
-            && (invoice.is_none() || self.store.get_preimage(&add_tlc.payment_hash).is_none())
+            && (invoice.is_none() || !self.store.has_invoice_preimage(&add_tlc.payment_hash))
         {
             error!(
                 "refusing pre-confirmation or reserve-carve-out TLC without non-hold invoice preimage: {:?}",
@@ -2410,6 +2447,7 @@ where
                     reserve_ckb: state.pre_broadcast_jit_reserve_ckb,
                     broadcast_authorized: false,
                     broadcast_started: false,
+                    open_fee_carve_out: 0,
                 });
                 if needs_persist {
                     record.broadcast_authorized = true;
@@ -2636,6 +2674,41 @@ where
     ) -> Result<Hash256, ProcessingChannelError> {
         state.check_for_tlc_update(TlcUpdateAction::RemoveTlcCommand)?;
         state.check_remove_tlc_with_reason(TLCId::Received(command.id), &command.reason)?;
+        if matches!(command.reason, RemoveTlcReason::RemoveTlcFulfill(_)) {
+            if let Some(tlc) = state.get_received_tlc(TLCId::Received(command.id)) {
+                if tlc.forwarding_tlc.is_none()
+                    && !state.is_waiting_forward_result_for_received_tlc(tlc.tlc_id)
+                {
+                    if let Some(invoice) = self.store.get_invoice(&tlc.payment_hash) {
+                        if !invoice.allow_mpp() {
+                            if let Some(invoice_amount) = invoice.amount {
+                                if tlc.amount < invoice_amount {
+                                    let has_invoice_preimage =
+                                        self.store.has_invoice_preimage(&tlc.payment_hash);
+                                    let credit = state.jit_reserve_credit_remaining;
+                                    let credit_ok = credit > 0
+                                        && state
+                                            .jit_credit_reserved_tlc
+                                            .is_none_or(|r| r == (command.id, tlc.payment_hash))
+                                        && state.invoice_eligible_for_jit_credit(
+                                            &invoice,
+                                            has_invoice_preimage,
+                                        )
+                                        && tlc.amount.saturating_add(u128::from(credit))
+                                            >= invoice_amount;
+                                    if !credit_ok {
+                                        return Err(ProcessingChannelError::InvalidState(
+                                            "Refusing to fulfill underpaid non-MPP TLC without available JIT reserve credit"
+                                                .to_string(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let reason = command.reason;
         let payment_hash = state
             .tlc_state
@@ -3491,7 +3564,6 @@ where
             ChannelCommand::EnterPreBroadcastJitReady {
                 payment_hash,
                 reserve_ckb,
-                peer_witnesses,
                 reply,
             } => {
                 let result = (|| -> ProcessingChannelResult {
@@ -3525,9 +3597,10 @@ where
                             state.get_id()
                         )));
                     }
-                    // Pre-broadcast JIT channels have zero remote funding inputs (`to_remote_amount == 0`),
-                    // so never overwrite local placeholder witnesses with peer-supplied bytes.
-                    let _ = peer_witnesses;
+                    let existing_open_fee_carve_out = self
+                        .store
+                        .get_pre_broadcast_jit(&state.get_id())
+                        .map_or(0, |r| r.open_fee_carve_out);
                     let actual_reserve = state.remote_reserved_ckb_amount;
                     state.pre_broadcast_jit_payment_hash = Some(payment_hash);
                     state.pre_broadcast_jit_reserve_ckb = actual_reserve;
@@ -3542,6 +3615,7 @@ where
                             reserve_ckb: actual_reserve,
                             broadcast_authorized: false,
                             broadcast_started: false,
+                            open_fee_carve_out: existing_open_fee_carve_out,
                         });
                     let ready = state.ready_wire_message()?;
                     state.update_state(ChannelState::AwaitingChannelReady(
@@ -3863,8 +3937,13 @@ where
             );
 
             if let Some(invoice) = self.store.get_invoice(&payment_hash) {
-                let available_credit =
-                    state.available_jit_credit_for_tlc(id, payment_hash, Some(&invoice), true);
+                let has_invoice_preimage = self.store.has_invoice_preimage(&payment_hash);
+                let available_credit = state.available_jit_credit_for_tlc(
+                    id,
+                    payment_hash,
+                    Some(&invoice),
+                    has_invoice_preimage,
+                );
                 if !is_invoice_fulfilled_with_jit_credit(
                     &invoice,
                     std::iter::once(tlc),
@@ -4884,6 +4963,7 @@ where
                         state.pre_broadcast_jit_payment_hash = None;
                         state.pre_broadcast_jit_reserve_ckb = 0;
                         state.pre_broadcast_jit_authorized = false;
+                        state.ephemeral_config.pre_broadcast_jit = false;
                         self.store.delete_pre_broadcast_jit(&state.id);
                         state.jit_reserve_credit_dirty = true;
                         self.persist_channel_state(state);
@@ -4898,7 +4978,23 @@ where
                         state.pre_broadcast_jit_payment_hash = None;
                         state.pre_broadcast_jit_reserve_ckb = 0;
                         state.pre_broadcast_jit_authorized = false;
+                        state.ephemeral_config.pre_broadcast_jit = false;
                         self.store.delete_pre_broadcast_jit(&state.id);
+                        if matches!(state.state, ChannelState::Closed(_)) {
+                            match self.store.get_jit_reserve_credit(&state.id) {
+                                None => {
+                                    state.jit_applied_credit = None;
+                                    state.jit_reserve_credit_remaining = 0;
+                                    state.jit_credit_reserved_tlc = None;
+                                }
+                                Some(record) => {
+                                    state.jit_applied_credit = record.applied_credit;
+                                    state.jit_reserve_credit_remaining =
+                                        record.reserve_credit_remaining;
+                                    state.jit_credit_reserved_tlc = record.reserved_tlc;
+                                }
+                            }
+                        }
                         state.jit_reserve_credit_dirty = true;
                         self.persist_channel_state(state);
                         return Ok(());
@@ -4922,6 +5018,7 @@ where
                     state.pre_broadcast_jit_payment_hash = None;
                     state.pre_broadcast_jit_reserve_ckb = 0;
                     state.pre_broadcast_jit_authorized = false;
+                    state.ephemeral_config.pre_broadcast_jit = false;
                     self.store.delete_pre_broadcast_jit(&state.id);
                     state.jit_reserve_credit_dirty = true;
                 }
@@ -5990,6 +6087,13 @@ where
             channel.jit_credit_reserved_tlc = credit.reserved_tlc;
             channel.jit_applied_credit = credit.applied_credit;
         }
+        if channel.is_acceptor
+            && channel.funding_tx.as_ref().is_some_and(|tx| {
+                !tx.raw().inputs().is_empty() && funding_tx_witnesses_complete(tx)
+            })
+        {
+            channel.funding_tx_broadcast = true;
+        }
         channel.drop_stale_waiting_forward_tlc_tasks();
         channel.private_key = Some(private_key);
         self.store.insert_channel_actor_state(channel.clone());
@@ -6316,6 +6420,7 @@ where
         // mutate any persistent channel state or enqueue any side effects.
         if rejected_peer_message
             && !state.needs_backup
+            && !state.jit_reserve_credit_dirty
             && state.pending_notify_settle_tlcs.is_empty()
             && state.pending_payment_notifications.is_empty()
             && state.pending_remove_effects_v2 == 0
@@ -7335,7 +7440,10 @@ impl ChannelActorState {
 // Constructors for the channel actor state.
 impl ChannelActorState {
     pub(crate) fn is_unauthorized_pre_broadcast_jit(&self) -> bool {
-        (self.pre_broadcast_jit_payment_hash.is_some() || self.ephemeral_config.pre_broadcast_jit)
+        self.funding_tx_confirmed_at.is_none()
+            && !self.funding_tx_broadcast
+            && (self.pre_broadcast_jit_payment_hash.is_some()
+                || self.ephemeral_config.pre_broadcast_jit)
             && !self.pre_broadcast_jit_authorized
     }
 
@@ -7398,9 +7506,14 @@ impl ChannelActorState {
     pub(crate) fn apply_funding_tx_signed(&mut self, tx: Transaction) -> ProcessingChannelResult {
         match self.state {
             ChannelState::AwaitingTxSignatures(flags) => {
+                let is_broadcast = flags
+                    .contains(AwaitingTxSignaturesFlags::THEIR_TX_SIGNATURES_SENT)
+                    || funding_tx_witnesses_complete(&tx);
                 let flags = flags | AwaitingTxSignaturesFlags::OUR_TX_SIGNATURES_SENT;
                 self.funding_tx = Some(tx);
-                self.funding_tx_broadcast = true;
+                if is_broadcast {
+                    self.funding_tx_broadcast = true;
+                }
                 self.update_state(ChannelState::AwaitingTxSignatures(flags));
                 Ok(())
             }
@@ -11625,7 +11738,7 @@ impl ChannelActorState {
             {
                 true
             }
-            ChannelState::ChannelReady
+            ChannelState::ChannelReady | ChannelState::ShuttingDown(_)
                 if self.awaiting_funding_confirmation && self.funding_tx_confirmed_at.is_none() =>
             {
                 true
@@ -13546,7 +13659,7 @@ where
         if state.may_need_ready_replay_v2()
             && peer.next_commitment_number == local
             && peer.next_ack_number == INITIAL_COMMITMENT_NUMBER + 1
-            && state.funding_tx_confirmed_at.is_some()
+            && (state.funding_tx_confirmed_at.is_some() || state.awaiting_funding_confirmation)
         {
             if state.session.remote_nonce.as_ref() != Some(&peer.next_local_commitment_nonce) {
                 return Err(invalid("Peer changed V2 bootstrap Ready nonce"));

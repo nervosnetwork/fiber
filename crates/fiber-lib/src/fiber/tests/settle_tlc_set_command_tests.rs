@@ -2149,3 +2149,103 @@ fn test_hold_mpp_counts_closed_awaiting_onchain_part_and_settles_open_part() {
     assert_eq!(settlements_onchain_fulfilled[0].channel_id(), ch_open);
     assert!(is_fulfill_settlement(&settlements_onchain_fulfilled[0]));
 }
+
+#[test]
+fn test_jit_credit_rejects_amountless_hold_and_at_or_below_credit_invoices() {
+    use crate::invoice::{Currency, InvoiceBuilder};
+    use crate::utils::payment::is_invoice_fulfilled_with_jit_credit;
+
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let lsp = gen_rand_fiber_public_key();
+    let sk = crate::gen_rand_fiber_private_key();
+    let credit = 10_000u64;
+
+    // 1. Amountless invoice must NOT receive JIT reserve credit.
+    let amtless_preimage = gen_rand_sha256_hash();
+    let amtless_hash = Hash256::from(ckb_hash::blake2b_256(amtless_preimage));
+    let amtless_invoice = InvoiceBuilder::new(Currency::Fibd)
+        .payment_hash(amtless_hash)
+        .trampoline_route_hint(lsp.into())
+        .allow_trampoline_routing(true)
+        .build_with_sign(|d| secp256k1::SECP256K1.sign_ecdsa_recoverable(d, &sk.0))
+        .unwrap();
+    let tlc_info = TlcInfo {
+        status: TlcStatus::Inbound(InboundTlcStatus::Committed),
+        tlc_id: TLCId::Received(0),
+        amount: 100,
+        payment_hash: amtless_hash,
+        total_amount: Some(5_000),
+        payment_secret: None,
+        attempt_id: None,
+        expiry: u64::MAX,
+        hash_algorithm: HashAlgorithm::CkbHash,
+        onion_packet: None,
+        shared_secret: [0u8; 32],
+        is_trampoline_hop: false,
+        created_at: CommitmentNumbers::default(),
+        removed_reason: None,
+        forwarding_tlc: None,
+        removed_confirmed_at: None,
+        applied_flags: AppliedFlags::empty(),
+        upstream_tlc_key: None,
+    };
+    assert!(!is_invoice_fulfilled_with_jit_credit(
+        &amtless_invoice,
+        std::iter::once(&tlc_info),
+        credit
+    ));
+
+    // 2. Non-MPP settlement must reject hold invoice (no invoice preimage) and amount <= credit.
+    let channel_id = gen_rand_sha256_hash();
+    let mut ch_state = create_test_channel_state_with_tlc(channel_id, 0, 1, amtless_hash, None);
+    ch_state.remote_pubkey = lsp;
+    ch_state.state =
+        ChannelState::AwaitingTxSignatures(fiber_types::AwaitingTxSignaturesFlags::empty());
+    store.insert_channel_actor_state(ch_state.clone());
+    ch_state.state = ChannelState::ChannelReady;
+    store.insert_jit_reserve_credit(fiber_types::PersistedJitReserveCredit {
+        channel_id,
+        reserve_credit_remaining: credit,
+        awaiting_funding_confirmation: true,
+        reserved_tlc: None,
+        applied_credit: None,
+    });
+
+    // Hold invoice (preimage inserted via insert_preimage only, NOT insert_invoice preimage).
+    let hold_hash = gen_rand_sha256_hash();
+    let hold_inv = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(15_000))
+        .payment_hash(hold_hash)
+        .trampoline_route_hint(lsp.into())
+        .allow_trampoline_routing(true)
+        .build_with_sign(|d| secp256k1::SECP256K1.sign_ecdsa_recoverable(d, &sk.0))
+        .unwrap();
+    store.insert_invoice(hold_inv, None).unwrap();
+    store.insert_preimage(hold_hash, gen_rand_sha256_hash());
+    ch_state.tlc_state.received_tlcs.tlcs[0].payment_hash = hold_hash;
+    ch_state.tlc_state.received_tlcs.tlcs[0].amount = 6_000;
+    store.insert_channel_actor_state(ch_state.clone());
+    let hold_res = SettleTlcSetCommand::new(hold_hash, vec![(channel_id, 0)], &store).run();
+    assert_eq!(hold_res.len(), 1);
+    assert!(!is_fulfill_settlement(&hold_res[0]));
+
+    // Invoice with amount <= credit must not use credit.
+    let small_preimage = gen_rand_sha256_hash();
+    let small_hash = Hash256::from(ckb_hash::blake2b_256(small_preimage));
+    let small_inv = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(u128::from(credit)))
+        .payment_hash(small_hash)
+        .trampoline_route_hint(lsp.into())
+        .allow_trampoline_routing(true)
+        .build_with_sign(|d| secp256k1::SECP256K1.sign_ecdsa_recoverable(d, &sk.0))
+        .unwrap();
+    store
+        .insert_invoice(small_inv, Some(small_preimage))
+        .unwrap();
+    ch_state.tlc_state.received_tlcs.tlcs[0].payment_hash = small_hash;
+    ch_state.tlc_state.received_tlcs.tlcs[0].amount = 1;
+    store.insert_channel_actor_state(ch_state);
+    let small_res = SettleTlcSetCommand::new(small_hash, vec![(channel_id, 0)], &store).run();
+    assert_eq!(small_res.len(), 1);
+    assert!(!is_fulfill_settlement(&small_res[0]));
+}

@@ -4786,6 +4786,7 @@ async fn test_jit_pre_broadcast_crash_recovery() {
             reserve_ckb: 10_000_000_000,
             broadcast_authorized: false,
             broadcast_started: false,
+            open_fee_carve_out: 0,
         });
 
     let peer_auth = gen_rand_fiber_public_key();
@@ -4835,6 +4836,7 @@ async fn test_jit_pre_broadcast_crash_recovery() {
             reserve_ckb: 10_000_000_000,
             broadcast_authorized: true,
             broadcast_started: false,
+            open_fee_carve_out: 0,
         });
 
     lsp.restart().await;
@@ -6119,6 +6121,7 @@ async fn test_jit_abandon_unknown_outcome_retains_recovery_record_and_close_pers
             reserve_ckb: 10_000_000_000,
             broadcast_authorized: false,
             broadcast_started: false,
+            open_fee_carve_out: 0,
         });
 
     lsp.network_actor
@@ -6595,4 +6598,184 @@ async fn test_jit_active_invoice_cache_cleared_on_restore_and_remove_preimage() 
     drop(store);
     let restored = open_store(&store_path).expect("reopen restored store");
     assert!(!restored.has_active_jit_invoice(&lsp_pubkey, &None, 10_000_000_000, false));
+}
+
+#[tokio::test]
+async fn test_jit_self_funded_confirmed_channel_can_force_close_and_zero_fee_routes() {
+    init_tracing();
+
+    let open_fee = 200_000_000u128; // 2 CKB
+    let min_amount = 11_000_000_000u128; // 110 CKB
+    let amount = 15_000_000_000u128; // 150 CKB
+    let mut lsp = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-self-funded-fc-lsp".to_string()))
+            .fiber_config_updater(move |config| {
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.open_fee = Some(open_fee);
+                config.jit.min_amount = Some(min_amount);
+                config.jit.self_funded_reserve = Some(true);
+                config.tlc_min_value = Some(500);
+            })
+            .build(),
+    )
+    .await;
+    let mut payer = NetworkNode::new_with_node_name("jit-self-funded-fc-payer").await;
+    let (middleware, fund_calls) = ZeroBalanceWalletMiddleware::new();
+    let hex_pk = hex::encode(lsp.pubkey.serialize());
+    let mut receiver = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-self-funded-fc-receiver".to_string()))
+            .mock_chain_actor_middleware(Box::new(middleware))
+            .fiber_config_updater(move |config| {
+                config.jit.lsp_pubkey = Some(hex_pk);
+                config.jit.max_amount = Some(u128::MAX);
+                config.jit.max_open_fee = Some(u64::MAX as u128);
+            })
+            .build(),
+    )
+    .await;
+
+    payer.connect_to(&mut lsp).await;
+    let (payer_lsp_chan, _) = establish_channel_between_nodes(
+        &mut payer,
+        &mut lsp,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: HUGE_CKB_AMOUNT,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            a_tlc_fee_proportional_millionths: Some(0),
+            b_tlc_fee_proportional_millionths: Some(0),
+            ..Default::default()
+        },
+    )
+    .await;
+    wait_for_network_graph_update(&payer, 1).await;
+    wait_until_node_supports_trampoline_routing(&payer, &lsp).await;
+
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    let invoice = new_receiver_jit_invoice(&receiver, amount).await;
+    assert_eq!(invoice.jit_open_fee(), None);
+
+    // Direct 0-fee channel to a JIT_CHANNEL-advertising LSP must succeed with max_fee_amount = 0.
+    let res = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_fee_amount: Some(0),
+            ..Default::default()
+        })
+        .await
+        .expect("send self-funded payment with max_fee_amount = 0");
+    payer.wait_until_success(res.payment_hash).await;
+    assert_eq!(fund_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let _ = payer_lsp_chan;
+
+    let channel_id = channel_ids_with_peer(&lsp, receiver.pubkey)[0];
+    // Wait for LSP funding tx confirmation on chain.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        if lsp
+            .get_channel_actor_state(channel_id)
+            .funding_tx_confirmed_at
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        lsp.get_channel_actor_state(channel_id)
+            .funding_tx_confirmed_at
+            .is_some(),
+        "LSP channel must be confirmed before force shutdown check"
+    );
+
+    // Critical #1 regression: LSP must be able to force-close confirmed pre-broadcast JIT channel without restarting.
+    let force_res = call!(lsp.network_actor, |rpc_reply| {
+        NetworkActorMessage::new_command(FiberActorCommand::ControlFiberChannel(
+            crate::fiber::channel::ChannelCommandWithId {
+                channel_id,
+                command: crate::fiber::channel::ChannelCommand::Shutdown(
+                    crate::fiber::channel::ShutdownCommand {
+                        close_script: None,
+                        fee_rate: Some(ckb_types::core::FeeRate::from_u64(1_000)),
+                        force: true,
+                    },
+                    rpc_reply,
+                ),
+            },
+        ))
+    })
+    .expect("lsp alive");
+    assert!(
+        force_res.is_ok(),
+        "LSP must allow force shutdown on confirmed pre-broadcast JIT channel: {force_res:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_jit_ready_channel_omits_open_fee_on_subsequent_invoice() {
+    init_tracing();
+
+    let open_fee = 200_000_000u128;
+    let min_amount = 1_000_000_000u128;
+    let amount = 2_000_000_000u128;
+    let mut lsp = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-ready-omit-fee-lsp".to_string()))
+            .fiber_config_updater(move |config| {
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.open_fee = Some(open_fee);
+                config.jit.min_amount = Some(min_amount);
+                config.jit.inbound_cushion = Some(10_000_000_000);
+            })
+            .build(),
+    )
+    .await;
+    let mut payer = NetworkNode::new_with_node_name("jit-ready-omit-fee-payer").await;
+    let mut receiver = start_jit_receiver(lsp.pubkey).await;
+
+    payer.connect_to(&mut lsp).await;
+    establish_channel_between_nodes(
+        &mut payer,
+        &mut lsp,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: HUGE_CKB_AMOUNT,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+    wait_for_network_graph_update(&payer, 1).await;
+    wait_until_node_supports_trampoline_routing(&payer, &lsp).await;
+
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    let first_invoice = new_receiver_jit_invoice(&receiver, amount).await;
+    assert_eq!(first_invoice.jit_open_fee(), Some(open_fee));
+    let paid = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(first_invoice.to_string()),
+            max_fee_amount: Some(open_fee + 50_000_000),
+            ..Default::default()
+        })
+        .await
+        .expect("send first payment");
+    payer.wait_until_success(paid.payment_hash).await;
+
+    // Wait until receiver channel is ready with cushion balance.
+    let channel_id = channel_ids_with_peer(&receiver, lsp.pubkey)[0];
+    wait_channel_ready(&receiver, channel_id).await;
+    let second_invoice = new_receiver_jit_invoice(&receiver, amount).await;
+    assert_eq!(
+        second_invoice.jit_open_fee(),
+        None,
+        "ready channel with sufficient inbound must omit JitOpenFee"
+    );
 }

@@ -370,13 +370,19 @@ where
             .map(fiber_types::Pubkey::from);
         let invoice_is_ckb = invoice.udt_type_script().is_none();
 
+        let has_invoice_preimage = self.store.has_invoice_preimage(&self.payment_hash);
+        let invoice_amount = invoice.amount;
+
         let Some(index) = self.tlcs.iter().position(|tlc| {
             if tlc.amount >= required_amount {
                 return true;
             }
-            if invoice.allow_mpp() || !invoice_is_ckb {
+            if invoice.allow_mpp() || !invoice_is_ckb || !has_invoice_preimage {
                 return false;
             }
+            let Some(invoice_amount) = invoice_amount else {
+                return false;
+            };
             let Some(hint) = invoice_hint else {
                 return false;
             };
@@ -395,7 +401,7 @@ where
                 })
                 .map(|record| u128::from(record.reserve_credit_remaining))
                 .unwrap_or(0);
-            tlc.amount.saturating_add(jit_credit) >= required_amount
+            invoice_amount > jit_credit && tlc.amount.saturating_add(jit_credit) >= required_amount
         }) else {
             // No one fulfilled, reject all
             return self.reject_all(TlcErrorCode::IncorrectOrUnknownPaymentDetails);
@@ -560,6 +566,7 @@ where
             return false;
         }
 
+        let has_invoice_preimage = self.store.has_invoice_preimage(&self.payment_hash);
         let jit_credit = if invoice.allow_mpp() || invoice.udt_type_script().is_some() {
             0
         } else {
@@ -576,6 +583,15 @@ where
                         if applied_id == tlc.id() && applied_hash == self.payment_hash {
                             return Some(applied_amount);
                         }
+                    }
+                    if !has_invoice_preimage {
+                        return None;
+                    }
+                    if invoice
+                        .amount
+                        .is_none_or(|amt| amt <= u128::from(record.reserve_credit_remaining))
+                    {
+                        return None;
                     }
                     let channel_state = self.store.get_channel_actor_state(channel_id)?;
                     if invoice_hint != Some(channel_state.get_remote_pubkey()) {
@@ -598,12 +614,27 @@ where
                 .expect("update invoice status failed");
             for (channel_id, tlc) in &fulfilled_received_tlcs {
                 if let Some(mut record) = self.store.get_jit_reserve_credit(channel_id) {
+                    let mut changed = false;
                     if record
                         .applied_credit
                         .is_some_and(|(id, hash, _)| id == tlc.id() && hash == self.payment_hash)
                     {
                         record.applied_credit = None;
+                        changed = true;
+                    } else if jit_credit > 0
+                        && record.reserve_credit_remaining == jit_credit
+                        && invoice.amount.is_some_and(|amt| tlc.amount < amt)
+                        && record
+                            .reserved_tlc
+                            .is_none_or(|r| r == (tlc.id(), self.payment_hash))
+                    {
+                        record.reserve_credit_remaining = 0;
+                        record.reserved_tlc = None;
+                        changed = true;
+                    }
+                    if changed {
                         if record.reserve_credit_remaining == 0
+                            && record.applied_credit.is_none()
                             && !record.awaiting_funding_confirmation
                         {
                             self.store.delete_jit_reserve_credit(channel_id);

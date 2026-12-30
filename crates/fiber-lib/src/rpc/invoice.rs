@@ -581,7 +581,7 @@ where
                                                 } else {
                                                     0
                                                 })
-                                                .saturating_add(1),
+                                                .saturating_add(terms.local_tlc_min_value.max(1)),
                                         );
                                         if params.amount < min_required {
                                             return error(&format!(
@@ -597,8 +597,11 @@ where
                                                 "Receiver-paid open fee JIT invoices do not support hold invoices",
                                             );
                                         }
-                                        let min_required =
-                                            terms.min_amount.max(terms.open_fee.saturating_add(1));
+                                        let min_required = terms.min_amount.max(
+                                            terms
+                                                .open_fee
+                                                .saturating_add(terms.local_tlc_min_value.max(1)),
+                                        );
                                         if params.amount < min_required {
                                             return error(&format!(
                                                 "Invoice amount is below the JIT minimum of {} shannons",
@@ -625,7 +628,9 @@ where
                             // first incoming payment instead of added on the payer side.
                             // Omit JitOpenFee when open_fee == 0 so standard upstream v0.11.0-rc3 nodes
                             // can decode and pay via standard TrampolineRouteHint.
-                            let open_fee = if invoice_udt.is_some() || terms.receiver_pays_open_fee
+                            let open_fee = if invoice_udt.is_some()
+                                || terms.receiver_pays_open_fee
+                                || terms.has_ready_channel
                             {
                                 0
                             } else {

@@ -1760,10 +1760,25 @@ where
                 "max_fee_amount is required for trampoline routing".to_string(),
             ));
         };
-        // `Some(0)` is a quote of zero. A missing attribute uses ordinary fee splitting.
-        let jit_open_fee = payment_data
-            .payment_invoice()
-            .and_then(|invoice| invoice.jit_open_fee());
+        // `Some(0)` is a quote of zero. An omitted open fee on a trampoline hop
+        // that advertises `JIT_CHANNEL` also uses the JIT fee path with `open_fee = 0`
+        // so payers do not donate their entire fee cap. Other nodes use ordinary splitting.
+        let jit_open_fee = payment_data.payment_invoice().and_then(|invoice| {
+            if let Some(fee) = invoice.jit_open_fee() {
+                Some(fee)
+            } else {
+                let provider = Pubkey::from(*invoice.trampoline_route_hint()?);
+                if hops.last() == Some(&provider)
+                    && self
+                        .get_node(&provider)
+                        .is_some_and(|node| node.features.supports_jit_channel())
+                {
+                    Some(0)
+                } else {
+                    None
+                }
+            }
+        });
         if let Some(open_fee) = jit_open_fee {
             if payment_data.probe_jit_routing_fee_at_cap {
                 let min_fee = if open_fee > 0 {

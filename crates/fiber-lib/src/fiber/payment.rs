@@ -543,10 +543,23 @@ impl SendPaymentCommand {
         if udt_type_script.is_some() && open_fee != 0 {
             return Err("JIT open fee is only valid for CKB payments".to_string());
         }
+        let (command_trampoline, hop_hints) = match command.hop_hints {
+            Some(hints) => split_trampoline_hop_hints(hints),
+            None => (Vec::new(), Vec::new()),
+        };
+        if invoice
+            .as_ref()
+            .is_some_and(|inv| !inv.allow_trampoline_routing())
+            && (!hop_hints.is_empty() || !command_trampoline.is_empty())
+        {
+            return Err("invoice does not support hop hints".to_string());
+        }
+
         // Skip JIT open fee cap enforcement when paying via an explicit router
         // or when the hinted provider itself is the payment source (no trampoline).
         let skip_open_fee_cap = explicit_router
             || (command.trampoline_hops.is_none()
+                && command_trampoline.is_empty()
                 && source.is_some()
                 && invoice
                     .as_ref()
@@ -612,18 +625,6 @@ impl SendPaymentCommand {
             let payment_hash: Hash256 = blake2b_256(preimage).into();
             (payment_hash, Some(preimage))
         };
-
-        let (command_trampoline, hop_hints) = match command.hop_hints {
-            Some(hints) => split_trampoline_hop_hints(hints),
-            None => (Vec::new(), Vec::new()),
-        };
-        if invoice
-            .as_ref()
-            .is_some_and(|inv| !inv.allow_trampoline_routing())
-            && (!hop_hints.is_empty() || !command_trampoline.is_empty())
-        {
-            return Err("invoice does not support hop hints".to_string());
-        }
 
         let allow_mpp = invoice.as_ref().is_some_and(|inv| inv.allow_mpp());
         let payment_secret = invoice
@@ -2594,8 +2595,12 @@ where
             return Ok(());
         }
 
-        self.retry_payment_attempt(myself.clone(), state, &mut session, attempt_id)
-            .await?;
+        if self
+            .retry_payment_attempt(myself.clone(), state, &mut session, attempt_id)
+            .await?
+        {
+            return Ok(());
+        }
 
         if !self.payment_need_more_retry(&mut session)? {
             return Ok(());
@@ -2677,9 +2682,9 @@ where
         state: &mut PaymentActorState,
         session: &mut PaymentSession,
         attempt_id: Option<u64>,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         if !session.can_retry() {
-            return Ok(());
+            return Ok(false);
         }
         let Some(attempt_id) = attempt_id else {
             let orphan_created: Vec<u64> = session
@@ -2702,17 +2707,17 @@ where
                 self.send_attempt(myself.clone(), state, session, &mut attempt)
                     .await?;
             }
-            return Ok(());
+            return Ok(false);
         };
         if state.pending_add_results.contains(&attempt_id) {
-            return Ok(());
+            return Ok(false);
         }
         state.attempts_with_retry_work.insert(attempt_id);
 
         match self.store.get_attempt(session.session_key(), attempt_id) {
             Some(mut attempt) if attempt.is_retrying() => {
                 if self.channel_owns_attempt(&attempt) {
-                    return Ok(());
+                    return Ok(false);
                 }
                 match self
                     .resend_payment_attempt(myself, state, session, &mut attempt)
@@ -2732,7 +2737,7 @@ where
                                 ),
                             ))
                             .expect(ASSUME_NETWORK_ACTOR_ALIVE);
-                        return Ok(());
+                        return Ok(true);
                     }
                     Err(err) if session.allow_mpp() => {
                         // usually `resend_payment_route` will only try build a route with same amount,
@@ -2785,7 +2790,7 @@ where
             }
         }
 
-        Ok(())
+        Ok(false)
     }
 
     fn get_payment_session_with_attempt(
@@ -3090,10 +3095,32 @@ where
                         &attempt.route.nodes,
                     );
                     let open_fee = invoice_jit_open_fee(&session);
-                    let has_jit_quote = session
+                    let has_explicit_jit_quote = session
                         .request
                         .payment_invoice()
                         .is_some_and(|inv| inv.jit_open_fee().is_some());
+                    let has_jit_quote = if has_explicit_jit_quote {
+                        true
+                    } else if let Some(provider) = session
+                        .request
+                        .payment_invoice()
+                        .and_then(|inv| inv.trampoline_route_hint().copied().map(Pubkey::from))
+                    {
+                        session
+                            .request
+                            .trampoline_hops
+                            .as_ref()
+                            .and_then(|h| h.last())
+                            == Some(&provider)
+                            && self
+                                .network_graph
+                                .read()
+                                .await
+                                .get_node(&provider)
+                                .is_some_and(|node| node.features.supports_jit_channel())
+                    } else {
+                        false
+                    };
                     let attach_open_fee =
                         provider_fee_refusal && open_fee > 0 && !state.charge_jit_open_fee;
                     let attach_routing_fee =
@@ -3108,18 +3135,39 @@ where
                         || raise_routing_fee_to_cap
                     {
                         // Skip record_attempt_fail so this node is not blacklisted.
+                        let max_fee = session.request.max_fee_amount.unwrap_or(0);
+                        let no_bounded_probe = {
+                            let generous =
+                                crate::fiber::graph::jit_probe_hop_fee(session.request.amount).ok();
+                            let minimal = crate::fiber::fee::calculate_tlc_forward_fee(
+                                session.request.amount,
+                                crate::fiber::channel::DEFAULT_FEE_RATE as u128,
+                            )
+                            .ok()
+                            .map(|f| f.max(1));
+                            let generous_ok =
+                                generous.is_some_and(|f| f > open_fee && f <= max_fee);
+                            let minimal_ok = minimal.is_some_and(|f| f > open_fee && f <= max_fee);
+                            !generous_ok && !minimal_ok
+                        };
                         if attach_open_fee {
                             state.charge_jit_open_fee = true;
                             if crate::fiber::graph::jit_probe_hop_fee(session.request.amount)
                                 .is_ok_and(|probe| probe >= open_fee)
                             {
                                 state.probe_jit_routing_fee = true;
+                                if no_bounded_probe {
+                                    state.probe_jit_routing_fee_at_cap = true;
+                                }
                             }
                         } else if attach_routing_fee {
                             state.probe_jit_routing_fee = true;
-                            if open_fee > 0
-                                && crate::fiber::graph::jit_probe_hop_fee(session.request.amount)
-                                    .is_ok_and(|probe| probe <= open_fee)
+                            if no_bounded_probe
+                                || (open_fee > 0
+                                    && crate::fiber::graph::jit_probe_hop_fee(
+                                        session.request.amount,
+                                    )
+                                    .is_ok_and(|probe| probe <= open_fee))
                             {
                                 state.probe_jit_routing_fee_at_cap = true;
                             }
