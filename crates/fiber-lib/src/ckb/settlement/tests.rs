@@ -1130,3 +1130,113 @@ async fn udt_zero_remaining_amount_two_hop_successor_stays_live_then_completes()
     assert_eq!(outcome2, SettlementCheckOutcome::Completed);
     assert!(cursor.is_none());
 }
+
+#[tokio::test]
+async fn udt_zero_remaining_amount_htlc_unlock_with_fee_deducted_stays_live_then_completes() {
+    let prefix = [14u8; 36];
+    let udt_type = Script::new_builder()
+        .code_hash([0xAAu8; 32].pack())
+        .args([0xBBu8; 32])
+        .build();
+    // Both parties have 0 unsettled UDT balance and 100% of UDT (1,000) is locked in an HTLC,
+    // while both parties still have reserved CKB in the commitment cell (36,200 shannons here).
+    let sw0 = make_sw(vec![make_htlc(0x41, 1_000)], 0, 0);
+    let first_lock = make_commitment_lock(&prefix, &sw0.to_witness(), 0x00);
+    let first_output = CellOutput::new_builder()
+        .capacity(36_200u64)
+        .lock(first_lock.clone())
+        .type_(Some(udt_type.clone()).pack())
+        .build();
+    let first_data = Bytes::from(1_000u128.to_le_bytes().to_vec());
+    let first_outpoint = OutPoint::new([0xD2u8; 32].pack(), 0);
+
+    let build_udt_spend_tx =
+        |prev: OutPoint, next_output: CellOutput, udt_amount: u128, witness: Vec<u8>| {
+            ckb_types::packed::Transaction::default()
+                .as_advanced_builder()
+                .input(CellInput::new_builder().previous_output(prev).build())
+                .output(next_output)
+                .output_data(udt_amount.to_le_bytes().to_vec().pack())
+                .witness(witness.pack())
+                .build()
+        };
+
+    // Hop 1: HTLC unlock (`!is_party_settlement`) drains UDT to 0 while deducting a small fee
+    // (1,000 shannons) from the valid 0-UDT successor commitment cell.
+    let (sw1, unlock_htlc) = advance_sw(&sw0, 0);
+    let step1_lock = make_commitment_lock(&prefix, &sw1.to_witness(), 0x01);
+    let step1_output = CellOutput::new_builder()
+        .capacity(35_200u64)
+        .lock(step1_lock.clone())
+        .type_(Some(udt_type.clone()).pack())
+        .build();
+    let step1_tx = build_udt_spend_tx(
+        first_outpoint.clone(),
+        step1_output,
+        0,
+        make_settlement_witness(&sw0.to_witness(), &[unlock_htlc]),
+    );
+
+    let client = FakeChainClient::default();
+    let step1_outpoint = client.record_spend_at_block(first_lock, &step1_tx, 20, 0);
+    client.set_live(step1_outpoint.clone());
+
+    let mut cursor: Option<SettlementWalkCursor> = None;
+    let outcome1 = check_settlement_liveness(
+        &client,
+        &first_outpoint,
+        &first_output,
+        first_data.clone(),
+        Some(10),
+        &mut cursor,
+    )
+    .await
+    .expect("hop 1 should track fee-deducted 0-UDT HTLC successor as live");
+    match outcome1 {
+        SettlementCheckOutcome::Live(c) => {
+            assert_eq!(c.outpoint, step1_outpoint);
+            assert_eq!(c.output_data.as_ref(), &0u128.to_le_bytes());
+            assert_eq!(c.created_block, Some(20));
+        }
+        other => panic!("expected Live(step1_outpoint), got {other:?}"),
+    }
+
+    // Hop 2: first party settles 0xFE leaving 0-UDT successor for the second party.
+    client.set_not_live(&step1_outpoint);
+    let (sw2, unlock_remote) = advance_sw(&sw1, 0xFE);
+    let step2_lock = make_commitment_lock(&prefix, &sw2.to_witness(), 0x01);
+    let step2_output = CellOutput::new_builder()
+        .capacity(18_000u64)
+        .lock(step2_lock.clone())
+        .type_(Some(udt_type).pack())
+        .build();
+    let step2_tx = build_udt_spend_tx(
+        step1_outpoint,
+        step2_output,
+        0,
+        make_settlement_witness(&sw1.to_witness(), &[unlock_remote]),
+    );
+    let step2_outpoint = client.record_spend_at_block(step1_lock, &step2_tx, 25, 0);
+
+    // Hop 3: second party settles 0xFF (`two_parties_all_settled == true`) -> Completed.
+    let (_, unlock_local) = advance_sw(&sw2, 0xFF);
+    let step3_tx = build_spend_tx(
+        step2_outpoint,
+        None,
+        make_settlement_witness(&sw2.to_witness(), &[unlock_local]),
+    );
+    client.record_spend_at_block(step2_lock, &step3_tx, 30, 0);
+
+    let outcome3 = check_settlement_liveness(
+        &client,
+        &first_outpoint,
+        &first_output,
+        first_data,
+        Some(10),
+        &mut cursor,
+    )
+    .await
+    .expect("hop 3 should complete");
+    assert_eq!(outcome3, SettlementCheckOutcome::Completed);
+    assert!(cursor.is_none());
+}
