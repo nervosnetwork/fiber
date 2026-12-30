@@ -1,6 +1,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> anyhow::Result<()> {
     use anyhow::{bail, Context};
+    use fiber_dst::fuzz::{steps_per_sec, FuzzRunner};
     use fiber_dst::{
         format_corpus_entry, load_corpus, parse_corpus, parse_fixture_scenario, parse_seed_or_sha,
         run_canary_suite, run_coverage_fixture, run_with_report, shrink_random_seed,
@@ -22,7 +23,10 @@ usage:
   fiber-dst sweep <runs> [start-seed|sha] [--payments N] [--phases N] [--chaos | --chaos-payments] [--no-lsp] [--fault-profile P] [--probe-budget fast|full] [--guided] [--max-seconds N] [--trace full|short|digest] [--metrics-ndjson PATH] [--assert-coverage]
   fiber-dst promote <seed|sha> --note TEXT [--payments N] [--phases N] [--chaos | --chaos-payments] [--no-lsp] [--fault-profile P] [--no-shrink] [--corpus PATH]
   fiber-dst corpus [PATH] [--fixtures-only] [--skip-pending] [--probe-budget fast|full] [--trace full|short|digest] [--assert-coverage]
-  fiber-dst canary";
+  fiber-dst canary
+  fiber-dst fuzz <name> [seed|sha] [--steps N] [--verify-determinism]
+  fiber-dst fuzz smoke [seed|sha]
+  fiber-dst fuzz list";
 
     fn parse_csv_indices(raw: &str) -> anyhow::Result<BTreeSet<usize>> {
         let mut set = BTreeSet::new();
@@ -45,6 +49,7 @@ usage:
         Some("promote") => "promote",
         Some("corpus") => "corpus",
         Some("canary") => "canary",
+        Some("fuzz") => "fuzz",
         Some("--help" | "-h") => {
             println!("{USAGE}");
             return Ok(());
@@ -63,6 +68,140 @@ usage:
             }
         }
         run_canary_suite()?;
+        return Ok(());
+    }
+
+    if subcommand == "fuzz" {
+        let target = match args.next() {
+            Some(arg) if arg == "--help" || arg == "-h" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            Some(arg) => arg,
+            None => bail!("fuzz requires <name>, `smoke`, or `list`\n{USAGE}"),
+        };
+
+        if target == "list" {
+            if let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--help" | "-h" => {
+                        println!("{USAGE}");
+                        return Ok(());
+                    }
+                    _ => bail!("unexpected argument {arg}\n{USAGE}"),
+                }
+            }
+            let fuzzers = FuzzRunner::registered_fuzzers();
+            if fuzzers.is_empty() {
+                println!("(no fuzzers registered)");
+            } else {
+                println!("{:<24} {:>12}  DESCRIPTION", "FUZZER", "SMOKE_STEPS");
+                for fuzzer in fuzzers {
+                    println!(
+                        "{:<24} {:>12}  {}",
+                        fuzzer.name(),
+                        fuzzer.default_smoke_steps(),
+                        fuzzer.description()
+                    );
+                }
+            }
+            return Ok(());
+        }
+
+        if target == "smoke" {
+            let mut seed: Option<u64> = None;
+            for arg in args {
+                match arg.as_str() {
+                    "--help" | "-h" => {
+                        println!("{USAGE}");
+                        return Ok(());
+                    }
+                    _ if !arg.starts_with('-') && seed.is_none() => {
+                        seed = Some(parse_seed_or_sha(&arg)?);
+                    }
+                    _ => bail!("unexpected argument {arg}\n{USAGE}"),
+                }
+            }
+            let seed = seed.unwrap_or(42);
+            FuzzRunner::run_smoke(seed)?;
+            return Ok(());
+        }
+
+        let mut seed: Option<u64> = None;
+        let mut steps: Option<usize> = None;
+        let mut verify_determinism = false;
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--steps" => {
+                    steps = Some(
+                        args.next()
+                            .context("provide a value for --steps")?
+                            .parse::<usize>()
+                            .context("invalid value for --steps")?,
+                    );
+                }
+                "--verify-determinism" => {
+                    verify_determinism = true;
+                }
+                "--help" | "-h" => {
+                    println!("{USAGE}");
+                    return Ok(());
+                }
+                _ if !arg.starts_with('-') && seed.is_none() => {
+                    seed = Some(parse_seed_or_sha(&arg)?);
+                }
+                _ => bail!("unexpected argument {arg}\n{USAGE}"),
+            }
+        }
+
+        let fuzzer = match FuzzRunner::find_fuzzer(&target) {
+            Some(f) => f,
+            None => {
+                let available: Vec<&'static str> = FuzzRunner::registered_fuzzers()
+                    .into_iter()
+                    .map(|f| f.name())
+                    .collect();
+                bail!(
+                    "unknown fuzzer '{target}' (registered: {})",
+                    if available.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        available.join(", ")
+                    }
+                );
+            }
+        };
+
+        let seed = seed.unwrap_or(42);
+        let steps = steps.unwrap_or_else(|| fuzzer.default_smoke_steps());
+        let start = Instant::now();
+        let report = if verify_determinism {
+            FuzzRunner::verify_determinism_3x(fuzzer.as_ref(), seed, steps)?
+        } else {
+            FuzzRunner::run_one(fuzzer.as_ref(), seed, steps)?
+        };
+        let elapsed = start.elapsed();
+        let total_steps = if verify_determinism {
+            report.steps.saturating_mul(3)
+        } else {
+            report.steps
+        };
+        let throughput = steps_per_sec(total_steps, elapsed.as_secs_f64());
+        let det_tag = if verify_determinism {
+            " determinism=3x-verified"
+        } else {
+            ""
+        };
+        println!(
+            "PASS fuzzer={} seed={} steps={} elapsed_ms={} throughput={:.1} steps/s invariants={} state_digest={}{det_tag}",
+            report.fuzzer,
+            report.seed,
+            report.steps,
+            elapsed.as_millis(),
+            throughput,
+            report.invariants_checked,
+            report.state_digest,
+        );
         return Ok(());
     }
 

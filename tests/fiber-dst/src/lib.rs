@@ -5,6 +5,7 @@
 mod chain;
 mod chain_fault;
 mod clock;
+pub mod fuzz;
 mod harness;
 mod host;
 mod lsp;
