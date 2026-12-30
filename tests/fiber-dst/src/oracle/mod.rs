@@ -3,6 +3,7 @@
 pub mod canary;
 mod contracts;
 mod error;
+pub mod invariant_engine;
 #[cfg(test)]
 mod log_tests;
 mod shadow;
@@ -12,6 +13,9 @@ pub(crate) use contracts::CrossModuleContractOracle;
 pub(crate) use error::with_error_oracle;
 #[cfg(test)]
 use error::{decode_64_hex, LogSecrets};
+pub use invariant_engine::{
+    InvariantEngine, InvariantFamily, InvariantViolation, TickInvariantReport,
+};
 pub use shadow::ShadowModel;
 pub(crate) use work_budget::HotPathWorkBudgetOracle;
 
