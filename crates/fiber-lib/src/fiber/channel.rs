@@ -22,6 +22,7 @@ use crate::fiber::network::{
     buffered_trampoline_upstream_status, BufferedTrampolineUpstreamStatus,
 };
 use crate::fiber::onchain_tlc_reconcile::{
+    apply_onchain_fulfilled_received_tlc, apply_onchain_timed_out_received_tlc,
     collect_onchain_confirmed_payer_tlcs, collect_onchain_excluded_fulfilled_tlcs,
     collect_onchain_excluded_tlcs, collect_onchain_fulfilled_tlcs, collect_onchain_payer_failures,
     collect_onchain_received_timeout_settled_tlcs, collect_onchain_timeout_settled_tlcs,
@@ -3749,18 +3750,7 @@ where
                 }
                 TLCId::Received(id) => {
                     self.store.insert_preimage(tlc.payment_hash, tlc.preimage);
-                    if state
-                        .tlc_state
-                        .get(&tlc.tlc_id)
-                        .is_some_and(|existing| existing.removed_reason.is_none())
-                    {
-                        state.tlc_state.set_received_tlc_removed(id, fulfill);
-                    } else if let Some(existing) = state.tlc_state.get_mut(&tlc.tlc_id) {
-                        existing.removed_reason = Some(fulfill);
-                    }
-                    if let Some(existing) = state.tlc_state.get_mut(&tlc.tlc_id) {
-                        existing.applied_flags.insert(AppliedFlags::REMOVE);
-                    }
+                    apply_onchain_fulfilled_received_tlc(state, id, fulfill);
                     self.store
                         .remove_payment_hold_tlc(&tlc.payment_hash, &state.id, id);
                     onchain_fulfilled_invoice_hashes.insert(tlc.payment_hash);
@@ -3904,33 +3894,9 @@ where
         let mut persisted_any = false;
         let mut timed_out_hashes = std::collections::BTreeSet::new();
         for tlc in collect_onchain_received_timeout_settled_tlcs(state, &self.store) {
-            let tlc_id = TLCId::Received(tlc.tlc_id);
-            let timeout_reason = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
-                TlcErr::new(TlcErrorCode::ExpiryTooSoon),
-                &NO_SHARED_SECRET,
-            ));
-            let payment_hash = if state
-                .tlc_state
-                .get(&tlc_id)
-                .is_some_and(|existing| existing.removed_reason.is_none())
-            {
-                state
-                    .tlc_state
-                    .set_received_tlc_removed(tlc.tlc_id, timeout_reason)
-            } else if let Some(existing) = state.tlc_state.get_mut(&tlc_id) {
-                if matches!(
-                    existing.removed_reason,
-                    Some(RemoveTlcReason::RemoveTlcFulfill(_))
-                ) {
-                    existing.removed_reason = Some(timeout_reason);
-                }
-                existing.payment_hash
-            } else {
+            let Some(payment_hash) = apply_onchain_timed_out_received_tlc(state, tlc.tlc_id) else {
                 continue;
             };
-            if let Some(existing) = state.tlc_state.get_mut(&tlc_id) {
-                existing.applied_flags.insert(AppliedFlags::REMOVE);
-            }
             self.store
                 .remove_payment_hold_tlc(&payment_hash, &channel_id, tlc.tlc_id);
             timed_out_hashes.insert(payment_hash);
@@ -4552,11 +4518,7 @@ where
             }
             ChannelEvent::ClosingTransactionConfirmed(tx_hash, force, close_by_us) => {
                 if !force
-                    && matches!(
-                        state.state,
-                        ChannelState::Closed(flags) if flags == CloseFlags::COOPERATIVE
-                    )
-                    && state.shutdown_transaction_hash.as_ref() == Some(&tx_hash)
+                    && state.is_same_confirmed_coop_close(&tx_hash)
                     && self.store.has_watch_channel(&state.get_id())
                 {
                     self.network
@@ -8137,6 +8099,14 @@ impl ChannelActorState {
 
     pub fn is_closed(&self) -> bool {
         self.state.is_closed()
+    }
+
+    /// Whether this channel is already durably closed by the exact same cooperative closing tx.
+    pub(crate) fn is_same_confirmed_coop_close(&self, tx_hash: &H256) -> bool {
+        matches!(
+            self.state,
+            ChannelState::Closed(flags) if flags == CloseFlags::COOPERATIVE
+        ) && self.shutdown_transaction_hash.as_ref() == Some(tx_hash)
     }
 
     pub(crate) fn update_state(&mut self, new_state: ChannelState) {

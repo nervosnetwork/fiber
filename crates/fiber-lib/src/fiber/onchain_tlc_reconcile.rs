@@ -222,6 +222,106 @@ pub(crate) fn recover_shutdown_settlement_data_with_superseded(
         .map(|(for_remote, number, data)| (for_remote, number, data.clone()))
 }
 
+/// Recover an empty settlement scope for a revoked local commitment that was broadcast on chain.
+/// A revoked local commitment has no retained historical snapshot and can only be penalty-swept by
+/// the remote peer; mirroring the revoked-remote fallback lets settlement completion clear
+/// `WAITING_ONCHAIN_SETTLEMENT`.
+pub(crate) fn recover_revoked_local_commitment_settlement(
+    state: &ChannelActorState,
+    channel_data: &ChannelData,
+    commitment_lock: &Script,
+) -> Option<(bool, u64, SettlementData)> {
+    let parsed = parse_commitment_lock(
+        commitment_lock,
+        &channel_data.local_funding_pubkey,
+        &channel_data.remote_funding_pubkey,
+    )?;
+    let latest_accepted_revoked_predecessor = state
+        .session
+        .incoming
+        .as_ref()
+        .filter(|incoming| incoming.response.is_some())
+        .map(|incoming| incoming.funding.number);
+    (!parsed.for_remote
+        && latest_accepted_revoked_predecessor
+            .is_some_and(|latest| parsed.commitment_number < latest))
+    .then_some((
+        false,
+        parsed.commitment_number,
+        SettlementData {
+            local_amount: 0,
+            remote_amount: 0,
+            tlcs: vec![],
+        },
+    ))
+}
+
+/// Apply an on-chain-confirmed fulfillment to a received TLC in `state`, setting `removed_reason`
+/// and `AppliedFlags::REMOVE`. Returns whether `state` was modified.
+pub(crate) fn apply_onchain_fulfilled_received_tlc(
+    state: &mut ChannelActorState,
+    id: u64,
+    fulfill: RemoveTlcReason,
+) -> bool {
+    let tlc_id = TLCId::Received(id);
+    let mut changed = false;
+    if state
+        .tlc_state
+        .get(&tlc_id)
+        .is_some_and(|existing| existing.removed_reason.is_none())
+    {
+        state.tlc_state.set_received_tlc_removed(id, fulfill);
+        changed = true;
+    } else if let Some(existing) = state.tlc_state.get_mut(&tlc_id) {
+        if existing.removed_reason.as_ref() != Some(&fulfill) {
+            existing.removed_reason = Some(fulfill);
+            changed = true;
+        }
+    }
+    if let Some(existing) = state.tlc_state.get_mut(&tlc_id) {
+        if !existing.applied_flags.contains(AppliedFlags::REMOVE) {
+            existing.applied_flags.insert(AppliedFlags::REMOVE);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Apply an on-chain timeout settlement to a received TLC in `state`, overwriting any unconfirmed
+/// local `RemoveTlcFulfill` with `ExpiryTooSoon` and setting `AppliedFlags::REMOVE`.
+/// Returns the TLC's `payment_hash` if the TLC exists in `state`.
+pub(crate) fn apply_onchain_timed_out_received_tlc(
+    state: &mut ChannelActorState,
+    id: u64,
+) -> Option<Hash256> {
+    let tlc_id = TLCId::Received(id);
+    let timeout_reason = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+        TlcErr::new(TlcErrorCode::ExpiryTooSoon),
+        &fiber_types::NO_SHARED_SECRET,
+    ));
+    let payment_hash = if state
+        .tlc_state
+        .get(&tlc_id)
+        .is_some_and(|existing| existing.removed_reason.is_none())
+    {
+        state.tlc_state.set_received_tlc_removed(id, timeout_reason)
+    } else if let Some(existing) = state.tlc_state.get_mut(&tlc_id) {
+        if matches!(
+            existing.removed_reason,
+            Some(RemoveTlcReason::RemoveTlcFulfill(_))
+        ) {
+            existing.removed_reason = Some(timeout_reason);
+        }
+        existing.payment_hash
+    } else {
+        return None;
+    };
+    if let Some(existing) = state.tlc_state.get_mut(&tlc_id) {
+        existing.applied_flags.insert(AppliedFlags::REMOVE);
+    }
+    Some(payment_hash)
+}
+
 /// Extract TLC identities and witnesses from a verified snapshot for Watchtower scanning,
 /// converting TLC IDs to the local channel's direction.
 #[allow(dead_code)]

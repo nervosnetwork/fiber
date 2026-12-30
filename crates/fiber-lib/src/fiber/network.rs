@@ -102,11 +102,12 @@ use crate::fiber::fee::{
 };
 use crate::fiber::gossip::{GossipConfig, GossipService, SubscribableGossipMessageStore};
 use crate::fiber::onchain_tlc_reconcile::{
+    apply_onchain_fulfilled_received_tlc, apply_onchain_timed_out_received_tlc,
     collect_onchain_confirmed_payer_tlcs, collect_onchain_excluded_fulfilled_tlcs,
     collect_onchain_excluded_tlcs, collect_onchain_fulfilled_tlcs, collect_onchain_payer_failures,
     collect_onchain_received_timeout_settled_tlcs, collect_onchain_timeout_settled_tlcs,
     confirm_onchain_payer_fulfill, has_unresolved_onchain_tlcs,
-    is_onchain_confirmed_fulfilled_received_tlc, parse_commitment_lock,
+    is_onchain_confirmed_fulfilled_received_tlc, recover_revoked_local_commitment_settlement,
     recover_shutdown_settlement_data_with_superseded, verify_and_select_settlement_data,
     OnChainConfirmedPayerTlc, OnChainTimeoutTlcRole,
 };
@@ -143,7 +144,7 @@ use fiber_types::{
     PeeledPaymentOnionPacket, PersistentNetworkActorState, PrevTlcInfo, Privkey, Pubkey,
     PublicChannelInfo, RemoveTlcFulfill, RemoveTlcReason, RetryableTlcOperation, RevocationData,
     RouterHop, SettlementData, ShutdownSettlementRecord, ShuttingDownFlags, TLCId, TlcErr,
-    TlcErrPacket, TlcErrorCode, UdtCfgInfos, WatchChannelKeys, NO_SHARED_SECRET,
+    TlcErrPacket, TlcErrorCode, UdtCfgInfos, WatchChannelKeys,
 };
 
 pub const FIBER_PROTOCOL_ID: ProtocolId = ProtocolId::new(42);
@@ -2872,7 +2873,7 @@ where
                 if let Err(err) = state
                     .trace_tx(
                         tx_hash.into(),
-                        InFlightCkbTxKind::RemoteForceClosing(pubkey, channel_id),
+                        InFlightCkbTxKind::Closing(pubkey, channel_id, true, false),
                         vec![],
                         false,
                     )
@@ -5139,25 +5140,8 @@ where
                         payment_preimage: tlc.preimage,
                     });
                     self.store.insert_preimage(tlc.payment_hash, tlc.preimage);
-                    if actor_state
-                        .tlc_state
-                        .get(&tlc.tlc_id)
-                        .is_some_and(|existing| existing.removed_reason.is_none())
-                    {
-                        actor_state.tlc_state.set_received_tlc_removed(id, fulfill);
-                        actor_state_changed = true;
-                    } else if let Some(existing) = actor_state.tlc_state.get_mut(&tlc.tlc_id) {
-                        if existing.removed_reason.as_ref() != Some(&fulfill) {
-                            existing.removed_reason = Some(fulfill);
-                            actor_state_changed = true;
-                        }
-                    }
-                    if let Some(existing) = actor_state.tlc_state.get_mut(&tlc.tlc_id) {
-                        if !existing.applied_flags.contains(AppliedFlags::REMOVE) {
-                            existing.applied_flags.insert(AppliedFlags::REMOVE);
-                            actor_state_changed = true;
-                        }
-                    }
+                    actor_state_changed |=
+                        apply_onchain_fulfilled_received_tlc(actor_state, id, fulfill);
                     self.store
                         .remove_payment_hold_tlc(&tlc.payment_hash, &channel_id, id);
                     invoice_hashes.push(tlc.payment_hash);
@@ -5193,33 +5177,10 @@ where
         // record and advance any unfulfillable Received manual hold invoice to Expired.
         let mut timed_out_received_hashes = HashSet::new();
         for tlc in collect_onchain_received_timeout_settled_tlcs(actor_state, &self.store) {
-            let tlc_id = TLCId::Received(tlc.tlc_id);
-            let timeout_reason = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
-                TlcErr::new(TlcErrorCode::ExpiryTooSoon),
-                &NO_SHARED_SECRET,
-            ));
-            let payment_hash = if actor_state
-                .tlc_state
-                .get(&tlc_id)
-                .is_some_and(|existing| existing.removed_reason.is_none())
-            {
-                actor_state
-                    .tlc_state
-                    .set_received_tlc_removed(tlc.tlc_id, timeout_reason)
-            } else if let Some(existing) = actor_state.tlc_state.get_mut(&tlc_id) {
-                if matches!(
-                    existing.removed_reason,
-                    Some(RemoveTlcReason::RemoveTlcFulfill(_))
-                ) {
-                    existing.removed_reason = Some(timeout_reason);
-                }
-                existing.payment_hash
-            } else {
+            let Some(payment_hash) = apply_onchain_timed_out_received_tlc(actor_state, tlc.tlc_id)
+            else {
                 continue;
             };
-            if let Some(existing) = actor_state.tlc_state.get_mut(&tlc_id) {
-                existing.applied_flags.insert(AppliedFlags::REMOVE);
-            }
             self.store
                 .remove_payment_hold_tlc(&payment_hash, &channel_id, tlc.tlc_id);
             timed_out_received_hashes.insert(payment_hash);
@@ -5781,32 +5742,7 @@ where
                     &lock,
                 )
                 .or_else(|| {
-                    // A revoked local commitment has no retained historical snapshot and can only
-                    // be penalty-swept by the remote peer; mirror the revoked-remote fallback so
-                    // settlement completion can clear `WAITING_ONCHAIN_SETTLEMENT`.
-                    let parsed = parse_commitment_lock(
-                        &lock,
-                        &channel_data.local_funding_pubkey,
-                        &channel_data.remote_funding_pubkey,
-                    )?;
-                    let latest_accepted_revoked_predecessor = state
-                        .session
-                        .incoming
-                        .as_ref()
-                        .filter(|incoming| incoming.response.is_some())
-                        .map(|incoming| incoming.funding.number);
-                    (!parsed.for_remote
-                        && latest_accepted_revoked_predecessor
-                            .is_some_and(|latest| parsed.commitment_number < latest))
-                    .then_some((
-                        false,
-                        parsed.commitment_number,
-                        fiber_types::SettlementData {
-                            local_amount: 0,
-                            remote_amount: 0,
-                            tlcs: vec![],
-                        },
-                    ))
+                    recover_revoked_local_commitment_settlement(&state, &channel_data, &lock)
                 });
                 if let Some((for_remote, commitment_number, settlement_data)) = recovered {
                     let record = ShutdownSettlementRecord {
@@ -9505,7 +9441,7 @@ where
             InFlightCkbTxKind::Funding(channel_id) => {
                 self.only_abort_funding_on_input_spent(channel_id)
             }
-            InFlightCkbTxKind::Closing(..) | InFlightCkbTxKind::RemoteForceClosing(..) => false,
+            InFlightCkbTxKind::Closing(..) => false,
         };
         if let Some(existing) = self.inflight_tracers.get(&tx_hash) {
             // A trace-only actor already exists for this tx_hash.
@@ -10216,7 +10152,7 @@ where
                         if let Err(err) = self
                             .trace_tx(
                                 tx.hash().into(),
-                                InFlightCkbTxKind::Closing(pubkey, channel_id, true),
+                                InFlightCkbTxKind::Closing(pubkey, channel_id, true, true),
                                 Vec::new(),
                                 false,
                             )
@@ -10403,7 +10339,7 @@ where
         if let Err(err) = self
             .send_tx(
                 transaction,
-                InFlightCkbTxKind::Closing(pubkey, channel_id, force),
+                InFlightCkbTxKind::Closing(pubkey, channel_id, force, force),
             )
             .await
         {
@@ -10464,12 +10400,10 @@ where
             let mut should_publish_closed = false;
             if let Some(mut state) = self.store.get_channel_actor_state(channel_id) {
                 let tx_hash_h256: H256 = tx_hash.unpack();
-                let already_same_coop_close = matches!(
-                    state.state,
-                    ChannelState::Closed(flags) if flags == CloseFlags::COOPERATIVE
-                ) && state.shutdown_transaction_hash.as_ref()
-                    == Some(&tx_hash_h256);
-                if !force && already_same_coop_close && self.store.has_watch_channel(channel_id) {
+                if !force
+                    && state.is_same_confirmed_coop_close(&tx_hash_h256)
+                    && self.store.has_watch_channel(channel_id)
+                {
                     should_publish_closed = true;
                 } else {
                     // setup required field:
