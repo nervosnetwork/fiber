@@ -4,8 +4,9 @@ fn main() -> anyhow::Result<()> {
     use fiber_dst::{
         format_corpus_entry, load_corpus, parse_corpus, parse_fixture_scenario, parse_seed_or_sha,
         run_coverage_fixture, run_with_report, shrink_random_seed, shrink_random_seed_ddmin,
-        with_fault_profile_override, with_schedule_filter, with_trace_mode, DerivedRandomConfig,
-        FailureFingerprint, FaultProfile, RandomFaultPolicy, Scenario, ScheduleFilter, TraceMode,
+        with_fault_profile_override, with_probe_budget, with_schedule_filter, with_trace_mode,
+        DerivedRandomConfig, FailureFingerprint, FaultProfile, ProbeBudget, ProbeBudgetScheduler,
+        RandomFaultPolicy, Scenario, ScheduleFilter, TraceMode, TAIL_PROBE_SCHEDULED_PREFIX,
     };
     use std::collections::{BTreeMap, BTreeSet};
     use std::io::Write as _;
@@ -14,12 +15,12 @@ fn main() -> anyhow::Result<()> {
 
     const USAGE: &str = "\
 usage:
-  fiber-dst random [seed|sha] [--payments N] [--phases N] [--chaos | --chaos-payments] [--no-lsp] [--fault-profile P] [--only-payments CSV] [--only-faults CSV] [--trace full|short|digest] [--report-json PATH] [--assert-coverage]
+  fiber-dst random [seed|sha] [--payments N] [--phases N] [--chaos | --chaos-payments] [--no-lsp] [--fault-profile P] [--probe-budget fast|full] [--only-payments CSV] [--only-faults CSV] [--trace full|short|digest] [--report-json PATH] [--assert-coverage]
   fiber-dst fixture <name> [seed|sha] [--trace full|short|digest] [--report-json PATH] [--assert-coverage]
   fiber-dst shrink <seed|sha> [--payments N] [--phases N] [--chaos | --chaos-payments] [--no-lsp] [--fault-profile P] [--ddmin]
-  fiber-dst sweep <runs> [start-seed|sha] [--payments N] [--phases N] [--chaos | --chaos-payments] [--no-lsp] [--fault-profile P] [--guided] [--max-seconds N] [--trace full|short|digest] [--metrics-ndjson PATH] [--assert-coverage]
+  fiber-dst sweep <runs> [start-seed|sha] [--payments N] [--phases N] [--chaos | --chaos-payments] [--no-lsp] [--fault-profile P] [--probe-budget fast|full] [--guided] [--max-seconds N] [--trace full|short|digest] [--metrics-ndjson PATH] [--assert-coverage]
   fiber-dst promote <seed|sha> --note TEXT [--payments N] [--phases N] [--chaos | --chaos-payments] [--no-lsp] [--fault-profile P] [--no-shrink] [--corpus PATH]
-  fiber-dst corpus [PATH] [--fixtures-only] [--skip-pending] [--trace full|short|digest] [--assert-coverage]";
+  fiber-dst corpus [PATH] [--fixtures-only] [--skip-pending] [--probe-budget fast|full] [--trace full|short|digest] [--assert-coverage]";
 
     fn parse_csv_indices(raw: &str) -> anyhow::Result<BTreeSet<usize>> {
         let mut set = BTreeSet::new();
@@ -109,6 +110,7 @@ usage:
         let mut fixtures_only = false;
         let mut skip_pending = false;
         let mut assert_coverage = false;
+        let mut probe_budget = ProbeBudget::Full;
         let mut trace_mode = TraceMode::Digest;
         let mut jobs: usize = 1;
         let mut only_index: Option<usize> = None;
@@ -117,6 +119,10 @@ usage:
                 "--fixtures-only" => fixtures_only = true,
                 "--skip-pending" => skip_pending = true,
                 "--assert-coverage" => assert_coverage = true,
+                "--probe-budget" => {
+                    let raw = args.next().context("provide a mode for --probe-budget")?;
+                    probe_budget = ProbeBudget::parse(&raw)?;
+                }
                 "--trace" => {
                     let raw = args.next().context("provide a mode for --trace")?;
                     trace_mode = TraceMode::parse(&raw)?;
@@ -159,9 +165,11 @@ usage:
             let entry = selected
                 .get(idx)
                 .with_context(|| format!("corpus index {idx} out of range"))?;
-            let output = with_trace_mode(trace_mode, || {
-                with_fault_profile_override(entry.fault_profile, || {
-                    run_with_report(entry.scenario, entry.seed)
+            let output = with_probe_budget(probe_budget, || {
+                with_trace_mode(trace_mode, || {
+                    with_fault_profile_override(entry.fault_profile, || {
+                        run_with_report(entry.scenario, entry.seed)
+                    })
                 })
             })
             .with_context(|| format!("corpus entry failed: {}", entry.label))?;
@@ -232,6 +240,8 @@ usage:
                             .arg(&corpus_path)
                             .arg("--only-index")
                             .arg(idx.to_string())
+                            .arg("--probe-budget")
+                            .arg(probe_budget.cli_value())
                             .arg("--trace")
                             .arg(trace_mode.as_str());
                         if fixtures_only {
@@ -261,11 +271,10 @@ usage:
                                     .collect::<Vec<_>>()
                                     .join("\n");
                                 eprintln!("FAIL {}:\n{tail}", entry.label);
-                                failures.lock().unwrap().push((
-                                    idx,
-                                    entry.label.clone(),
-                                    tail,
-                                ));
+                                failures
+                                    .lock()
+                                    .unwrap()
+                                    .push((idx, entry.label.clone(), tail));
                             }
                             Err(err) => {
                                 eprintln!("FAIL {} (spawn): {err}", entry.label);
@@ -297,9 +306,11 @@ usage:
                 }
             }
             eprintln!("  replaying {} ({})", entry.label, entry.note);
-            let output = with_trace_mode(trace_mode, || {
-                with_fault_profile_override(entry.fault_profile, || {
-                    run_with_report(entry.scenario, entry.seed)
+            let output = with_probe_budget(probe_budget, || {
+                with_trace_mode(trace_mode, || {
+                    with_fault_profile_override(entry.fault_profile, || {
+                        run_with_report(entry.scenario, entry.seed)
+                    })
                 })
             })
             .with_context(|| format!("corpus entry failed: {}", entry.label))?;
@@ -328,6 +339,7 @@ usage:
     let mut no_shrink = false;
     let mut max_seconds: Option<u64> = None;
     let mut fault_profile_override: Option<FaultProfile> = None;
+    let mut probe_budget_opt: Option<ProbeBudget> = None;
     let mut only_payments: Option<BTreeSet<usize>> = None;
     let mut only_faults: Option<BTreeSet<usize>> = None;
     let mut trace_mode_opt: Option<TraceMode> = None;
@@ -393,6 +405,10 @@ usage:
                 let raw = args.next().context("provide a value for --fault-profile")?;
                 fault_profile_override = Some(FaultProfile::parse(&raw)?);
             }
+            "--probe-budget" => {
+                let raw = args.next().context("provide a value for --probe-budget")?;
+                probe_budget_opt = Some(ProbeBudget::parse(&raw)?);
+            }
             "--only-payments" => {
                 let raw = args
                     .next()
@@ -453,26 +469,27 @@ usage:
         || lsp_opt.is_some()
         || fault_profile_override.is_some();
 
-    let resolve_params = |cur_seed: u64| -> (usize, usize, RandomFaultPolicy, bool, Option<FaultProfile>) {
-        if has_explicit_override {
-            (
-                payments_opt.unwrap_or(128),
-                phases_opt.unwrap_or(8),
-                fault_policy_opt.unwrap_or(RandomFaultPolicy::Windows),
-                lsp_opt.unwrap_or(true),
-                fault_profile_override,
-            )
-        } else {
-            let derived = DerivedRandomConfig::from_seed(cur_seed);
-            (
-                derived.payments,
-                derived.phases,
-                derived.fault_policy,
-                derived.lsp,
-                Some(derived.fault_profile),
-            )
-        }
-    };
+    let resolve_params =
+        |cur_seed: u64| -> (usize, usize, RandomFaultPolicy, bool, Option<FaultProfile>) {
+            if has_explicit_override {
+                (
+                    payments_opt.unwrap_or(128),
+                    phases_opt.unwrap_or(8),
+                    fault_policy_opt.unwrap_or(RandomFaultPolicy::Windows),
+                    lsp_opt.unwrap_or(true),
+                    fault_profile_override,
+                )
+            } else {
+                let derived = DerivedRandomConfig::from_seed(cur_seed);
+                (
+                    derived.payments,
+                    derived.phases,
+                    derived.fault_policy,
+                    derived.lsp,
+                    Some(derived.fault_profile),
+                )
+            }
+        };
 
     if subcommand == "sweep" {
         let runs = sweep_runs.context("sweep requires <runs>")?;
@@ -481,9 +498,12 @@ usage:
         }
         let start_seed = seed.unwrap_or(1);
         let trace_mode = trace_mode_opt.unwrap_or(TraceMode::Digest);
+        let probe_budget = probe_budget_opt.unwrap_or_else(ProbeBudget::fast_default);
+        let probe_budget_cli = probe_budget.cli_value();
         let deadline = max_seconds.map(|secs| Instant::now() + Duration::from_secs(secs));
         let mut carried_zero_hits: Vec<String> = Vec::new();
         let mut aggregate_zero_hits: Option<BTreeSet<String>> = None;
+        let mut scheduled_tail_probes: BTreeSet<String> = BTreeSet::new();
         let mut clusters: BTreeMap<String, (FailureFingerprint, Vec<String>)> = BTreeMap::new();
         let mut passed = 0usize;
         let mut failed = 0usize;
@@ -520,7 +540,7 @@ usage:
                 phases: usize,
                 lsp: bool,
                 cmd: String,
-                outcome: std::result::Result<(String, String, Vec<String>), String>,
+                outcome: std::result::Result<(String, String, Vec<String>, Vec<String>), String>,
             }
             let results: Mutex<Vec<ParallelSeedResult>> = Mutex::new(Vec::new());
             let worker_count = jobs.min(runs.max(1));
@@ -546,7 +566,7 @@ usage:
                         };
                         let lsp_flag = if lsp { "" } else { " --no-lsp" };
                         let cmd_str = format!(
-                            "fiber-dst random {cur_seed} --payments {payments} --phases {phases}{policy_flag}{lsp_flag} --fault-profile {}",
+                            "fiber-dst random {cur_seed} --payments {payments} --phases {phases}{policy_flag}{lsp_flag} --fault-profile {} --probe-budget {probe_budget_cli}",
                             chosen_profile.as_str()
                         );
                         let report_path = std::env::temp_dir().join(format!(
@@ -561,6 +581,8 @@ usage:
                             .arg(phases.to_string())
                             .arg("--fault-profile")
                             .arg(chosen_profile.as_str())
+                            .arg("--probe-budget")
+                            .arg(&probe_budget_cli)
                             .arg("--trace")
                             .arg(trace_mode.as_str())
                             .arg("--report-json")
@@ -593,18 +615,34 @@ usage:
                                         .as_str()
                                         .unwrap_or("unknown")
                                         .to_owned();
-                                    let zero_hits = val["coverage"]
-                                        .as_object()
-                                        .map(|m| {
-                                            m.iter()
-                                                .filter(|(_, v)| v.as_u64() == Some(0))
-                                                .map(|(k, _)| k.clone())
+                                    let zero_hits = val["zero_hit_probes"]
+                                        .as_array()
+                                        .map(|arr| {
+                                            arr.iter()
+                                                .filter_map(|v| v.as_str().map(str::to_owned))
                                                 .collect::<Vec<_>>()
                                         })
                                         .unwrap_or_default();
-                                    Ok((td, sd, zero_hits))
+                                    let scheduled = val["coverage"]
+                                        .as_object()
+                                        .map(|m| {
+                                            m.iter()
+                                                .filter(|(_, v)| v.as_u64().unwrap_or(0) > 0)
+                                                .filter_map(|(k, _)| {
+                                                    k.strip_prefix(TAIL_PROBE_SCHEDULED_PREFIX)
+                                                        .map(str::to_owned)
+                                                })
+                                                .collect::<Vec<_>>()
+                                        })
+                                        .unwrap_or_default();
+                                    Ok((td, sd, zero_hits, scheduled))
                                 } else {
-                                    Ok(("unknown".to_owned(), "unknown".to_owned(), Vec::new()))
+                                    Ok((
+                                        "unknown".to_owned(),
+                                        "unknown".to_owned(),
+                                        Vec::new(),
+                                        Vec::new(),
+                                    ))
                                 }
                             }
                             Ok(out) => {
@@ -640,7 +678,7 @@ usage:
                         };
                         let wall_ms = started.elapsed().as_millis() as u64;
                         match &outcome {
-                            Ok((td, sd, zh)) => {
+                            Ok((td, sd, zh, _)) => {
                                 let td_short = &td[..td.len().min(12)];
                                 let sd_short = &sd[..sd.len().min(12)];
                                 println!(
@@ -675,8 +713,9 @@ usage:
             executed = finished.len();
             for item in finished {
                 match item.outcome {
-                    Ok((td, sd, zh)) => {
+                    Ok((td, sd, zh, sched)) => {
                         passed += 1;
+                        scheduled_tail_probes.extend(sched);
                         let cur_zero_set: BTreeSet<String> = zh.iter().cloned().collect();
                         aggregate_zero_hits = Some(match aggregate_zero_hits {
                             Some(prev) => prev.intersection(&cur_zero_set).cloned().collect(),
@@ -725,123 +764,142 @@ usage:
                 }
             }
         } else {
-        for idx in 0..runs {
-            if deadline.is_some_and(|d| Instant::now() >= d) {
-                eprintln!(
-                    "SWEEP time budget reached ({}s) after {executed}/{runs} seeds",
-                    max_seconds.unwrap_or(0)
-                );
-                break;
-            }
-            executed += 1;
-            let cur_seed = start_seed.wrapping_add(idx as u64);
-            let (payments, phases, fault_policy, lsp, base_profile) = resolve_params(cur_seed);
-            let chosen_profile = if guided {
-                FaultProfile::choose_coverage_guided(cur_seed, &carried_zero_hits)
-            } else {
-                base_profile.unwrap_or_else(|| FaultProfile::from_seed(cur_seed))
-            };
-            let policy_flag = match fault_policy {
-                RandomFaultPolicy::Windows => "",
-                RandomFaultPolicy::Continuous => " --chaos",
-                RandomFaultPolicy::Payments => " --chaos-payments",
-            };
-            let lsp_flag = if lsp { "" } else { " --no-lsp" };
-            let cmd = format!(
-                "fiber-dst random {cur_seed} --payments {payments} --phases {phases}{policy_flag}{lsp_flag} --fault-profile {}",
+            for idx in 0..runs {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    eprintln!(
+                        "SWEEP time budget reached ({}s) after {executed}/{runs} seeds",
+                        max_seconds.unwrap_or(0)
+                    );
+                    break;
+                }
+                executed += 1;
+                let cur_seed = start_seed.wrapping_add(idx as u64);
+                let (payments, phases, fault_policy, lsp, base_profile) = resolve_params(cur_seed);
+                let chosen_profile = if guided {
+                    FaultProfile::choose_coverage_guided(cur_seed, &carried_zero_hits)
+                } else {
+                    base_profile.unwrap_or_else(|| FaultProfile::from_seed(cur_seed))
+                };
+                let policy_flag = match fault_policy {
+                    RandomFaultPolicy::Windows => "",
+                    RandomFaultPolicy::Continuous => " --chaos",
+                    RandomFaultPolicy::Payments => " --chaos-payments",
+                };
+                let lsp_flag = if lsp { "" } else { " --no-lsp" };
+                let cmd = format!(
+                "fiber-dst random {cur_seed} --payments {payments} --phases {phases}{policy_flag}{lsp_flag} --fault-profile {} --probe-budget {probe_budget_cli}",
                 chosen_profile.as_str()
             );
-            let started = Instant::now();
-            let res = with_trace_mode(trace_mode, || {
-                with_fault_profile_override(Some(chosen_profile), || {
-                    run_with_report(
-                        Scenario::Random {
-                            payments,
-                            phases,
-                            fault_policy,
-                            lsp,
-                        },
-                        cur_seed,
-                    )
-                })
-            });
-            let wall_ms = started.elapsed().as_millis() as u64;
-            match res {
-                Ok(output) => {
-                    passed += 1;
-                    carried_zero_hits = output
-                        .report
-                        .zero_hit_probes()
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect();
-                    let cur_zero_set: BTreeSet<String> =
-                        carried_zero_hits.iter().cloned().collect();
-                    aggregate_zero_hits = Some(match aggregate_zero_hits {
-                        Some(prev) => prev.intersection(&cur_zero_set).cloned().collect(),
-                        None => cur_zero_set,
-                    });
-                    println!(
+                let started = Instant::now();
+                let res = with_probe_budget(probe_budget, || {
+                    with_trace_mode(trace_mode, || {
+                        with_fault_profile_override(Some(chosen_profile), || {
+                            run_with_report(
+                                Scenario::Random {
+                                    payments,
+                                    phases,
+                                    fault_policy,
+                                    lsp,
+                                },
+                                cur_seed,
+                            )
+                        })
+                    })
+                });
+                let wall_ms = started.elapsed().as_millis() as u64;
+                match res {
+                    Ok(output) => {
+                        passed += 1;
+                        for (k, &count) in &output.report.coverage {
+                            if count > 0 {
+                                if let Some(name) = k.strip_prefix(TAIL_PROBE_SCHEDULED_PREFIX) {
+                                    scheduled_tail_probes.insert(name.to_owned());
+                                }
+                            }
+                        }
+                        carried_zero_hits = output
+                            .report
+                            .zero_hit_probes()
+                            .into_iter()
+                            .map(str::to_owned)
+                            .collect();
+                        let cur_zero_set: BTreeSet<String> =
+                            carried_zero_hits.iter().cloned().collect();
+                        aggregate_zero_hits = Some(match aggregate_zero_hits {
+                            Some(prev) => prev.intersection(&cur_zero_set).cloned().collect(),
+                            None => cur_zero_set,
+                        });
+                        println!(
                         "PASS seed={cur_seed} wall_ms={wall_ms} profile={} payments={payments} phases={phases} zero_hits={} trace_digest={} state_digest={}",
                         chosen_profile.as_str(),
                         carried_zero_hits.len(),
                         &output.report.trace_digest[..12],
                         &output.report.state_digest[..12],
                     );
-                    if let Some(f) = ndjson_file.as_mut() {
-                        let row = serde_json::json!({
-                            "seed": cur_seed,
-                            "status": "PASS",
-                            "wall_ms": wall_ms,
-                            "profile": chosen_profile.as_str(),
-                            "payments": payments,
-                            "phases": phases,
-                            "lsp": lsp,
-                            "zero_hits": carried_zero_hits.len(),
-                            "trace_digest": output.report.trace_digest,
-                            "state_digest": output.report.state_digest,
-                        });
-                        writeln!(f, "{row}")?;
+                        if let Some(f) = ndjson_file.as_mut() {
+                            let row = serde_json::json!({
+                                "seed": cur_seed,
+                                "status": "PASS",
+                                "wall_ms": wall_ms,
+                                "profile": chosen_profile.as_str(),
+                                "payments": payments,
+                                "phases": phases,
+                                "lsp": lsp,
+                                "zero_hits": carried_zero_hits.len(),
+                                "trace_digest": output.report.trace_digest,
+                                "state_digest": output.report.state_digest,
+                            });
+                            writeln!(f, "{row}")?;
+                        }
                     }
-                }
-                Err(err) => {
-                    failed += 1;
-                    let root = err.root_cause().to_string();
-                    let fp = FailureFingerprint::from_error(&root);
-                    clusters
-                        .entry(fp.hash.clone())
-                        .or_insert_with(|| (fp.clone(), Vec::new()))
-                        .1
-                        .push(cmd.clone());
-                    eprintln!(
-                        "FAIL {cmd}\n  wall_ms={wall_ms} fingerprint={} [{}] error: {root}",
-                        fp.hash, fp.category
-                    );
-                    if let Some(f) = ndjson_file.as_mut() {
-                        let row = serde_json::json!({
-                            "seed": cur_seed,
-                            "status": "FAIL",
-                            "wall_ms": wall_ms,
-                            "profile": chosen_profile.as_str(),
-                            "payments": payments,
-                            "phases": phases,
-                            "lsp": lsp,
-                            "fingerprint": fp,
-                            "command": cmd,
-                            "error": root,
-                        });
-                        writeln!(f, "{row}")?;
+                    Err(err) => {
+                        failed += 1;
+                        let root = err.root_cause().to_string();
+                        let fp = FailureFingerprint::from_error(&root);
+                        clusters
+                            .entry(fp.hash.clone())
+                            .or_insert_with(|| (fp.clone(), Vec::new()))
+                            .1
+                            .push(cmd.clone());
+                        eprintln!(
+                            "FAIL {cmd}\n  wall_ms={wall_ms} fingerprint={} [{}] error: {root}",
+                            fp.hash, fp.category
+                        );
+                        if let Some(f) = ndjson_file.as_mut() {
+                            let row = serde_json::json!({
+                                "seed": cur_seed,
+                                "status": "FAIL",
+                                "wall_ms": wall_ms,
+                                "profile": chosen_profile.as_str(),
+                                "payments": payments,
+                                "phases": phases,
+                                "lsp": lsp,
+                                "fingerprint": fp,
+                                "command": cmd,
+                                "error": root,
+                            });
+                            writeln!(f, "{row}")?;
+                        }
                     }
                 }
             }
-        }
         }
         let aggregate_zero_hits: Vec<String> = aggregate_zero_hits
             .unwrap_or_default()
             .into_iter()
             .collect();
+        let unscheduled_tail_keys = match probe_budget {
+            ProbeBudget::Full => BTreeSet::new(),
+            ProbeBudget::Fast { .. } => {
+                ProbeBudgetScheduler::unscheduled_coverage_keys(&scheduled_tail_probes)
+            }
+        };
+        let gated_zero_hits: Vec<&String> = aggregate_zero_hits
+            .iter()
+            .filter(|key| !unscheduled_tail_keys.contains(key.as_str()))
+            .collect();
         println!(
-            "SWEEP summary: passed={passed} failed={failed} executed={executed} total={runs} distinct_fingerprints={} aggregate_zero_hits={aggregate_zero_hits:?}",
+            "SWEEP summary: passed={passed} failed={failed} executed={executed} total={runs} probe_budget={probe_budget_cli} distinct_fingerprints={} aggregate_zero_hits={aggregate_zero_hits:?}",
             clusters.len()
         );
         for (hash, (fp, cmds)) in &clusters {
@@ -859,8 +917,8 @@ usage:
                 clusters.len()
             );
         }
-        if assert_coverage && !aggregate_zero_hits.is_empty() {
-            bail!("sweep aggregate coverage gate failed: zero_hit_probes={aggregate_zero_hits:?}");
+        if assert_coverage && !gated_zero_hits.is_empty() {
+            bail!("sweep aggregate coverage gate failed: zero_hit_probes={gated_zero_hits:?}");
         }
         return Ok(());
     }
@@ -903,7 +961,11 @@ usage:
         let corpus_path = corpus_path_opt.unwrap_or_else(|| {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("corpus/regressions.corpus")
         });
-        let run_once = |p: usize, ph: usize, pol: RandomFaultPolicy, has_lsp: bool, prof: Option<FaultProfile>| {
+        let run_once = |p: usize,
+                        ph: usize,
+                        pol: RandomFaultPolicy,
+                        has_lsp: bool,
+                        prof: Option<FaultProfile>| {
             with_trace_mode(TraceMode::Digest, || {
                 with_fault_profile_override(prof, || {
                     run_with_report(
@@ -964,13 +1026,18 @@ usage:
                     );
                 }
             }
-            _ => bail!("promote aborted: seed {seed} flaked (passed once, failed once) across 2x replay"),
+            _ => bail!(
+                "promote aborted: seed {seed} flaked (passed once, failed once) across 2x replay"
+            ),
         }
         let line = format_corpus_entry(seed, payments, phases, fault_policy, lsp, profile, &note);
         let parsed = parse_corpus(&line)
             .with_context(|| format!("promote produced unparseable corpus entry: {line}"))?;
         if parsed.len() != 1 {
-            bail!("promote produced invalid corpus entry count: {}", parsed.len());
+            bail!(
+                "promote produced invalid corpus entry count: {}",
+                parsed.len()
+            );
         }
         let needs_leading_newline = match std::fs::read(&corpus_path) {
             Ok(bytes) if !bytes.is_empty() => !bytes.ends_with(b"\n"),
@@ -992,6 +1059,7 @@ usage:
     let seed = seed.unwrap_or_else(rand::random);
     let (payments, phases, fault_policy, lsp, effective_profile) = resolve_params(seed);
     let trace_mode = trace_mode_opt.unwrap_or(TraceMode::Full);
+    let probe_budget = probe_budget_opt.unwrap_or(ProbeBudget::Full);
     if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
         tracing_subscriber::fmt()
             .with_env_filter(filter)
@@ -1007,26 +1075,32 @@ usage:
     let profile_flag = effective_profile
         .map(|p| format!(" --fault-profile {}", p.as_str()))
         .unwrap_or_default();
+    let budget_flag = match probe_budget {
+        ProbeBudget::Full => String::new(),
+        other => format!(" --probe-budget {}", other.cli_value()),
+    };
     eprintln!(
-        "fiber-dst random {seed} --payments {payments} --phases {phases}{policy}{lsp_flag}{profile_flag}"
+        "fiber-dst random {seed} --payments {payments} --phases {phases}{policy}{lsp_flag}{profile_flag}{budget_flag}"
     );
     let schedule_filter =
         (only_payments.is_some() || only_faults.is_some()).then_some(ScheduleFilter {
             allowed_payment_indices: only_payments,
             allowed_fault_indices: only_faults,
         });
-    let (output, _) = with_trace_mode(trace_mode, || {
-        with_schedule_filter(schedule_filter, || {
-            with_fault_profile_override(effective_profile, || {
-                run_with_report(
-                    Scenario::Random {
-                        payments,
-                        phases,
-                        fault_policy,
-                        lsp,
-                    },
-                    seed,
-                )
+    let (output, _) = with_probe_budget(probe_budget, || {
+        with_trace_mode(trace_mode, || {
+            with_schedule_filter(schedule_filter, || {
+                with_fault_profile_override(effective_profile, || {
+                    run_with_report(
+                        Scenario::Random {
+                            payments,
+                            phases,
+                            fault_policy,
+                            lsp,
+                        },
+                        seed,
+                    )
+                })
             })
         })
     });

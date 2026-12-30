@@ -5,7 +5,10 @@
 //! `2..=10` nodes), `FiberConfig` / `LspConfig` parameters, WAN link latency & base drop physics,
 //! continuous per-node `NodeSimClock` profiles, and Groce `enum_weights` fault/payment subsets.
 
+use std::cell::Cell;
 use std::fmt;
+
+use anyhow::{bail, ensure, Result};
 
 use crate::clock::NodeSimClock;
 use crate::host::NAMES;
@@ -13,6 +16,103 @@ use crate::prng::{Ratio, SimPrng};
 
 #[cfg(test)]
 mod tests;
+
+/// Controls how many specialized tail probes execute at the end of a continuous Swarm run.
+///
+/// - [`ProbeBudget::Full`]: runs every eligible tail probe in canonical registry order (default
+///   for `corpus` and standalone `random`).
+/// - [`ProbeBudget::Fast`]: deterministically samples `sample_count` eligible tail probes per
+///   seed from a dedicated `SimPrng` fork so multi-seed `sweep` runs achieve high throughput
+///   while covering the entire tail-probe registry across seeds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeBudget {
+    /// Execute every eligible tail probe in canonical order.
+    Full,
+    /// Deterministically sample `sample_count` eligible tail probes per seed.
+    Fast {
+        /// Number of eligible tail probes sampled per seed (must be >= 1).
+        sample_count: usize,
+    },
+}
+
+impl ProbeBudget {
+    /// Default per-seed tail-probe sample count for `ProbeBudget::Fast` (used by `sweep`).
+    pub const DEFAULT_FAST_SAMPLE_COUNT: usize = 5;
+
+    /// Construct the default `Fast` budget (`sample_count = 5`).
+    pub const fn fast_default() -> Self {
+        Self::Fast {
+            sample_count: Self::DEFAULT_FAST_SAMPLE_COUNT,
+        }
+    }
+
+    /// Parse a CLI `--probe-budget` value (`fast`, `fast:N`, or `full`).
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("full") {
+            return Ok(Self::Full);
+        }
+        if trimmed.eq_ignore_ascii_case("fast") {
+            return Ok(Self::fast_default());
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("fast:")
+            .or_else(|| trimmed.strip_prefix("FAST:"))
+        {
+            let sample_count: usize = rest
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid --probe-budget sample count '{rest}'"))?;
+            let budget = Self::Fast { sample_count };
+            budget.validate()?;
+            return Ok(budget);
+        }
+        bail!("invalid --probe-budget '{raw}'; expected 'fast', 'fast:N', or 'full'")
+    }
+
+    /// Validate that the budget is well-formed (e.g., `Fast` has `sample_count >= 1`).
+    pub fn validate(self) -> Result<()> {
+        if let Self::Fast { sample_count } = self {
+            ensure!(
+                sample_count > 0,
+                "ProbeBudget::Fast requires sample_count >= 1, got 0"
+            );
+        }
+        Ok(())
+    }
+
+    /// Canonical CLI representation (`full`, `fast`, or `fast:N`).
+    pub fn cli_value(self) -> String {
+        match self {
+            Self::Full => "full".to_owned(),
+            Self::Fast {
+                sample_count: Self::DEFAULT_FAST_SAMPLE_COUNT,
+            } => "fast".to_owned(),
+            Self::Fast { sample_count } => format!("fast:{sample_count}"),
+        }
+    }
+}
+
+thread_local! {
+    static PROBE_BUDGET_OVERRIDE: Cell<ProbeBudget> = const { Cell::new(ProbeBudget::Full) };
+}
+
+/// Run `f` with a specific [`ProbeBudget`] active for all `Scenario::Random` invocations on the
+/// current thread.
+pub fn with_probe_budget<R>(budget: ProbeBudget, f: impl FnOnce() -> R) -> R {
+    struct Guard(ProbeBudget);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            PROBE_BUDGET_OVERRIDE.set(self.0);
+        }
+    }
+    let prev = PROBE_BUDGET_OVERRIDE.replace(budget);
+    let _guard = Guard(prev);
+    f()
+}
+
+pub(crate) fn current_probe_budget() -> ProbeBudget {
+    PROBE_BUDGET_OVERRIDE.get()
+}
 
 /// Multi-family peer graph topology selected deterministically from `seed`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +183,8 @@ pub(crate) struct SwarmConfig {
     pub(crate) node_clocks: Vec<NodeSimClock>,
     /// True when running corpus/regression coverage assertions that require all fault categories.
     pub(crate) full_coverage_mode: bool,
+    /// Tail-probe execution budget (`Full` vs `Fast { sample_count }`).
+    pub(crate) probe_budget: ProbeBudget,
 }
 
 impl SwarmConfig {
@@ -165,8 +267,16 @@ impl SwarmConfig {
             // unmask subtle interactions. On 2-node Line topologies (where Crash cannot fire),
             // guarantee >= 4 non-Crash deck categories stay active.
             let mut w = groce_rng.enum_weights::<8>(5);
-            let min_deck = if topology_family.node_count() <= 2 { 4 } else { 5 };
-            let start_idx = if topology_family.node_count() <= 2 { 1 } else { 0 };
+            let min_deck = if topology_family.node_count() <= 2 {
+                4
+            } else {
+                5
+            };
+            let start_idx = if topology_family.node_count() <= 2 {
+                1
+            } else {
+                0
+            };
             let mut active_deck: usize = w[start_idx..7].iter().filter(|&&v| v > 0).count();
             while active_deck < min_deck {
                 let idx = groce_rng.range_usize(start_idx, 6);
@@ -220,6 +330,7 @@ impl SwarmConfig {
             payment_kind_weights,
             node_clocks,
             full_coverage_mode,
+            probe_budget: current_probe_budget(),
         }
     }
 
@@ -273,7 +384,7 @@ impl fmt::Display for SwarmConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "SwarmConfig(seed={} topo={:?} cache={} tlc_min={} tlc_delta={}ms fee_ppm={} fund_to={}s wan={}..{}ms drop_ppm={} lsp_tenants={} lsp_ttl={}s fault_cats={}/8 full_cov={})",
+            "SwarmConfig(seed={} topo={:?} cache={} tlc_min={} tlc_delta={}ms fee_ppm={} fund_to={}s wan={}..{}ms drop_ppm={} lsp_tenants={} lsp_ttl={}s fault_cats={}/8 full_cov={} probe_budget={})",
             self.seed,
             self.topology_family,
             self.store_channel_cache_capacity,
@@ -287,7 +398,8 @@ impl fmt::Display for SwarmConfig {
             self.lsp_max_active_tenants,
             self.lsp_token_ttl_secs,
             self.active_fault_categories_count(),
-            self.full_coverage_mode
+            self.full_coverage_mode,
+            self.probe_budget.cli_value()
         )
     }
 }

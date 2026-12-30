@@ -19,6 +19,7 @@ use crate::scenario::funding::{BatchFault, FundingOrder, OpeningFault};
 use crate::scenario::{domain_rng, RandomFaultPolicy, TICK};
 
 use super::config::{SwarmConfig, TopologyFamily};
+use super::probes::{ProbeBudgetScheduler, TailProbeContext};
 use super::workload::{ReactiveChurnAction, WorkloadEngine};
 use super::{
     Driver, Edge, HoldAction, HoldPlan, InWaveChaosScheduler, Kind, Ledger, Order, FUNDING_AMOUNT,
@@ -230,6 +231,10 @@ impl Topology {
 
     pub(crate) fn has_diamond_core(&self) -> bool {
         self.has_diamond_core
+    }
+
+    pub(super) fn node_count(&self) -> usize {
+        self.nodes
     }
 
     /// Return a real 2-hop chain `[x, y, z]` (`x != z`, `(x, y)` and `(y, z)` both in `self.links`)
@@ -1581,118 +1586,14 @@ impl Driver {
             }
         }
         if continuous {
-            let mut post_rng = SimPrng::from_seed(seed).fork("post_wave_probes");
-            let mut excluded = vec![edge.channel];
-            // Run non-destructive live-mesh probes BEFORE destructive close/reorg probes so
-            // self_payment, 2-hop trampoline, keysend, and invoiceless preimage probes observe
-            // intact multi-hop mesh liquidity.
-            if topology.has_diamond_core() {
-                self.run_swarm_m3_variant_diversification(&edges, topology.core, seed, lsp)?;
-            }
-            self.run_random_bug20_preimage_oracle_probe(seed, &edges)?;
-            self.run_random_manual_hold_and_relay_collision(&edges, &excluded, &mut post_rng)?;
-            self.run_random_abandon_channel_restart(topology.nodes, links, &mut post_rng)?;
-            self.run_wave_opening_cut(seed)?;
-            if let Some(coop_ch) =
-                self.run_random_coop_close_reorg(&edges, links, &excluded, &mut post_rng)?
-            {
-                excluded.push(coop_ch);
-            }
-            if let Some(reorg_ch) =
-                self.run_random_active_tlc_force_close_reorg(seed, &edges, &excluded)?
-            {
-                excluded.push(reorg_ch);
-            }
-            self.run_seeded_deep_two_block_reorg_settlement_probe(seed)?;
-            if let Some(tramp_ch) = self.run_seeded_trampoline_force_close_reorg_probe(seed)? {
-                excluded.push(tramp_ch);
-            }
-            if let Some(tramp_mpp_ch) =
-                self.run_seeded_trampoline_mpp_force_close_reorg_probe(seed)?
-            {
-                excluded.push(tramp_mpp_ch);
-            }
-            if topology.has_diamond_core() {
-                self.run_random_double_adjacent_force_close(
-                    &edges,
-                    topology.core,
-                    &excluded,
-                    &mut post_rng,
-                )?;
-            }
-            self.run_random_watchtower_early_sweep_and_combined_terminal(
-                &edges,
-                &excluded,
-                &mut post_rng,
+            let scheduler = ProbeBudgetScheduler::new(
+                seed,
+                swarm_config.probe_budget,
+                topology.has_diamond_core(),
             )?;
-            if topology.has_diamond_core() {
-                self.run_random_staggered_mpp_deadline_probe(topology.core, &mut post_rng)?;
-                let mut ch_hold_rng = SimPrng::from_seed(seed).fork("ch_hold_probes");
-                self.run_random_peer_shutdown_during_hold_tlc(topology.core, &mut ch_hold_rng)?;
-                self.run_random_cross_asset_tlc_probe(topology.core, &mut ch_hold_rng)?;
-                self.run_random_channel_fee_and_onion_adversarial_probe(
-                    &edges,
-                    &excluded,
-                    topology.core,
-                    &mut ch_hold_rng,
-                )?;
-                self.run_random_midhop_dynamic_channel_update_probe(
-                    &edges,
-                    &excluded,
-                    topology.core,
-                    &mut ch_hold_rng,
-                )?;
-                self.run_random_adversarial_gossip_chaos(seed)?;
-                self.run_random_bug28_and_bug29_mpp_probes(seed, topology.core)?;
-                self.run_random_bugs40_44_50_probes(topology.core)?;
-            }
-            self.run_random_network_types_chaos(seed, topology, &edges)?;
-            self.run_seeded_cch_chaos_probe(seed)?;
-            self.run_seeded_gossip_stale_spent_chaos_probe(seed)?;
-            self.run_random_stale_channel_hold_recovery_probe(&edges, seed)?;
-            {
-                let breach_edge;
-                let breach_edges = if edges.iter().any(|edge| {
-                    !excluded.contains(&edge.channel)
-                        && self
-                            .runtime
-                            .channel_online(edge.sender, edge.receiver, &edge.channel)
-                        && [edge.sender, edge.receiver].into_iter().all(|node| {
-                            self.runtime
-                                .channel(node, &edge.channel)
-                                .is_some_and(|state| {
-                                    !state.tlc_state.waiting_ack && !state.any_tlc_pending()
-                                })
-                        })
-                        && [edge.sender, edge.receiver].into_iter().any(|node| {
-                            self.runtime
-                                .channel(node, &edge.channel)
-                                .is_some_and(|state| state.get_local_balance() >= 100 * 100_000_000)
-                        })
-                }) {
-                    edges.as_slice()
-                } else {
-                    // Probes earlier in the run can use up the idle CKB channels. The fixed
-                    // fixture's A-B fallback is unavailable on some random topologies.
-                    let &(from, to) = links
-                        .iter()
-                        .find(|&&(from, to)| self.runtime.link(from, to))
-                        .context("no connected mesh link for the watchtower breach probe")?;
-                    breach_edge = self.public_edge(from, to, FUNDING_AMOUNT, 0)?;
-                    std::slice::from_ref(&breach_edge)
-                };
-                self.run_seeded_revoked_commitment_breach_probe(seed, breach_edges, &excluded)
-                    .context("random watchtower breach probe")?;
-            }
-            self.run_random_pending_offer_eviction_probe(&edges, seed)?;
-            self.run_seeded_revoked_breach_reorg_probe(seed)
-                .context("random revoked breach reorg resweep probe")?;
-            self.run_seeded_cch_force_close_reorg_probe(seed)?;
-            self.run_seeded_cch_send_btc_force_close_reorg_probe(seed)?;
-            self.run_seeded_funding_reorg_probe(seed)?;
-            self.run_seeded_external_funding_input_spent_probe(seed)?;
-            self.run_seeded_mutual_shutdown_race_probe(seed)?;
-            self.run_seeded_superseded_multi_tlc_probe(seed)?;
+            let mut probe_ctx =
+                TailProbeContext::new(seed, topology, &edges, links, lsp, edge.channel);
+            scheduler.run_all(self, &mut probe_ctx)?;
             if let Some(udt_breach_pair) = udt_deferred_breach_pair {
                 self.udt_revoked_commitment_breach_on(
                     root_prng.fork("udt_deferred_breach").next_u64(),
@@ -1700,8 +1601,6 @@ impl Driver {
                     udt_breach_pair.1,
                 )?;
             }
-            self.run_storage_corruption_fail_closed_probe(seed)?;
-            self.run_partial_core_liveness_phase(seed, topology, &edges)?;
         }
         // Pillar 4 Global Oracles: Failed-Op Atomicity + Resource & Lifecycle invariants.
         crate::oracle::FailedOpAtomicityOracle::audit(&self.runtime, &self.coverage)?;
@@ -1816,7 +1715,7 @@ impl Driver {
     /// real lost-write verification, and clean `DiskSnapshot` restoration. Runs inside
     /// `allow_faults_for_standalone_disk` so the live `Harness`'s `DriverFaultGuard` never
     /// suppresses faults on this isolated scratch disk.
-    fn run_storage_corruption_fail_closed_probe(&mut self, seed: u64) -> Result<()> {
+    pub(super) fn run_storage_corruption_fail_closed_probe(&mut self, seed: u64) -> Result<()> {
         use crate::sqlite_vfs::{allow_faults_for_standalone_disk, DiskFault, SimulatedDisk};
         use fiber_store::migration::{LATEST_DB_VERSION, MIGRATION_VERSION_KEY};
         use fiber_store::StorageBackend as _;
@@ -1990,7 +1889,7 @@ impl Driver {
     /// dead/partitioned non-core peer force-closes and settles on-chain without blocking, and
     /// (3) `PartialCoreLivenessOracle` distinguishes expected non-core pending reasons from fatal
     /// core blockers.
-    fn run_partial_core_liveness_phase(
+    pub(super) fn run_partial_core_liveness_phase(
         &mut self,
         seed: u64,
         topology: &Topology,

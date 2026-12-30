@@ -17,6 +17,9 @@ use crate::tower::TowerMode;
 
 pub use self::faults::{with_fault_profile_override, FaultProfile};
 pub(crate) use self::faults::current_fault_profile_override;
+pub use self::swarm::{
+    with_probe_budget, ProbeBudget, ProbeBudgetScheduler, TAIL_PROBE_SCHEDULED_PREFIX,
+};
 
 mod adversarial;
 mod byzantine;

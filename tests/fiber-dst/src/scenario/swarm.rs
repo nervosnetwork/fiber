@@ -36,13 +36,16 @@ use super::{
 
 pub(crate) mod config;
 mod ledger;
+pub(crate) mod probes;
 pub(super) mod random;
 mod random_probes;
 #[cfg(test)]
 mod random_tests;
 pub(crate) mod workload;
+pub use config::{with_probe_budget, ProbeBudget};
 pub(crate) use config::{SwarmConfig, SwarmFiberOverrides};
 use ledger::Ledger;
+pub use probes::{ProbeBudgetScheduler, TAIL_PROBE_SCHEDULED_PREFIX};
 
 const RELAY_FEE_PPM: u128 = 1_000;
 pub(super) const MUTATED_RELAY_FEE_PPM: u128 = RELAY_FEE_PPM + 500;
@@ -52,8 +55,7 @@ pub(super) const MUTATED_RELAY_FEE_PPM: u128 = RELAY_FEE_PPM + 500;
 // Distinct from default/config deltas while staying above the heterogeneous
 // `commitment_delay_epoch` ceiling (1.4 epochs -> 13_440_000 ms in release) so
 // clock-skewed gossip caches cannot leave post-chaos recovery routes unroutable.
-const MUTATED_TLC_EXPIRY_DELTA_MS: u64 =
-    fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA - 180_000;
+const MUTATED_TLC_EXPIRY_DELTA_MS: u64 = fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA - 180_000;
 const MUTATED_TLC_MIN_VALUE: u128 = 1_000;
 const MPP_AMOUNT: u128 = FUNDING_AMOUNT * 6 / 5;
 const MAX_ONCHAIN_DRAIN_MS: u128 = 2_000_000;
@@ -749,7 +751,8 @@ impl InWaveChaosScheduler {
                             | InWaveUpdateState::AwaitEnable { channel, .. } => Some(*channel),
                             _ => None,
                         };
-                        let relax_tower_drain = tick >= next_tick + 20 || self.rng.random_ratio(3, 10);
+                        let relax_tower_drain =
+                            tick >= next_tick + 20 || self.rng.random_ratio(3, 10);
                         let candidates: Vec<(usize, usize, Hash256, Hash256, bool)> = self
                             .edges
                             .iter()
@@ -1481,7 +1484,9 @@ impl InWaveChaosScheduler {
                 } else {
                     let fc_ch = self.force_close_channel();
                     let cc_ch = self.coop_close_channel();
-                    let hot_link = (tick < self.hot_ramp_ticks).then_some(self.hot_link).flatten();
+                    let hot_link = (tick < self.hot_ramp_ticks)
+                        .then_some(self.hot_link)
+                        .flatten();
                     let online_edges: Vec<(usize, usize, Hash256)> = self
                         .edges
                         .iter()
@@ -1744,9 +1749,7 @@ impl InWaveChaosScheduler {
                     driver
                         .coverage
                         .hit("in_wave_update_channel_disable_enable_propagated");
-                    driver
-                        .coverage
-                        .hit("in_wave_update_channel_numeric_policy");
+                    driver.coverage.hit("in_wave_update_channel_numeric_policy");
                     driver.runtime.note(format_args!(
                         "in-wave chaos UpdateChannel passed {}->{} ch={channel}",
                         NAMES[sender], NAMES[receiver]
@@ -2403,8 +2406,8 @@ impl Driver {
         if order.hash_algorithm == HashAlgorithm::Sha256 {
             self.coverage.hit("swarm_variant_sha256");
         }
-        let invoice = builder
-            .build_with_sign(|message| SECP256K1.sign_ecdsa_recoverable(message, &key.0))?;
+        let invoice =
+            builder.build_with_sign(|message| SECP256K1.sign_ecdsa_recoverable(message, &key.0))?;
         let hash = *invoice.payment_hash();
         self.runtime.nodes.borrow()[order.to]
             .node
@@ -2556,6 +2559,9 @@ impl Driver {
         let mut active_indices: Vec<usize> = (0..payments.len()).collect();
         let mut cached_active = vec![false; payments.len()];
         let mut cached_relays: Vec<Vec<usize>> = vec![Vec::new(); payments.len()];
+        let mut last_hold_poll_ver: Vec<Option<(u64, u64, u64, bool)>> = vec![None; payments.len()];
+        let mut last_session_poll_ver: Vec<Option<(u64, u64, u64, bool)>> =
+            vec![None; payments.len()];
         let mut prev_pending = payments.len();
         let mut concurrent_dry_runs: Vec<oneshot::Receiver<Result<SendPaymentResponse, String>>> =
             Vec::new();
@@ -2568,6 +2574,26 @@ impl Driver {
             for window in faults.iter_mut() {
                 window.advance(tick, &mut self.runtime, &self.coverage)?;
             }
+            let peer_count = self.runtime.peers.len();
+            let pre_step_disk_ver: Vec<(u64, u64, u64, bool)> = (0..peer_count)
+                .map(|n| {
+                    let disk = &self.runtime.disks[n];
+                    (
+                        disk.write_ops(),
+                        disk.batch_commits(),
+                        disk.power_loss_count(),
+                        self.runtime.node_available(n),
+                    )
+                })
+                .collect();
+            let pre_step_stores: Vec<Option<fnn::store::Store>> = (0..peer_count)
+                .map(|n| {
+                    pre_step_disk_ver[n]
+                        .3
+                        .then(|| self.runtime.store(n).ok())
+                        .flatten()
+                })
+                .collect();
             let payments_len = payments.len();
             for &idx in &active_indices {
                 if completed[idx] {
@@ -2737,13 +2763,13 @@ impl Driver {
                         || matches!(payment.hold_state, HoldState::Acknowledged)
                         || matches!(payment.hold_state, HoldState::Dispatched(sent_at) if payment.hold_reply.is_some() || tick < sent_at + 40)
                         || (matches!(payment.hold_state, HoldState::WaitingReceived)
-                            && !(tick + payment.hash.as_ref()[0] as usize)
-                                .is_multiple_of(wait_poll_stride));
-                    if !skip_hold_poll && self.runtime.node_available(order.to) {
-                        let inv_status = self
-                            .runtime
-                            .store(order.to)
-                            .ok()
+                            && (last_hold_poll_ver[idx] == Some(pre_step_disk_ver[order.to])
+                                || !(tick + payment.hash.as_ref()[0] as usize)
+                                    .is_multiple_of(wait_poll_stride)));
+                    if !skip_hold_poll && pre_step_disk_ver[order.to].3 {
+                        last_hold_poll_ver[idx] = Some(pre_step_disk_ver[order.to]);
+                        let inv_status = pre_step_stores[order.to]
+                            .as_ref()
                             .and_then(|store| store.get_invoice_status(&payment.hash));
                         if inv_status == Some(CkbInvoiceStatus::Received) {
                             match payment.hold_state {
@@ -2806,6 +2832,7 @@ impl Driver {
                     }
                 }
             }
+            drop(pre_step_stores);
             self.step()?;
             if self.runtime.watchtowers.is_some()
                 && self.runtime.elapsed().as_millis().is_multiple_of(250)
@@ -2828,10 +2855,21 @@ impl Driver {
             });
             let throttle_extreme_poll = payments.len() > 256 && prev_pending > 64;
             let ultra_large = payments.len() > 1000 && prev_pending > 128;
-            let raw_stores: Vec<Option<fnn::store::Store>> = (0..self.runtime.peers.len())
+            let post_step_disk_ver: Vec<(u64, u64, u64, bool)> = (0..peer_count)
                 .map(|n| {
-                    self.runtime
-                        .node_available(n)
+                    let disk = &self.runtime.disks[n];
+                    (
+                        disk.write_ops(),
+                        disk.batch_commits(),
+                        disk.power_loss_count(),
+                        self.runtime.node_available(n),
+                    )
+                })
+                .collect();
+            let raw_stores: Vec<Option<fnn::store::Store>> = (0..peer_count)
+                .map(|n| {
+                    post_step_disk_ver[n]
+                        .3
                         .then(|| self.runtime.store(n).ok())
                         .flatten()
                 })
@@ -2849,7 +2887,32 @@ impl Driver {
                 if *completed {
                     continue;
                 }
-                if throttle_extreme_poll
+                let from_disk_ver = post_step_disk_ver[payment.order.from];
+                // Exact zero-lag skip: if `payment` is already admitted and `order.from`'s
+                // simulated disk has had zero writes, batch commits, power losses, or
+                // availability changes since our last poll, neither `get_payment_session` nor
+                // `effective_status` can have changed.
+                let disk_unchanged = matches!(
+                    payment.admission,
+                    Admission::Accepted | Admission::ReplyLost
+                ) && last_session_poll_ver[idx] == Some(from_disk_ver);
+                if disk_unchanged {
+                    let active = cached_active[idx];
+                    in_flight += usize::from(active);
+                    if active {
+                        if payment.order.kind == Kind::Mpp {
+                            active_mpp_count += 1;
+                        }
+                        relays.extend(cached_relays[idx].iter().copied());
+                    }
+                    pending += 1;
+                    continue;
+                }
+                let hold_waiting_barrier = matches!(
+                    payment.hold_state,
+                    HoldState::TriggeredAt(target) if tick < target
+                );
+                if (throttle_extreme_poll || hold_waiting_barrier)
                     && payment.order.kind != Kind::Mpp
                     && matches!(
                         payment.admission,
@@ -2858,13 +2921,21 @@ impl Driver {
                 {
                     let stride = match payment.hold_state {
                         HoldState::TriggeredAt(target) if tick < target => {
-                            if ultra_large { 16 } else { 8 }
+                            if ultra_large {
+                                16
+                            } else {
+                                8
+                            }
                         }
                         HoldState::WaitingReceived
                         | HoldState::None
                         | HoldState::Dispatched(_)
                         | HoldState::Acknowledged => {
-                            if ultra_large { 8 } else { 4 }
+                            if ultra_large {
+                                8
+                            } else {
+                                4
+                            }
                         }
                         _ => 1,
                     };
@@ -2900,16 +2971,16 @@ impl Driver {
                             let order = &payment.order;
                             if self.runtime.node_available(order.from) {
                                 if order.hold.is_none() {
-                        if let Some(chaos) = self.chaos.as_mut() {
-                            chaos.before_immediate_send(
-                                &mut self.runtime,
-                                &self.coverage,
-                                order.to,
-                                payment.hash,
-                            )?;
-                        }
-                    }
-                    let reply = self.runtime.request(order.from, |reply| {
+                                    if let Some(chaos) = self.chaos.as_mut() {
+                                        chaos.before_immediate_send(
+                                            &mut self.runtime,
+                                            &self.coverage,
+                                            order.to,
+                                            payment.hash,
+                                        )?;
+                                    }
+                                }
+                                let reply = self.runtime.request(order.from, |reply| {
                                     FiberActorCommand::SendPayment(
                                         SendPaymentCommand {
                                             invoice: Some(payment.invoice.clone()),
@@ -3030,7 +3101,15 @@ impl Driver {
                 ) {
                     None
                 } else {
-                    self.swarm_session(payment)
+                    if matches!(
+                        payment.admission,
+                        Admission::Accepted | Admission::ReplyLost
+                    ) {
+                        last_session_poll_ver[idx] = Some(from_disk_ver);
+                    }
+                    raw_stores[payment.order.from]
+                        .as_ref()
+                        .and_then(|store| store.get_payment_session(payment.hash))
                 };
                 let inflight_attempts = session.as_ref().map_or(0usize, |session| {
                     session
@@ -3042,7 +3121,10 @@ impl Driver {
                 cached_active[idx] = active;
                 if active
                     && payment.order.kind == Kind::Mpp
-                    && matches!(payment.admission, Admission::Accepted | Admission::ReplyLost)
+                    && matches!(
+                        payment.admission,
+                        Admission::Accepted | Admission::ReplyLost
+                    )
                 {
                     active_mpp_count += 1;
                     if !multishard_mpp_observed && inflight_attempts >= 2 {
@@ -3116,8 +3198,9 @@ impl Driver {
                 );
                 let status_pending = match session {
                     Some(session) => {
-                        let status = if let Some(cached) =
-                            cached_stores.get(payment.order.from).and_then(|c| c.as_ref())
+                        let status = if let Some(cached) = cached_stores
+                            .get(payment.order.from)
+                            .and_then(|c| c.as_ref())
                         {
                             session.effective_status(cached)
                         } else {
