@@ -214,13 +214,14 @@ impl Actor for SimulatedCkbChainActor {
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
         crate::simulation::before_actor_message(myself.get_id()).await;
+        // Only inject CKB RPC faults on actual RPC-backed operations; `CreateTxTracer`
+        // is an in-process registration whose polling loop already goes through CKB RPC.
         let request = match &message {
             CkbChainMessage::Fund(..) => Some("Fund"),
             CkbChainMessage::BuildUnsignedFundingTx { .. } => Some("BuildUnsignedFundingTx"),
             CkbChainMessage::VerifyFundingTx { .. } => Some("VerifyFundingTx"),
             CkbChainMessage::Sign(..) => Some("Sign"),
             CkbChainMessage::SendTx(..) => Some("SendTx"),
-            CkbChainMessage::CreateTxTracer(..) => Some("CreateTxTracer"),
             _ => None,
         };
         if let Some(request) = request {

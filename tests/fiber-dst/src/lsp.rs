@@ -1238,7 +1238,35 @@ impl WalletHost {
                                     allow_mpp: None,
                                     allow_trampoline_routing: Some(true),
                                 };
-                                rpc.call::<InvoiceResult>(Some(&token), "new_invoice", json!([params])).await
+                                match rpc
+                                    .call::<InvoiceResult>(Some(&token), "new_invoice", json!([params]))
+                                    .await
+                                {
+                                    Err(err) if is_auth_rejection(&err) => {
+                                        self.register_tenant(
+                                            &mut session,
+                                            &store,
+                                            &store_file,
+                                            &pending_outbound,
+                                            &local_initiated_close,
+                                            &session_file,
+                                            &rpc,
+                                            true,
+                                        )
+                                        .await?;
+                                        let fresh = session
+                                            .tenant_token()
+                                            .context("wallet not registered after refresh")?
+                                            .to_owned();
+                                        rpc.call::<InvoiceResult>(
+                                            Some(&fresh),
+                                            "new_invoice",
+                                            json!([params]),
+                                        )
+                                        .await
+                                    }
+                                    other => other,
+                                }
                             }.await;
                             rpc.control.flush_events(&self.trace);
                             let _ = reply.send(res);
