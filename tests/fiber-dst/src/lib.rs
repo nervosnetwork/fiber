@@ -19,6 +19,7 @@ mod tx_mutator;
 mod watchtower_chain;
 
 pub use host::TraceMode;
+pub use oracle::canary::{run_canary_suite, CanaryOutcome, CanaryReport, CanarySuite};
 pub use oracle::{FaultTelemetry, MarkGuard, RunOutput, RunReport};
 pub use scenario::coverage::run_coverage_fixture;
 pub use scenario::spec::{find_scenario_spec, ScenarioSpec, SCENARIO_SPECS};
