@@ -176,6 +176,24 @@ impl InvoiceStore for MockStore {
         self.invoices.borrow().get(id).cloned()
     }
 
+    fn get_invoices_with_limit(
+        &self,
+        limit: usize,
+        after: Option<Hash256>,
+    ) -> Result<Vec<(CkbInvoice, CkbInvoiceStatus)>, InvoiceError> {
+        let invoices = self.invoices.borrow();
+        let mut hashes: Vec<_> = invoices
+            .keys()
+            .filter(|hash| after.as_ref().is_none_or(|a| *hash > a))
+            .collect();
+        hashes.sort_unstable();
+        Ok(hashes
+            .into_iter()
+            .take(limit)
+            .map(|hash| (invoices[hash].clone(), self.invoice_statuses.borrow()[hash]))
+            .collect())
+    }
+
     fn insert_invoice(
         &self,
         invoice: CkbInvoice,

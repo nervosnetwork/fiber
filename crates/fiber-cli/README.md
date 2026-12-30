@@ -136,6 +136,7 @@ fnn-cli channel shutdown_channel --channel-id 0xabc...
 | `new_invoice` | Generate a new invoice |
 | `parse_invoice` | Parse an encoded invoice string |
 | `get_invoice` | Get an invoice by payment hash |
+| `list_invoices` | List invoices by payment hash, optionally filtering by status and creation time |
 | `cancel_invoice` | Cancel an invoice |
 | `settle_invoice` | Settle an invoice with a preimage |
 
@@ -143,7 +144,16 @@ fnn-cli channel shutdown_channel --channel-id 0xabc...
 fnn-cli invoice new_invoice --amount 1000 --currency fibb --description "test payment"
 fnn-cli invoice parse_invoice --invoice fibb1...
 fnn-cli invoice get_invoice --payment-hash 0xabc...
+fnn-cli invoice list_invoices --statuses '["Open","Received"]' --limit 50
+fnn-cli invoice list_invoices --created-at-start 1735689600000 --created-at-end 1735775999999
 ```
+
+Pass creation times as Unix milliseconds. To continue, repeat the filters and pass
+`last_cursor` as `--after` until the cursor is null. An empty page can still have
+a cursor when the scan reaches its limit before finding a match. The cursor follows
+payment hash order, not creation time; start a fresh scan to find new invoices.
+Tenant tokens list only their own invoices. Operators with both `read("invoices")`
+and `read("lsp")` can select one tenant with `--tenant-id`.
 
 ### payment — Manage payments
 

@@ -47,6 +47,7 @@ You may refer to the e2e test cases in the `tests/bruno/e2e` directory for examp
         * [Method `new_invoice`](#invoice-new_invoice)
         * [Method `parse_invoice`](#invoice-parse_invoice)
         * [Method `get_invoice`](#invoice-get_invoice)
+        * [Method `list_invoices`](#invoice-list_invoices)
         * [Method `cancel_invoice`](#invoice-cancel_invoice)
         * [Method `settle_invoice`](#invoice-settle_invoice)
     * [Module Lsp](#module-lsp)
@@ -331,7 +332,7 @@ Accepts a channel opening request from a peer.
  Not that, we use outbound channel to calculate the fee for TLC forwarding. For example,
  if we have a path A -> B -> C, then the fee B requires for TLC forwarding, is calculated
  the channel configuration of B and C, not A and B.
-* `tlc_expiry_delta` - <em>`Option<u64>`</em>, The expiry delta to forward a tlc, in milliseconds, default to 1 day, which is 24 * 60 * 60 * 1000 milliseconds
+* `tlc_expiry_delta` - <em>`Option<u64>`</em>, The expiry delta to forward a tlc, in milliseconds, default to 4 hours, which is 4 * 60 * 60 * 1000 milliseconds
  This parameter can be updated with rpc `update_channel` later.
 
 ##### Returns
@@ -854,6 +855,38 @@ Retrieves an invoice.
 
 
 
+<a id="invoice-list_invoices"></a>
+#### Method `list_invoices`
+
+Lists locally issued invoices, including hold invoices without a live TLC.
+ To recover pending invoices, use `{"statuses":["Open","Received"],"limit":"0x32"}`.
+ Results are ordered by payment hash, not creation time. Each call examines
+ at most 1,000 invoices. Keep the same filters and pass `last_cursor` as
+ `after` until the cursor is null, even when a page has no matches. The
+ cursor is not a creation watermark: start a fresh scan to find new invoices.
+ Reduce `limit` if large invoices exceed the RPC response size limit.
+
+##### Params
+
+* `statuses` - <em>Option<Vec<[CkbInvoiceStatus](#type-ckbinvoicestatus)>></em>, Match any of these statuses. Omit to include all statuses. Must not be empty.
+* `created_at_start` - <em>`Option<u128>`</em>, Inclusive lower bound on invoice creation time, in Unix milliseconds.
+* `created_at_end` - <em>`Option<u128>`</em>, Inclusive upper bound on invoice creation time, in Unix milliseconds.
+* `limit` - <em>`Option<u64>`</em>, Maximum number of matches to return. Defaults to 15, capped at 500. Must be positive.
+* `after` - <em>Option<[Hash256](#type-hash256)></em>, Resume strictly after this payment hash. Use the previous page's `last_cursor`.
+* `tenant_id` - <em>`Option<String>`</em>, Hosted tenant to query. Tenant tokens can only select themselves. With
+ authentication enabled, operators need both `read("lsp")` and `read("invoices")`
+ to select a tenant. Omit to query the caller's own invoices.
+
+##### Returns
+
+* `invoices` - <em>Vec<[GetInvoiceResult](#type-getinvoiceresult)></em>, Matching invoices, in the same format as [get_invoice](#invoice-get_invoice).
+* `last_cursor` - <em>Option<[Hash256](#type-hash256)></em>, Last payment hash examined, or null when the scan is complete. Continue
+ while this is non-null, even if filtering produced an empty page.
+
+---
+
+
+
 <a id="invoice-cancel_invoice"></a>
 #### Method `cancel_invoice`
 
@@ -1033,11 +1066,15 @@ Lists all persistently registered hosted tenants.
 Retrieves durable delivery state for a hosted incoming payment.
 
  Returns the active incoming-TLC execution when present, otherwise the
- most recently updated final execution for the payment hash.
+ most recently updated final execution for the payment hash. When multiple
+ tenants share a payment hash, pass `tenant_id` to scope the lookup to a
+ specific hosted tenant.
 
 ##### Params
 
 * `payment_hash` - <em>[Hash256](#type-hash256)</em>, Payment hash of the hosted invoice.
+* `tenant_id` - <em>`Option<String>`</em>, Optional hosted tenant identifier to disambiguate deliveries when multiple
+ tenants share the same payment hash.
 
 ##### Returns
 
@@ -1079,8 +1116,8 @@ Sends a payment to a peer.
  If not set and there is a `payment_hash` in the invoice, it will be used.
  Otherwise, `payment_hash` need to be set.
 * `final_tlc_expiry_delta` - <em>`Option<u64>`</em>, the TLC expiry delta should be used to set the timelock for the final hop, in milliseconds
-* `tlc_expiry_limit` - <em>`Option<u64>`</em>, the TLC expiry limit for the whole payment, in milliseconds, each hop is with a default tlc delta of 1 day
- suppose the payment router is with N hops, the total tlc expiry limit is at least (N-1) days
+* `tlc_expiry_limit` - <em>`Option<u64>`</em>, the TLC expiry limit for the whole payment, in milliseconds, each hop is with a default tlc delta of 4 hours
+ suppose the payment router is with N hops, the total tlc expiry limit is at least (N-1) * 4 hours
  this is also the default value for the payment if this parameter is not provided
 * `invoice` - <em>`Option<String>`</em>, the encoded invoice to send to the recipient
 * `timeout` - <em>`Option<u64>`</em>, the payment timeout in seconds, if the payment is not completed within this time, it will be cancelled
@@ -1876,11 +1913,12 @@ The channel data structure.
 * `offered_tlc_balance` - <em>`u128`</em>, The offered balance of the channel
 * `remote_balance` - <em>`u128`</em>, The remote balance of the channel
 * `received_tlc_balance` - <em>`u128`</em>, The received balance of the channel
-* `pending_tlcs` - <em>Vec<[Htlc](#type-htlc)></em>, The list of pending tlcs
+* `pending_tlcs` - <em>Vec<[Htlc](#type-htlc)></em>, TLCs whose removal has not yet been applied locally. This includes removals
+ awaiting confirmation, but excludes failed TLCs retained only for cleanup.
 * `latest_commitment_transaction_hash` - <em>`Option<H256>`</em>, The hash of the latest commitment transaction
 * `created_at` - <em>`u64`</em>, The time the channel was created at, in milliseconds from UNIX epoch
 * `enabled` - <em>`bool`</em>, Whether the channel is enabled
-* `tlc_expiry_delta` - <em>`u64`</em>, The expiry delta to forward a tlc, in milliseconds, default to 1 day, which is 24 * 60 * 60 * 1000 milliseconds
+* `tlc_expiry_delta` - <em>`u64`</em>, The expiry delta to forward a tlc, in milliseconds, default to 4 hours, which is 4 * 60 * 60 * 1000 milliseconds
  This parameter can be updated with rpc `update_channel` later.
 * `tlc_fee_proportional_millionths` - <em>`u128`</em>, The fee proportional millionths for a TLC, proportional to the amount of the forwarded tlc.
  The unit is millionths of the amount. default is 1000 which means 0.1%.
@@ -1888,6 +1926,10 @@ The channel data structure.
  Not that, we use outbound channel to calculate the fee for TLC forwarding. For example,
  if we have a path A -> B -> C, then the fee B requires for TLC forwarding, is calculated
  the channel configuration of B and C, not A and B.
+* `commitment_delay_epoch` - <em>`Option<EpochNumberWithFraction>`</em>, The delay time for the commitment transaction, chosen by the initiator of the channel, as an
+ [EpochNumberWithFraction](https://github.com/nervosnetwork/rfcs/blob/master/rfcs/0017-tx-valid-since/e-i-l-encoding.png)
+ packed in u64 format and encoded as a hex string. Returned when stored channel state or a
+ pending inbound offer supplies it; `null` when only the opening record is available.
 * `shutdown_transaction_hash` - <em>`Option<H256>`</em>, The hash of the shutdown transaction
 * `failure_detail` - <em>`Option<String>`</em>, Human-readable reason why the channel opening failed.
  Only present when the channel is in a failed state (e.g. abandoned or funding aborted).

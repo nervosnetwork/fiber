@@ -14,7 +14,7 @@ use thiserror::Error;
 
 use crate::cch::actions::CchOrderAction;
 use crate::cch::actor::CchMessage;
-use crate::cch::trackers::CchTrackingEvent;
+use crate::cch::trackers::{CchTrackingEvent, PaymentSource};
 use crate::cch::CchError;
 use crate::fiber::{
     network::SendPaymentResponse, payment::SendPaymentCommand, FiberActorCommand,
@@ -733,20 +733,24 @@ impl CchFiberAgentRef {
                         tx,
                     ))
                 };
-                call!(network_actor, msg)
+                ractor::call_t!(network_actor, msg, FIBER_AGENT_CALL_TIMEOUT_MILLIS)
                     .map_err(to_fiber_err)?
                     .map_err(to_fiber_err)?;
                 Ok(())
             }
-            Self::Rpc(rpc_actor) => call!(rpc_actor, |port| {
-                CchFiberAgentMessage::PreflightPayment(
-                    outgoing_pay_req,
-                    tlc_limit,
-                    max_fee,
-                    max_fee_rate,
-                    port,
-                )
-            })
+            Self::Rpc(rpc_actor) => ractor::call_t!(
+                rpc_actor,
+                |port| {
+                    CchFiberAgentMessage::PreflightPayment(
+                        outgoing_pay_req,
+                        tlc_limit,
+                        max_fee,
+                        max_fee_rate,
+                        port,
+                    )
+                },
+                FIBER_AGENT_CALL_TIMEOUT_MILLIS
+            )
             .map_err(to_fiber_err)?
             .map(|_| ())
             .map_err(CchError::FiberNodeError),
@@ -949,6 +953,7 @@ fn map_send_payment_result(
     match result {
         Ok(status) => CchMessage::TrackingEvent(CchTrackingEvent::PaymentChanged {
             payment_hash,
+            source: PaymentSource::Fiber,
             payment_preimage: None,
             status,
             failure_reason: None,
@@ -956,6 +961,7 @@ fn map_send_payment_result(
         Err(err) if err.contains("Payment session already exists") => {
             CchMessage::TrackingEvent(CchTrackingEvent::PaymentChanged {
                 payment_hash,
+                source: PaymentSource::Fiber,
                 payment_preimage: None,
                 status: PaymentStatus::Inflight,
                 failure_reason: None,
@@ -966,6 +972,7 @@ fn map_send_payment_result(
             if is_permanent_send_payment_error(&err) {
                 CchMessage::TrackingEvent(CchTrackingEvent::PaymentChanged {
                     payment_hash,
+                    source: PaymentSource::Fiber,
                     payment_preimage: None,
                     status: PaymentStatus::Failed,
                     failure_reason: Some(failure_reason),
@@ -996,6 +1003,7 @@ fn map_get_payment_result(
         Ok((status, payment_preimage, failure_reason)) => {
             CchMessage::TrackingEvent(CchTrackingEvent::PaymentChanged {
                 payment_hash,
+                source: PaymentSource::Fiber,
                 payment_preimage,
                 status,
                 failure_reason,

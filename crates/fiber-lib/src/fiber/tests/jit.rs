@@ -4718,6 +4718,7 @@ async fn test_jit_pre_broadcast_crash_recovery() {
     let auth_ch = gen_rand_sha256_hash();
     let auth_pay = gen_rand_sha256_hash();
     let auth_tx = ckb_types::core::TransactionBuilder::default()
+        .cell_dep(ckb_types::packed::CellDep::default())
         .input(
             ckb_types::packed::CellInput::new_builder()
                 .previous_output(ckb_types::packed::OutPoint::default())
@@ -4726,6 +4727,11 @@ async fn test_jit_pre_broadcast_crash_recovery() {
         .output(
             ckb_types::packed::CellOutput::new_builder()
                 .capacity(ckb_types::core::Capacity::shannons(10_000_000_000).pack())
+                .lock(
+                    ckb_types::packed::Script::new_builder()
+                        .args(ckb_types::bytes::Bytes::from_static(&[0x11u8; 20]).pack())
+                        .build(),
+                )
                 .build(),
         )
         .output_data(ckb_types::packed::Bytes::default())
@@ -4950,7 +4956,9 @@ async fn test_jit_self_funded_receiver_recovers_confirmation_after_restart_witho
         .build();
     channel_state.funding_tx = Some(unsigned_tx);
     channel_state.funding_tx_confirmed_at = None;
-    receiver.store.insert_channel_actor_state(channel_state);
+    receiver
+        .store
+        .insert_channel_actor_state_for_test(channel_state);
     receiver
         .store
         .insert_jit_reserve_credit(fiber_types::PersistedJitReserveCredit {

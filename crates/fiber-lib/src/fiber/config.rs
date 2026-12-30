@@ -229,12 +229,12 @@ pub struct FiberConfig {
     #[default(JitConfig::default())]
     pub jit: JitConfig,
 
-    /// The expiry delta to forward a tlc, in milliseconds. [default: 86400000 (1 day)]
+    /// The expiry delta to forward a tlc, in milliseconds. [default: 14400000 (4 hours)]
     #[arg(
         name = "FIBER_TLC_EXPIRY_DELTA",
         long = "fiber-tlc-expiry-delta",
         env,
-        help = "The expiry delta to forward a tlc, in milliseconds. [default: 86400000 (1 day)]"
+        help = "The expiry delta to forward a tlc, in milliseconds. [default: 14400000 (4 hours)]"
     )]
     pub tlc_expiry_delta: Option<u64>,
 

@@ -12,12 +12,18 @@
 
 use crate::cch::{
     actions::CchOrderAction,
-    actor::{CchActor, CchArgs, CchMessage, LndInvoiceClient, BTC_BLOCK_TIME_MILLIS},
+    actor::{
+        CchActor, CchArgs, CchMessage, LndInvoiceClient, BTC_BLOCK_TIME_MILLIS,
+        MAX_CONCURRENT_RECEIVE_BTC_CREATIONS,
+    },
     config::{
         DEFAULT_BTC_FINAL_TLC_EXPIRY_DELTA_BLOCKS, DEFAULT_CKB_FINAL_TLC_EXPIRY_DELTA_SECONDS,
     },
     order::CchOrderStore,
-    trackers::{CchTrackingEvent, InvoiceSource, MAX_TRACKED_PAYMENTS},
+    trackers::{
+        CchTrackingEvent, InvoiceSource, LndTrackerMessage, PaymentSource, MAX_TRACKED_INVOICES,
+        MAX_TRACKED_PAYMENTS,
+    },
     CchConfig, CchError, CchStoreError,
 };
 use crate::fiber::{
@@ -1133,6 +1139,7 @@ impl TestHarness {
         );
         self.event_port.send(CchTrackingEvent::PaymentChanged {
             payment_hash,
+            source: PaymentSource::Fiber,
             status: PaymentStatus::Success,
             payment_preimage: Some(preimage),
             failure_reason: None,
@@ -1146,6 +1153,7 @@ impl TestHarness {
         // First send Inflight event (simulating what SendLightningOutgoingPaymentExecutor would do)
         self.event_port.send(CchTrackingEvent::PaymentChanged {
             payment_hash,
+            source: PaymentSource::Lightning,
             status: PaymentStatus::Inflight,
             payment_preimage: None,
             failure_reason: None,
@@ -1153,6 +1161,7 @@ impl TestHarness {
         // Then send Success event (simulating LND tracking detecting payment completion)
         self.event_port.send(CchTrackingEvent::PaymentChanged {
             payment_hash,
+            source: PaymentSource::Lightning,
             status: PaymentStatus::Success,
             payment_preimage: Some(preimage),
             failure_reason: None,
@@ -4662,6 +4671,18 @@ async fn test_receive_btc_expired_creation_recovers_accepted_lnd_invoice() {
         .await;
     assert_eq!(order.status, CchOrderStatus::OutgoingInFlight);
     assert!(harness.was_fiber_payment_sent(payment_hash));
+
+    // Verify recovery into IncomingAccepted marked the invoice as accepted in LndTrackerActor.
+    let lnd_tracker = call!(harness.actor, |reply| {
+        CchMessage::Test(TestMessage::GetLndTracker(reply))
+    })
+    .expect("get lnd tracker");
+    let tracker_state =
+        call!(lnd_tracker, LndTrackerMessage::GetState).expect("get lnd tracker state");
+    assert_eq!(
+        tracker_state.accepted_invoices, 1,
+        "recovered IncomingAccepted order must be marked accepted in LndTrackerActor"
+    );
 }
 
 #[tokio::test]
@@ -4859,7 +4880,7 @@ async fn test_receive_btc_ignores_fiber_invoice_event_until_lnd_accepts() {
 }
 
 #[tokio::test]
-async fn test_receive_btc_ignores_fiber_event_with_opposite_creation_intent() {
+async fn test_receive_btc_rejects_when_send_btc_creation_intent_exists() {
     let config = receive_btc_recovery_test_config();
     let store = MockCchOrderStore::new();
     let lnd = Arc::new(MockLndInvoiceClient::default());
@@ -4874,7 +4895,7 @@ async fn test_receive_btc_ignores_fiber_event_with_opposite_creation_intent() {
         .insert_send_btc_order_creation(create_send_btc_order_creation(&config, payment_hash))
         .unwrap();
 
-    let order = call!(
+    let err = call!(
         harness.actor,
         CchMessage::ReceiveBTC,
         crate::cch::ReceiveBTC {
@@ -4887,34 +4908,209 @@ async fn test_receive_btc_ignores_fiber_event_with_opposite_creation_intent() {
         }
     )
     .expect("actor call failed")
-    .expect("opposite creation intent should not block receive_btc");
-    assert_eq!(order.status, CchOrderStatus::Pending);
-    assert_eq!(lnd.add_calls(), 1);
-    assert_eq!(
-        lnd.state
-            .lock()
-            .unwrap()
-            .invoices
-            .get(&payment_hash)
-            .unwrap()
-            .state(),
-        lnrpc::invoice::InvoiceState::Open
-    );
+    .expect_err("opposite send_btc creation intent must block receive_btc");
+    assert!(matches!(err, CchError::ConflictingReceiveBTCRequest(h) if h == payment_hash));
+    assert_eq!(lnd.add_calls(), 0);
+}
 
-    harness
-        .actor
-        .send_message(CchMessage::StoreChangeEvent(
-            StoreChange::PutCkbInvoiceStatus {
+#[tokio::test]
+async fn test_send_btc_rejected_while_receive_btc_worker_in_flight() {
+    let config = receive_btc_recovery_test_config();
+    let store = MockCchOrderStore::new();
+    let lnd = Arc::new(MockLndInvoiceClient::default());
+    lnd.set_add_delay(Duration::from_millis(300));
+    let harness = setup_test_harness_with_config_store_and_lnd(
+        config.clone(),
+        store.clone(),
+        Some(lnd.clone()),
+    )
+    .await;
+    let payment_hash = create_valid_preimage_pair(236).1;
+
+    let actor = harness.actor.clone();
+    let fiber_pay_req =
+        create_receive_btc_fiber_invoice(payment_hash, 100_000, "in-flight receive_btc")
+            .to_string();
+    let receive_handle = tokio::spawn(async move {
+        call!(
+            actor,
+            CchMessage::ReceiveBTC,
+            crate::cch::ReceiveBTC { fiber_pay_req }
+        )
+        .expect("actor call failed")
+    });
+
+    // Wait until the ReceiveBTC worker has persisted its intent (while add_hold_invoice is delayed).
+    for _ in 0..100 {
+        if store.get_receive_btc_order_creation(&payment_hash).is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let send_err = call!(
+        harness.actor,
+        CchMessage::SendBTC,
+        crate::cch::SendBTC {
+            btc_pay_req: create_test_lightning_invoice_with_payment_hash(payment_hash).to_string(),
+            currency: Currency::Fibb,
+        }
+    )
+    .expect("actor call failed")
+    .expect_err("send_btc must be rejected while receive_btc worker is active for same hash");
+    assert!(matches!(send_err, CchError::ConflictingSendBTCRequest(h) if h == payment_hash));
+
+    let receive_order = receive_handle
+        .await
+        .expect("receive_btc task join")
+        .expect("receive_btc should succeed");
+    assert_eq!(receive_order.payment_hash, payment_hash);
+    assert!(matches!(
+        receive_order.incoming_invoice,
+        CchInvoice::Lightning(_)
+    ));
+}
+
+#[tokio::test]
+async fn test_receive_btc_rejected_while_send_btc_worker_in_flight() {
+    let config = receive_btc_recovery_test_config();
+    let store = MockCchOrderStore::new();
+    let lnd = Arc::new(MockLndInvoiceClient::default());
+    let harness = setup_test_harness_with_config_store_and_lnd(
+        config.clone(),
+        store.clone(),
+        Some(lnd.clone()),
+    )
+    .await;
+    let payment_hash = create_valid_preimage_pair(237).1;
+    *harness.mock_state.add_invoice_delay.lock().unwrap() = Duration::from_millis(300);
+
+    let actor = harness.actor.clone();
+    let btc_pay_req = create_test_lightning_invoice_with_payment_hash(payment_hash).to_string();
+    let send_handle = tokio::spawn(async move {
+        call!(
+            actor,
+            CchMessage::SendBTC,
+            crate::cch::SendBTC {
+                btc_pay_req,
+                currency: Currency::Fibb,
+            }
+        )
+        .expect("actor call failed")
+    });
+
+    for _ in 0..100 {
+        if store.get_send_btc_order_creation(&payment_hash).is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let receive_err = call!(
+        harness.actor,
+        CchMessage::ReceiveBTC,
+        crate::cch::ReceiveBTC {
+            fiber_pay_req: create_receive_btc_fiber_invoice(
                 payment_hash,
-                invoice_status: CkbInvoiceStatus::Received,
-            },
+                100_000,
+                "conflicting receive_btc",
+            )
+            .to_string(),
+        }
+    )
+    .expect("actor call failed")
+    .expect_err("receive_btc must be rejected while send_btc worker is active for same hash");
+    assert!(matches!(receive_err, CchError::ConflictingReceiveBTCRequest(h) if h == payment_hash));
+    assert_eq!(lnd.add_calls(), 0);
+
+    let send_order = send_handle
+        .await
+        .expect("send_btc task join")
+        .expect("send_btc should succeed");
+    assert_eq!(send_order.payment_hash, payment_hash);
+    assert!(matches!(send_order.incoming_invoice, CchInvoice::Fiber(_)));
+}
+
+#[tokio::test]
+async fn test_send_btc_rejected_when_receive_btc_creation_intent_exists() {
+    let config = receive_btc_recovery_test_config();
+    let store = MockCchOrderStore::new();
+    let harness = setup_test_harness_with_config_and_store(config.clone(), store.clone()).await;
+    let payment_hash = create_valid_preimage_pair(238).1;
+    store
+        .insert_receive_btc_order_creation(create_receive_btc_order_creation(
+            &config,
+            payment_hash,
+            "persisted receive intent",
         ))
         .unwrap();
+
+    let err = call!(
+        harness.actor,
+        CchMessage::SendBTC,
+        crate::cch::SendBTC {
+            btc_pay_req: create_test_lightning_invoice_with_payment_hash(payment_hash).to_string(),
+            currency: Currency::Fibb,
+        }
+    )
+    .expect("actor call failed")
+    .expect_err("opposite receive_btc creation intent must block send_btc");
+    assert!(matches!(err, CchError::ConflictingSendBTCRequest(h) if h == payment_hash));
+}
+
+#[tokio::test]
+async fn test_replayed_lnd_accepted_event_marks_already_accepted_order_in_tracker() {
+    let config = receive_btc_recovery_test_config();
+    let store = MockCchOrderStore::new();
+    let (_, payment_hash) = create_valid_preimage_pair(239);
+    let harness = setup_test_harness_with_config_and_store(config, store.clone()).await;
+
+    let order = CchOrder {
+        created_at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+        expiry_delta_seconds: 86_400,
+        wrapped_btc_type_script: ckb_jsonrpc_types::Script::default(),
+        outgoing_pay_req: create_receive_btc_fiber_invoice(payment_hash, 100_000, "replay")
+            .to_string(),
+        incoming_invoice: CchInvoice::Lightning(create_test_lightning_invoice_with_payment_hash(
+            payment_hash,
+        )),
+        payment_hash,
+        payment_preimage: None,
+        amount_sats: 101_000,
+        fee_sats: 1_000,
+        status: CchOrderStatus::IncomingAccepted,
+        failure_reason: None,
+    };
+    store.insert_cch_order(order).unwrap();
+
+    // Reserve invoice in LndTrackerActor as unpaid first, then replay LND Accepted event.
+    let lnd_tracker = call!(harness.actor, |reply| {
+        CchMessage::Test(TestMessage::GetLndTracker(reply))
+    })
+    .expect("get lnd tracker");
+    let _ = call!(lnd_tracker, |reply| {
+        LndTrackerMessage::ReserveInvoiceTracking(payment_hash, reply)
+    })
+    .expect("reserve invoice tracking");
+    let before = call!(lnd_tracker, LndTrackerMessage::GetState).expect("get state before");
+    assert_eq!(before.accepted_invoices, 0);
+
+    harness.event_port.send(CchTrackingEvent::InvoiceChanged {
+        payment_hash,
+        source: InvoiceSource::Lightning,
+        status: CkbInvoiceStatus::Received,
+        failure_reason: None,
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let after = call!(lnd_tracker, LndTrackerMessage::GetState).expect("get state after");
     assert_eq!(
-        harness.get_order(payment_hash).await.unwrap().status,
-        CchOrderStatus::Pending
+        after.accepted_invoices, 1,
+        "replayed Accepted event on IncomingAccepted order must still send MarkInvoiceAccepted"
     );
-    assert!(!harness.was_fiber_payment_sent(payment_hash));
 }
 
 #[tokio::test]
@@ -5494,4 +5690,408 @@ async fn test_send_btc_passes_sufficient_expiry_delta() {
          Failure reason: {:?}",
         order.failure_reason,
     );
+}
+
+fn insert_restored_receive_btc_orders(
+    store: &MockCchOrderStore,
+    count: usize,
+    status: CchOrderStatus,
+) -> Vec<(Hash256, Hash256)> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("time")
+        .as_secs();
+    let mut pairs = Vec::with_capacity(count);
+    for idx in 1..=count {
+        let (preimage, payment_hash) = create_valid_preimage_pair(idx as u8);
+        let lightning_invoice = create_test_lightning_invoice_with_payment_hash(payment_hash);
+        let fiber_invoice =
+            create_receive_btc_fiber_invoice(payment_hash, 100_000, "restored receive_btc");
+        let order = CchOrder {
+            created_at: now,
+            expiry_delta_seconds: 3600,
+            wrapped_btc_type_script: ckb_jsonrpc_types::Script::default(),
+            outgoing_pay_req: fiber_invoice.to_string(),
+            incoming_invoice: CchInvoice::Lightning(lightning_invoice),
+            payment_hash,
+            payment_preimage: matches!(
+                status,
+                CchOrderStatus::OutgoingSuccess | CchOrderStatus::Success
+            )
+            .then_some(preimage),
+            amount_sats: 100_100,
+            fee_sats: 100,
+            status,
+            failure_reason: None,
+        };
+        store
+            .insert_cch_order(order)
+            .expect("insert restored receive_btc order");
+        pairs.push((preimage, payment_hash));
+    }
+    pairs
+}
+
+#[tokio::test]
+async fn test_receive_btc_terminal_success_releases_restored_invoice_trackers() {
+    let config = receive_btc_recovery_test_config();
+    let store = MockCchOrderStore::new();
+    let restored_count = MAX_TRACKED_INVOICES + 2;
+    let restored =
+        insert_restored_receive_btc_orders(&store, restored_count, CchOrderStatus::OutgoingSuccess);
+    let lnd = Arc::new(MockLndInvoiceClient::default());
+    let harness =
+        setup_test_harness_with_config_store_and_lnd(config, store, Some(lnd.clone())).await;
+
+    let lnd_tracker = call!(harness.actor, |reply| {
+        CchMessage::Test(TestMessage::GetLndTracker(reply))
+    })
+    .expect("get lnd tracker");
+
+    let initial_state =
+        call!(lnd_tracker, LndTrackerMessage::GetState).expect("get lnd tracker state");
+    assert_eq!(initial_state.tracked_invoices, restored_count);
+    assert_eq!(initial_state.accepted_invoices, restored_count);
+
+    for &(_, payment_hash) in &restored {
+        harness
+            .actor
+            .send_message(CchMessage::TrackingEvent(
+                CchTrackingEvent::InvoiceChanged {
+                    payment_hash,
+                    source: InvoiceSource::Lightning,
+                    status: CkbInvoiceStatus::Paid,
+                    failure_reason: None,
+                },
+            ))
+            .expect("send paid event");
+    }
+
+    for &(_, payment_hash) in &restored {
+        let order = harness
+            .wait_for_order_status(payment_hash, CchOrderStatus::Success, 2_000)
+            .await;
+        assert_eq!(order.status, CchOrderStatus::Success);
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let tracker_state =
+            call!(lnd_tracker, LndTrackerMessage::GetState).expect("get lnd tracker state");
+        if tracker_state.tracked_invoices == 0 && tracker_state.accepted_invoices == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected all invoice trackers and accepted_invoices to be released, got {:?}",
+            tracker_state
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let (_, fresh_hash) = create_valid_preimage_pair(200);
+    let fresh_invoice = create_receive_btc_fiber_invoice(fresh_hash, 100_000, "fresh receive_btc");
+    let created = call!(
+        harness.actor,
+        CchMessage::ReceiveBTC,
+        crate::cch::ReceiveBTC {
+            fiber_pay_req: fresh_invoice.to_string(),
+        }
+    )
+    .expect("actor call")
+    .expect("new receive_btc should succeed after terminal orders release invoice trackers");
+    assert_eq!(created.payment_hash, fresh_hash);
+}
+
+#[tokio::test]
+async fn test_receive_btc_expire_order_releases_invoice_tracker() {
+    let config = receive_btc_recovery_test_config();
+    let store = MockCchOrderStore::new();
+    let restored = insert_restored_receive_btc_orders(&store, 1, CchOrderStatus::Pending);
+    let payment_hash = restored[0].1;
+    let lnd = Arc::new(MockLndInvoiceClient::default());
+    let harness = setup_test_harness_with_config_store_and_lnd(config, store, Some(lnd)).await;
+
+    let lnd_tracker = call!(harness.actor, |reply| {
+        CchMessage::Test(TestMessage::GetLndTracker(reply))
+    })
+    .expect("get lnd tracker");
+
+    let initial_state =
+        call!(lnd_tracker, LndTrackerMessage::GetState).expect("get lnd tracker state");
+    assert_eq!(initial_state.tracked_invoices, 1);
+
+    harness
+        .actor
+        .send_message(CchMessage::ExpireOrder(payment_hash))
+        .expect("send ExpireOrder");
+
+    let expired = harness
+        .wait_for_order_status(payment_hash, CchOrderStatus::Failed, 2_000)
+        .await;
+    assert_eq!(expired.status, CchOrderStatus::Failed);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let tracker_state =
+            call!(lnd_tracker, LndTrackerMessage::GetState).expect("get lnd tracker state");
+        if tracker_state.tracked_invoices == 0 && tracker_state.accepted_invoices == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected expired Pending receive_btc order to release invoice tracker, got {:?}",
+            tracker_state
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn test_receive_btc_invalid_invoice_and_concurrency_burst_rejected_before_preflight() {
+    let config = receive_btc_recovery_test_config();
+    let store = MockCchOrderStore::new();
+    let lnd = Arc::new(MockLndInvoiceClient::default());
+    let harness = setup_test_harness_with_config_store_and_lnd(config, store, Some(lnd)).await;
+
+    // 1. Invalid invoice (wrong network currency) is rejected synchronously before preflight.
+    let (_, invalid_hash) = create_valid_preimage_pair(210);
+    let invalid_invoice = create_test_fiber_invoice_with_currency(invalid_hash, Currency::Fibt);
+    let invalid_err = call!(
+        harness.actor,
+        CchMessage::ReceiveBTC,
+        crate::cch::ReceiveBTC {
+            fiber_pay_req: invalid_invoice.to_string(),
+        }
+    )
+    .expect("actor call")
+    .expect_err("invalid invoice must be rejected");
+    assert!(
+        matches!(invalid_err, CchError::CKBInvoiceNetworkMismatch { .. }),
+        "expected CKBInvoiceNetworkMismatch, got {:?}",
+        invalid_err
+    );
+    assert!(
+        !harness.was_fiber_payment_preflighted(invalid_hash),
+        "invalid receive_btc invoice must be rejected before Fiber preflight"
+    );
+
+    // 2. Over-concurrency burst is rejected before spawning a worker or calling Fiber preflight.
+    harness.delay_fiber_payment_preflight(Duration::from_millis(400));
+    let mut receivers = Vec::with_capacity(MAX_CONCURRENT_RECEIVE_BTC_CREATIONS + 1);
+    for idx in 1..=(MAX_CONCURRENT_RECEIVE_BTC_CREATIONS + 1) {
+        let (_, payment_hash) = create_valid_preimage_pair(idx as u8);
+        let fiber_pay_req =
+            create_receive_btc_fiber_invoice(payment_hash, 100_000, "burst").to_string();
+        let (tx, rx) = ractor::concurrency::oneshot();
+        let port = ractor::RpcReplyPort::from(tx);
+        harness
+            .actor
+            .send_message(CchMessage::ReceiveBTC(
+                crate::cch::ReceiveBTC { fiber_pay_req },
+                port,
+            ))
+            .expect("enqueue ReceiveBTC");
+        receivers.push((payment_hash, rx));
+    }
+
+    let (overflow_hash, overflow_rx) = receivers.pop().expect("overflow request");
+    let overflow_result = tokio::time::timeout(Duration::from_millis(200), overflow_rx)
+        .await
+        .expect("overflow rejection should return immediately without waiting for preflight")
+        .expect("reply port open");
+    assert!(
+        matches!(
+            overflow_result,
+            Err(CchError::LndInvoiceTrackerCapacityExceeded(
+                MAX_TRACKED_INVOICES
+            ))
+        ),
+        "expected LndInvoiceTrackerCapacityExceeded, got {:?}",
+        overflow_result
+    );
+    assert!(
+        !harness.was_fiber_payment_preflighted(overflow_hash),
+        "over-concurrency request must not invoke Fiber preflight"
+    );
+
+    // Drain in-flight requests cleanly before dropping harness.
+    for (_, rx) in receivers {
+        let _ = rx.await;
+    }
+}
+
+#[tokio::test]
+async fn test_receive_btc_capacity_exceeded_does_not_call_fiber_preflight() {
+    let config = receive_btc_recovery_test_config();
+    let store = MockCchOrderStore::new();
+    insert_restored_receive_btc_orders(&store, MAX_TRACKED_INVOICES, CchOrderStatus::Pending);
+    let lnd = Arc::new(MockLndInvoiceClient::default());
+    let harness = setup_test_harness_with_config_store_and_lnd(config, store, Some(lnd)).await;
+
+    let (_, payment_hash) = create_valid_preimage_pair(220);
+    let fiber_pay_req =
+        create_receive_btc_fiber_invoice(payment_hash, 100_000, "over tracker capacity")
+            .to_string();
+    let err = call!(
+        harness.actor,
+        CchMessage::ReceiveBTC,
+        crate::cch::ReceiveBTC { fiber_pay_req }
+    )
+    .expect("actor call")
+    .expect_err("receive_btc must reject when invoice tracking capacity is full");
+    assert!(
+        matches!(
+            err,
+            CchError::LndInvoiceTrackerCapacityExceeded(MAX_TRACKED_INVOICES)
+        ),
+        "expected LndInvoiceTrackerCapacityExceeded, got {:?}",
+        err
+    );
+    assert!(
+        !harness.was_fiber_payment_preflighted(payment_hash),
+        "capacity-exceeded receive_btc request must not invoke Fiber preflight"
+    );
+}
+
+#[tokio::test]
+async fn test_payment_changed_ignores_mismatched_payment_source() {
+    let config = receive_btc_recovery_test_config();
+    let store = MockCchOrderStore::new();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("time")
+        .as_secs();
+
+    // 1. SendBTC order: incoming Fiber invoice -> expects PaymentSource::Lightning.
+    let (send_preimage, send_hash) = create_valid_preimage_pair(231);
+    let send_fiber_invoice =
+        create_receive_btc_fiber_invoice(send_hash, 100_000, "send_btc source guard");
+    let send_ln_invoice = create_test_lightning_invoice_with_payment_hash(send_hash);
+    store
+        .insert_cch_order(CchOrder {
+            created_at: now,
+            expiry_delta_seconds: 3600,
+            wrapped_btc_type_script: ckb_jsonrpc_types::Script::default(),
+            outgoing_pay_req: send_ln_invoice.to_string(),
+            incoming_invoice: CchInvoice::Fiber(send_fiber_invoice),
+            payment_hash: send_hash,
+            payment_preimage: None,
+            amount_sats: 100_100,
+            fee_sats: 100,
+            status: CchOrderStatus::OutgoingInFlight,
+            failure_reason: None,
+        })
+        .expect("insert send_btc order");
+
+    // 2. ReceiveBTC order: incoming Lightning invoice -> expects PaymentSource::Fiber.
+    let (recv_preimage, recv_hash) = create_valid_preimage_pair(232);
+    let recv_fiber_invoice =
+        create_receive_btc_fiber_invoice(recv_hash, 100_000, "receive_btc source guard");
+    let recv_ln_invoice = create_test_lightning_invoice_with_payment_hash(recv_hash);
+    store
+        .insert_cch_order(CchOrder {
+            created_at: now,
+            expiry_delta_seconds: 3600,
+            wrapped_btc_type_script: ckb_jsonrpc_types::Script::default(),
+            outgoing_pay_req: recv_fiber_invoice.to_string(),
+            incoming_invoice: CchInvoice::Lightning(recv_ln_invoice),
+            payment_hash: recv_hash,
+            payment_preimage: None,
+            amount_sats: 100_100,
+            fee_sats: 100,
+            status: CchOrderStatus::OutgoingInFlight,
+            failure_reason: None,
+        })
+        .expect("insert receive_btc order");
+
+    let lnd = Arc::new(MockLndInvoiceClient::default());
+    let harness = setup_test_harness_with_config_store_and_lnd(config, store, Some(lnd)).await;
+
+    // Send mismatched PaymentChanged events (both Success and Failed) for each order.
+    for (payment_hash, wrong_source, preimage) in [
+        (send_hash, PaymentSource::Fiber, send_preimage),
+        (recv_hash, PaymentSource::Lightning, recv_preimage),
+    ] {
+        harness
+            .actor
+            .send_message(CchMessage::TrackingEvent(
+                CchTrackingEvent::PaymentChanged {
+                    payment_hash,
+                    source: wrong_source,
+                    payment_preimage: Some(preimage),
+                    status: PaymentStatus::Success,
+                    failure_reason: None,
+                },
+            ))
+            .expect("send mismatched success payment event");
+        harness
+            .actor
+            .send_message(CchMessage::TrackingEvent(
+                CchTrackingEvent::PaymentChanged {
+                    payment_hash,
+                    source: wrong_source,
+                    payment_preimage: None,
+                    status: PaymentStatus::Failed,
+                    failure_reason: Some("wrong backend failed".to_string()),
+                },
+            ))
+            .expect("send mismatched failed payment event");
+    }
+
+    // Barrier RPCs confirm mismatched events did not transition either order.
+    let send_order = call!(harness.actor, CchMessage::GetCchOrder, send_hash)
+        .expect("actor call")
+        .expect("send_btc order exists");
+    assert_eq!(
+        send_order.status,
+        CchOrderStatus::OutgoingInFlight,
+        "SendBTC order must ignore PaymentSource::Fiber PaymentChanged events"
+    );
+    assert_eq!(send_order.payment_preimage, None);
+
+    let recv_order = call!(harness.actor, CchMessage::GetCchOrder, recv_hash)
+        .expect("actor call")
+        .expect("receive_btc order exists");
+    assert_eq!(
+        recv_order.status,
+        CchOrderStatus::OutgoingInFlight,
+        "ReceiveBTC order must ignore PaymentSource::Lightning PaymentChanged events"
+    );
+    assert_eq!(recv_order.payment_preimage, None);
+
+    // Matching PaymentChanged sources still transition both orders normally.
+    harness
+        .actor
+        .send_message(CchMessage::TrackingEvent(
+            CchTrackingEvent::PaymentChanged {
+                payment_hash: send_hash,
+                source: PaymentSource::Lightning,
+                payment_preimage: Some(send_preimage),
+                status: PaymentStatus::Success,
+                failure_reason: None,
+            },
+        ))
+        .expect("send matching send_btc payment event");
+    harness
+        .actor
+        .send_message(CchMessage::TrackingEvent(
+            CchTrackingEvent::PaymentChanged {
+                payment_hash: recv_hash,
+                source: PaymentSource::Fiber,
+                payment_preimage: Some(recv_preimage),
+                status: PaymentStatus::Success,
+                failure_reason: None,
+            },
+        ))
+        .expect("send matching receive_btc payment event");
+
+    let send_after = harness
+        .wait_for_order_status(send_hash, CchOrderStatus::OutgoingSuccess, 2_000)
+        .await;
+    assert_eq!(send_after.payment_preimage, Some(send_preimage));
+    let recv_after = harness
+        .wait_for_order_status(recv_hash, CchOrderStatus::OutgoingSuccess, 2_000)
+        .await;
+    assert_eq!(recv_after.payment_preimage, Some(recv_preimage));
 }

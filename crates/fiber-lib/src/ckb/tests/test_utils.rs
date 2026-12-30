@@ -337,6 +337,7 @@ pub struct MockChainState {
     pub tx_notifications: Arc<OutputPort<MockTxNotification>>,
     pub cell_status: HashMap<OutPoint, CellStatus>,
     pub indexer_cells: Vec<ckb_sdk::rpc::ckb_indexer::Cell>,
+    pub funded_outpoints: std::collections::HashSet<OutPoint>,
 }
 
 impl Default for MockChainState {
@@ -353,6 +354,7 @@ impl MockChainState {
             tx_notifications: Arc::new(OutputPort::default()),
             cell_status: HashMap::new(),
             indexer_cells: Vec::new(),
+            funded_outpoints: std::collections::HashSet::new(),
         }
     }
 
@@ -434,6 +436,86 @@ impl MockChainActor {
         actor
     }
 }
+fn append_mock_funding_input_and_deps(
+    tx_builder: ckb_types::core::TransactionBuilder,
+    existing_cell_deps: &packed::CellDepVec,
+    input_capacity: u64,
+    udt_type_script: Option<&Script>,
+    input_udt_amount: u128,
+) -> (ckb_types::core::TransactionBuilder, OutPoint) {
+    let mut mock_ctx = MOCK_CONTEXT.write().unwrap();
+    let lock_script = mock_ctx
+        .contracts_context
+        .contracts
+        .contract_default_scripts
+        .get(&Contract::Secp256k1Lock)
+        .expect("Secp256k1Lock registered in MOCK_CONTEXT")
+        .clone();
+
+    let (input_cell, input_data) = if let Some(udt_script) = udt_type_script {
+        let mut data = BytesMut::with_capacity(16);
+        data.put(&input_udt_amount.to_le_bytes()[..]);
+        let base_cell = CellOutput::new_builder()
+            .lock(lock_script)
+            .type_(Some(udt_script.clone()).pack())
+            .build();
+        let occupied = base_cell
+            .occupied_capacity(Capacity::bytes(16).expect("16 bytes"))
+            .expect("occupied capacity")
+            .as_u64();
+        let cell = base_cell
+            .as_builder()
+            .capacity(Capacity::shannons(input_capacity.max(occupied)).pack())
+            .build();
+        (cell, data.freeze())
+    } else {
+        let base_cell = CellOutput::new_builder().lock(lock_script).build();
+        let occupied = base_cell
+            .occupied_capacity(Capacity::zero())
+            .expect("occupied capacity")
+            .as_u64();
+        let cell = base_cell
+            .as_builder()
+            .capacity(Capacity::shannons(input_capacity.max(occupied)).pack())
+            .build();
+        (cell, Bytes::new())
+    };
+
+    let out_point = mock_ctx.context.create_cell(input_cell, input_data);
+    let cell_input = packed::CellInput::new_builder()
+        .previous_output(out_point.clone())
+        .build();
+
+    let mut needed_deps: Vec<CellDep> = Vec::new();
+    for contract in
+        std::iter::once(Contract::Secp256k1Lock).chain(udt_type_script.map(|_| Contract::SimpleUDT))
+    {
+        if let Some(deps) = mock_ctx
+            .contracts_context
+            .contracts
+            .script_cell_deps
+            .get(&contract)
+        {
+            for dep in deps {
+                if let ScriptCellDep::CellDep(cell_dep) = dep {
+                    needed_deps.push(cell_dep.clone());
+                }
+            }
+        }
+    }
+    drop(mock_ctx);
+
+    let mut existing: std::collections::HashSet<CellDep> =
+        existing_cell_deps.clone().into_iter().collect();
+    let mut builder = tx_builder.input(cell_input);
+    for dep in needed_deps {
+        if existing.insert(dep.clone()) {
+            builder = builder.cell_dep(dep);
+        }
+    }
+    (builder, out_point)
+}
+
 #[async_trait::async_trait]
 impl Actor for MockChainActor {
     type Msg = CkbChainMessage;
@@ -592,10 +674,32 @@ impl Actor for MockChainActor {
                         }
                     };
 
+                let existing_cell_deps = fulfilled_tx
+                    .as_ref()
+                    .map(|x| x.cell_deps())
+                    .unwrap_or_default();
                 let tx_builder = fulfilled_tx
                     .take()
                     .map(|x| x.as_advanced_builder())
                     .unwrap_or_default();
+                let input_capacity = if request.udt_type_script.is_some() {
+                    request.local_reserved_ckb_amount
+                } else {
+                    (request.local_amount as u64).saturating_add(request.local_reserved_ckb_amount)
+                };
+                let (tx_builder, funded_outpoint) = append_mock_funding_input_and_deps(
+                    tx_builder,
+                    &existing_cell_deps,
+                    input_capacity,
+                    request.udt_type_script.as_ref(),
+                    request.local_amount,
+                );
+                state
+                    .shared
+                    .write()
+                    .unwrap()
+                    .funded_outpoints
+                    .insert(funded_outpoint);
 
                 fulfilled_tx.update_for_self(
                     tx_builder
@@ -634,11 +738,47 @@ impl Actor for MockChainActor {
             }
 
             Sign(tx, reply_port) => {
-                // We don't need to sign the funding transaction in mock chain actor,
-                // as any funding transaction is considered correct if we can successfully
-                // run the scripts of transaction inputs, and we don't have inputs in the
-                // funding transaction.
-                let signed_tx = tx.clone();
+                // Populate deterministic non-placeholder mock witnesses only for inputs funded
+                // by this MockChainActor, matching real FundingTx::sign behavior where each party
+                // only signs its own inputs and leaves peer input witnesses untouched.
+                let mut signed_tx = tx.clone();
+                if let Some(view) = signed_tx.as_ref() {
+                    let input_count = view.inputs().len();
+                    if input_count > 0 {
+                        let funded_outpoints =
+                            state.shared.read().unwrap().funded_outpoints.clone();
+                        let owned_indices: Vec<usize> = view
+                            .input_pts_iter()
+                            .enumerate()
+                            .filter_map(|(idx, out_point)| {
+                                funded_outpoints.contains(&out_point).then_some(idx)
+                            })
+                            .collect();
+                        if !owned_indices.is_empty() {
+                            let mock_witness = packed::WitnessArgs::new_builder()
+                                .lock(Some(Bytes::from(vec![0x55u8; 65])).pack())
+                                .build()
+                                .as_bytes()
+                                .pack();
+                            let mut witnesses: Vec<packed::Bytes> =
+                                view.witnesses().into_iter().collect();
+                            if witnesses.len() < input_count {
+                                witnesses.resize(input_count, packed::Bytes::default());
+                            }
+                            for idx in owned_indices {
+                                let raw = witnesses[idx].raw_data();
+                                if raw.is_empty()
+                                    || crate::ckb::is_secp_sighash_placeholder_witness(&raw)
+                                {
+                                    witnesses[idx] = mock_witness.clone();
+                                }
+                            }
+                            let updated_view =
+                                view.as_advanced_builder().set_witnesses(witnesses).build();
+                            signed_tx.update_for_self(updated_view);
+                        }
+                    }
+                }
                 debug!(
                     "Signing transaction: original tx: {:?}, signed tx: {:?}",
                     &tx, &signed_tx
@@ -651,7 +791,25 @@ impl Actor for MockChainActor {
                     );
                 }
             }
-            SendTx(tx, reply_port) => {
+            SendTx(checked_tx, reply_port) => {
+                let tx = checked_tx.into_tx();
+                let tx_hash: Hash256 = tx.hash().into();
+                if let Some(existing) = state.shared.read().unwrap().txs.get(&tx_hash) {
+                    if matches!(existing.tx_status, TxStatus::Committed(..)) {
+                        debug!(
+                            "Transaction {:?} already committed, skipping resubmit",
+                            tx_hash
+                        );
+                        if let Err(e) = reply_port.send(Ok(())) {
+                            error!(
+                                "[{}] send reply failed: {:?}",
+                                myself.get_name().unwrap_or_default(),
+                                e
+                            );
+                        }
+                        return Ok(());
+                    }
+                }
                 const MAX_CYCLES: u64 = 100_000_000;
                 let f = || {
                     // Mark the inputs as consumed
@@ -679,9 +837,16 @@ impl Actor for MockChainActor {
 
                     // The inputs will always not empty for production environment, but it may empty for test environment,
                     // `MockChainActor` only used in testing, so we skip VM verification for these synthetic transactions
+                    // or for transactions using the whitelisted placeholder `"Mock UDT"` (zero code_hash, no deployed binary).
                     let has_inputs = !tx.inputs().is_empty();
+                    let uses_placeholder_mock_udt = tx.outputs().into_iter().any(|output| {
+                        output
+                            .type_()
+                            .to_opt()
+                            .is_some_and(|script| script.code_hash() == packed::Byte32::zero())
+                    });
                     let context = &mut MOCK_CONTEXT.write().unwrap().context;
-                    let verify_result = if has_inputs {
+                    let verify_result = if has_inputs && !uses_placeholder_mock_udt {
                         context.verify_tx(&tx, MAX_CYCLES).map(Some)
                     } else {
                         Ok(None)
@@ -898,10 +1063,33 @@ impl Actor for MockChainActor {
                     (vec![output], vec![packed::Bytes::default()])
                 };
 
+                let existing_cell_deps = fulfilled_tx
+                    .as_ref()
+                    .map(|x| x.cell_deps())
+                    .unwrap_or_default();
                 let tx_builder = fulfilled_tx
                     .take()
                     .map(|x| x.as_advanced_builder())
                     .unwrap_or_default();
+                let input_capacity: u64 = outputs[0].capacity().unpack();
+                let input_udt_amount = if request.udt_type_script.is_some() {
+                    u128::from_le_bytes(outputs_data[0].raw_data()[..16].try_into().unwrap())
+                } else {
+                    0
+                };
+                let (tx_builder, funded_outpoint) = append_mock_funding_input_and_deps(
+                    tx_builder,
+                    &existing_cell_deps,
+                    input_capacity,
+                    request.udt_type_script.as_ref(),
+                    input_udt_amount,
+                );
+                state
+                    .shared
+                    .write()
+                    .unwrap()
+                    .funded_outpoints
+                    .insert(funded_outpoint);
 
                 fulfilled_tx.update_for_self(
                     tx_builder
@@ -948,7 +1136,8 @@ impl Actor for MockChainActor {
 pub async fn submit_tx(mock_actor: ActorRef<CkbChainMessage>, tx: TransactionView) -> TxStatus {
     pub const TIMEOUT: u64 = 1000;
     debug!("Calling chain actor to submit tx: {:?}", &tx);
-    if let Err(error) = call_t!(mock_actor, CkbChainMessage::SendTx, TIMEOUT, tx.clone())
+    let checked_tx = crate::ckb::CheckedTx::unchecked_for_test(tx.clone());
+    if let Err(error) = call_t!(mock_actor, CkbChainMessage::SendTx, TIMEOUT, checked_tx)
         .expect("chain actor alive")
     {
         error!("submit tx failed: {:?}", error);
@@ -1068,6 +1257,81 @@ impl CkbChainClient for MockCkbChainClient {
     {
         Ok(ckb_sdk::rpc::ckb_indexer::Pagination {
             objects: self.state.read().unwrap().indexer_cells.clone(),
+            last_cursor: ckb_jsonrpc_types::JsonBytes::default(),
+        })
+    }
+
+    async fn get_transactions(
+        &self,
+        search_key: ckb_sdk::rpc::ckb_indexer::SearchKey,
+        _order: ckb_sdk::rpc::ckb_indexer::Order,
+        _limit: u32,
+        _after: Option<ckb_jsonrpc_types::JsonBytes>,
+    ) -> Result<ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Tx>, anyhow::Error>
+    {
+        let state = self.state.read().unwrap();
+        let target_script: ckb_types::packed::Script = search_key.script.into();
+        let target_args = target_script.args().raw_data();
+        let prefix_mode = matches!(
+            search_key.script_search_mode,
+            Some(ckb_sdk::rpc::ckb_indexer::SearchMode::Prefix)
+        );
+        let matches_script = |script: &ckb_types::packed::Script| {
+            if script.code_hash() != target_script.code_hash()
+                || script.hash_type() != target_script.hash_type()
+            {
+                return false;
+            }
+            let args = script.args().raw_data();
+            if prefix_mode {
+                args.starts_with(&target_args)
+            } else {
+                args == target_args
+            }
+        };
+
+        let mut objects = Vec::new();
+        for response in state.txs.values() {
+            let TxStatus::Committed(block_number, _, tx_index) = response.tx_status else {
+                continue;
+            };
+            let Some(tx) = &response.transaction else {
+                continue;
+            };
+            let tx_hash: ckb_types::H256 = tx.hash().unpack();
+            for (io_index, input) in tx.inputs().into_iter().enumerate() {
+                let prev = input.previous_output();
+                let prev_tx_hash: Hash256 = prev.tx_hash().into();
+                let prev_idx: u32 = prev.index().unpack();
+                let Some(prev_tx) = state
+                    .txs
+                    .get(&prev_tx_hash)
+                    .and_then(|resp| resp.transaction.as_ref())
+                else {
+                    continue;
+                };
+                let Some(prev_out) = prev_tx.outputs().get(prev_idx as usize) else {
+                    continue;
+                };
+                let script = match search_key.script_type {
+                    ckb_sdk::rpc::ckb_indexer::ScriptType::Lock => Some(prev_out.lock()),
+                    ckb_sdk::rpc::ckb_indexer::ScriptType::Type => prev_out.type_().to_opt(),
+                };
+                if script.as_ref().is_some_and(matches_script) {
+                    objects.push(ckb_sdk::rpc::ckb_indexer::Tx::Ungrouped(
+                        ckb_sdk::rpc::ckb_indexer::TxWithCell {
+                            tx_hash: tx_hash.clone(),
+                            block_number: block_number.into(),
+                            tx_index: tx_index.into(),
+                            io_index: (io_index as u32).into(),
+                            io_type: ckb_sdk::rpc::ckb_indexer::CellType::Input,
+                        },
+                    ));
+                }
+            }
+        }
+        Ok(ckb_sdk::rpc::ckb_indexer::Pagination {
+            objects,
             last_cursor: ckb_jsonrpc_types::JsonBytes::default(),
         })
     }

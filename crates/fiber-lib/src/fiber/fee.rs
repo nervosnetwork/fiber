@@ -232,6 +232,26 @@ fn minimum_acceptor_reserved_ckb_amount(
         })
 }
 
+pub(crate) fn check_public_channel_udt_type_script_size(
+    public: bool,
+    udt_type_script: &Option<Script>,
+) -> ProcessingChannelResult {
+    if !public {
+        return Ok(());
+    }
+    if let Some(udt_type_script) = udt_type_script {
+        let script_len = udt_type_script.as_slice().len();
+        if script_len > fiber_types::MAX_CHANNEL_ANNOUNCEMENT_UDT_SCRIPT_BYTES {
+            return Err(ProcessingChannelError::InvalidParameter(format!(
+                "UDT type script size {} exceeds maximum {} bytes for public channels",
+                script_len,
+                fiber_types::MAX_CHANNEL_ANNOUNCEMENT_UDT_SCRIPT_BYTES,
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_open_channel_parameters(
     udt_type_script: &Option<Script>,

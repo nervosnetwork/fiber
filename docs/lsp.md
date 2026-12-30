@@ -56,8 +56,13 @@ share one Fiber database. `NodeNamespace::lsp_metadata()` and
 runtime files, including the LSP-held protocol key, live under
 `$BASE_DIR/lsp/tenants/<tenant-id>`. `TenantRegistry` persists identities and
 channel bindings; `TenantSupervisor` tracks only active actors. The active
-runtime count is bounded, and eviction is explicit and denied while relevant
-payments, TLCs, channel operations, or deliveries are still live. A cold tenant
+runtime count is bounded: in addition to explicit eviction, activating a cold
+tenant at capacity automatically evicts least-recently-used idle runtimes.
+Eviction (both automatic and explicit) is denied for any tenant with busy
+runtime activity (live payments, active TLCs, or pending/in-progress channel
+operations), outstanding RPC leases, or pending payment deliveries; if no active
+tenant is eligible at capacity, activation fails with an active-tenant-limit
+error. A cold tenant
 can be activated again without losing its stored state. A tenant can bind
 multiple private channels, including channels for different assets.
 The host keeps watchtower rows for admitted private channels even when their
@@ -105,14 +110,17 @@ running:
 With Biscuit authentication, inspection needs `read("lsp")` and management
 needs `write("lsp")`. Tenant tokens cannot call these methods. They can call a
 restricted set of ordinary Fiber RPC methods, including `new_invoice`,
-`send_payment`, `get_invoice`, `get_payment`, `list_channels`, the external
+`send_payment`, `get_invoice`, `list_invoices`, `get_payment`, `list_channels`, the external
 channel-funding and signing methods, and tenant-scoped watchtower and
 subscription methods. The authoritative allowlist is
 [`TENANT_SCOPED_METHODS`](../crates/fiber-lib/src/rpc/tenant.rs); all other
 methods, including the ordinary `open_channel`, are denied to tenant tokens.
-`get_invoice` and `get_payment` also accept an optional `tenant_id` for
+`get_invoice`, `list_invoices`, and `get_payment` also accept an optional `tenant_id` for
 authorized queries: a tenant may only select itself, while an operator needs
 both the ordinary read permission and `read("lsp")` to select a tenant.
+Without a target, an operator lists only public node invoices. To recover a
+tenant's outstanding invoices after a restart, use `list_invoices` with
+`"statuses": ["Open", "Received"]` and follow `last_cursor` until it is null.
 
 ## Private channels and remote signing
 
@@ -287,14 +295,21 @@ LSP reconciles non-final records with the **exact** upstream channel and TLC,
 the payment session, and the persisted settlement state before resuming.
 
 The delivery key is `(incoming_channel_id, incoming_tlc_id)`, not merely the
-payment hash. A separate hash index finds the invoice/delivery. Hosted
-downstream payment sessions use the real payment hash plus an optional
-`UpstreamTlcKey` so another same-hash payment cannot donate its outcome to
-this delivery. Ordinary payment sessions retain their hash-only identity.
-Only one active incoming hosted execution for a payment hash is accepted; a
-second incoming part is not aggregated. One accepted upstream TLC can,
-however, be split into multiple **downstream** parts using existing MPP sender
-logic. These are different directions of MPP support.
+payment hash. A separate tenant-scoped hash index
+`(payment_hash, tenant_pubkey, incoming_channel_id, incoming_tlc_id)` finds the
+invoice/delivery. Hosted downstream payment sessions use the real payment hash
+plus an optional `UpstreamTlcKey` so another same-hash payment cannot donate
+its outcome to this delivery. Ordinary payment sessions retain their hash-only
+identity. Only one active incoming hosted execution per tenant and payment hash
+is accepted; a second incoming part for the same tenant is not aggregated, while
+different tenants may independently have active deliveries for the same payment
+hash. One accepted upstream TLC can, however, be split into multiple
+**downstream** parts using existing MPP sender logic. These are different
+directions of MPP support. When querying `lsp_get_payment_delivery`, operators
+can pass an optional `tenant_id` to scope the lookup to a specific tenant; if
+`tenant_id` is omitted and multiple tenants have active deliveries for the same
+payment hash, the RPC returns an ambiguity error asking the caller to specify
+`tenant_id`.
 
 ## Configuration and operating boundaries
 

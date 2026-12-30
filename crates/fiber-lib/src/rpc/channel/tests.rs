@@ -1,8 +1,25 @@
-use fiber_types::{Privkey, SettlementData, SettlementTlc, TLCId};
+use std::collections::HashMap;
+
+use ckb_types::packed::OutPoint;
+use fiber_types::{
+    AwaitingChannelReadyFlags, ChannelOpenRecord, ChannelState as InternalChannelState,
+    PaymentCustomRecords, PaymentSessionKey, Privkey, SettlementData, SettlementTlc,
+    ShutdownSettlementRecord, TLCId, TrampolineContext,
+};
 
 use super::{
-    to_rpc_musig2_signing_content, to_rpc_signing_settlement, try_into_next_channel_signer_material,
+    to_rpc_musig2_signing_content, to_rpc_signing_settlement,
+    try_into_next_channel_signer_material, ChannelRpcServerImpl, ListChannelsParams,
 };
+use crate::fiber::channel::{
+    ChannelActorState, ChannelActorStateStore, ChannelOpenRecordStore, TenantChannelOpening,
+};
+use crate::fiber::onchain_tlc_reconcile::OnChainTlcSettlement;
+use crate::fiber::types::{Hash256, HoldTlc, Pubkey};
+use crate::rpc_scope::{BackendResolver, RpcBackendStore};
+use crate::store::sample::StoreSample;
+use crate::store::Store;
+use crate::tests::test_utils::generate_store;
 
 #[test]
 fn v2_signing_projection_preserves_closing_allocation_and_rejects_missing_binding() {
@@ -233,4 +250,189 @@ fn v2_signer_material_rpc_enforces_batch_bounds() {
     };
     let err = try_into_next_channel_signer_material(next_too_many_points).unwrap_err();
     assert!(err.contains("commitment_points batch size"), "{err}");
+}
+
+/// A real store where `ready` is committed right after the channel index has been read, so the
+/// index rows returned to the caller are older than the record it reads next.
+#[derive(Clone)]
+struct ReadyAfterIndexRead {
+    store: Store,
+    ready: ChannelActorState,
+}
+
+impl RpcBackendStore for ReadyAfterIndexRead {
+    fn for_tenant(&self, _store: Store) -> Self {
+        unreachable!("the test sends no tenant request")
+    }
+}
+
+impl ChannelActorStateStore for ReadyAfterIndexRead {
+    fn get_channel_states(
+        &self,
+        pubkey: Option<Pubkey>,
+    ) -> Vec<(Pubkey, Hash256, InternalChannelState)> {
+        let index_rows = self.store.get_channel_states(pubkey);
+        self.store.insert_channel_actor_state(self.ready.clone());
+        index_rows
+    }
+
+    fn get_channel_actor_state(&self, id: &Hash256) -> Option<ChannelActorState> {
+        self.store.get_channel_actor_state(id)
+    }
+
+    // `list_channels` uses nothing below this line.
+    fn trampoline_payment_session_for_tlc(
+        &self,
+        _: Hash256,
+        _: Hash256,
+        _: u64,
+    ) -> Option<PaymentSessionKey> {
+        unimplemented!()
+    }
+    fn get_ordinary_trampoline_context(&self, _: Hash256) -> Option<TrampolineContext> {
+        unimplemented!()
+    }
+    fn insert_channel_actor_state(&self, _: ChannelActorState) {
+        unimplemented!()
+    }
+    fn move_channel_actor_state(&self, _: &Hash256, _: ChannelActorState) {
+        unimplemented!()
+    }
+    fn delete_channel_actor_state(&self, _: &Hash256) {
+        unimplemented!()
+    }
+    fn get_channel_ids_by_pubkey(&self, _: &Pubkey) -> Vec<Hash256> {
+        unimplemented!()
+    }
+    fn get_channel_state_by_outpoint(&self, _: &OutPoint) -> Option<ChannelActorState> {
+        unimplemented!()
+    }
+    fn get_all_channel_states(&self) -> Vec<ChannelActorState> {
+        unimplemented!()
+    }
+    fn insert_payment_custom_records(&self, _: &Hash256, _: PaymentCustomRecords) {
+        unimplemented!()
+    }
+    fn get_payment_custom_records(&self, _: &Hash256) -> Option<PaymentCustomRecords> {
+        unimplemented!()
+    }
+    fn insert_payment_hold_tlc(&self, _: Hash256, _: HoldTlc) {
+        unimplemented!()
+    }
+    fn remove_payment_hold_tlc(&self, _: &Hash256, _: &Hash256, _: u64) {
+        unimplemented!()
+    }
+    fn get_payment_hold_tlcs(&self, _: Hash256) -> Vec<HoldTlc> {
+        unimplemented!()
+    }
+    fn get_node_hold_tlcs(&self) -> HashMap<Hash256, Vec<HoldTlc>> {
+        unimplemented!()
+    }
+    fn get_onchain_tlc_settlement(
+        &self,
+        _: &Hash256,
+        _: TLCId,
+        _: &Hash256,
+    ) -> Option<OnChainTlcSettlement> {
+        unimplemented!()
+    }
+    fn store_shutdown_settlement_record(&self, _: &Hash256, _: &ShutdownSettlementRecord) {
+        unimplemented!()
+    }
+    fn get_shutdown_settlement_record(&self, _: &Hash256) -> Option<ShutdownSettlementRecord> {
+        unimplemented!()
+    }
+    fn delete_shutdown_settlement_record(&self, _: &Hash256) {
+        unimplemented!()
+    }
+}
+
+impl ChannelOpenRecordStore for ReadyAfterIndexRead {
+    fn get_channel_open_records(&self) -> Vec<ChannelOpenRecord> {
+        self.store.get_channel_open_records()
+    }
+
+    fn get_channel_open_record(&self, id: &Hash256) -> Option<ChannelOpenRecord> {
+        self.store.get_channel_open_record(id)
+    }
+
+    // `list_channels` uses nothing below this line.
+    fn get_tenant_channel_opening(&self, _: &Hash256) -> Option<TenantChannelOpening> {
+        unimplemented!()
+    }
+    fn list_tenant_channel_openings(&self) -> Vec<TenantChannelOpening> {
+        unimplemented!()
+    }
+    fn put_tenant_channel_opening(&self, _: TenantChannelOpening) {
+        unimplemented!()
+    }
+    fn delete_tenant_channel_opening(&self, _: &Hash256) {
+        unimplemented!()
+    }
+    fn insert_channel_open_record(&self, _: ChannelOpenRecord) {
+        unimplemented!()
+    }
+    fn delete_channel_open_record(&self, _: &Hash256) {
+        unimplemented!()
+    }
+    fn move_channel_open_records(
+        &self,
+        _: &Hash256,
+        _: Option<ChannelOpenRecord>,
+        _: Option<TenantChannelOpening>,
+    ) {
+        unimplemented!()
+    }
+}
+
+#[tokio::test]
+async fn test_only_pending_skips_channel_that_became_ready_after_index_read() {
+    let (store, _dir) = generate_store();
+    let awaiting_ready =
+        InternalChannelState::AwaitingChannelReady(AwaitingChannelReadyFlags::empty());
+
+    let mut opening = ChannelActorState::samples(1).remove(0);
+    opening.state = awaiting_ready;
+    store.insert_channel_actor_state(opening.clone());
+    let mut still_opening = ChannelActorState::samples(2).remove(0);
+    still_opening.state = awaiting_ready;
+    store.insert_channel_actor_state(still_opening.clone());
+    assert_ne!(opening.id, still_opening.id);
+
+    let mut ready = opening.clone();
+    ready.state = InternalChannelState::ChannelReady;
+    let backend = ChannelRpcServerImpl {
+        backend: BackendResolver::new(
+            None,
+            ReadyAfterIndexRead {
+                store: store.clone(),
+                ready,
+            },
+            None,
+        ),
+    }
+    .public_handler();
+
+    let listed: Vec<_> = backend
+        .list_channels(ListChannelsParams {
+            pubkey: None,
+            include_closed: None,
+            only_pending: Some(true),
+        })
+        .await
+        .unwrap()
+        .channels
+        .into_iter()
+        .map(|channel| (channel.channel_id, channel.state))
+        .collect();
+
+    assert_eq!(
+        store.get_channel_actor_state(&opening.id).unwrap().state,
+        InternalChannelState::ChannelReady
+    );
+    assert_eq!(
+        listed,
+        vec![(still_opening.id.into(), awaiting_ready.into())],
+        "only the channel that is still opening is pending"
+    );
 }

@@ -43,6 +43,7 @@ interface AcceptChannelResult {
 interface ListChannelsParams {
     pubkey?: Pubkey;
     include_closed?: boolean;
+    only_pending?: boolean;
 }
 
 interface ChannelState {
@@ -65,6 +66,7 @@ interface Channel {
     enabled: boolean;
     tlc_expiry_delta: HexString;
     tlc_fee_proportional_millionths: HexString;
+    commitment_delay_epoch?: HexString | null;
     shutdown_transaction_hash?: HexString;
 }
 

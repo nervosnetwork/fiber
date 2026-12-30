@@ -112,6 +112,13 @@ pub fn set_mocked_time(time: u64) {
     });
 }
 
+#[cfg(test)]
+pub fn clear_mocked_time() {
+    MOCKED_TIME.with(|t| {
+        *t.borrow_mut() = None;
+    });
+}
+
 pub fn gen_rand_sha256_hash() -> Hash256 {
     let mut rng = rand::rng();
     let mut result = [0u8; 32];

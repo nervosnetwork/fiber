@@ -221,6 +221,18 @@ impl<'a> ChannelStates<'a> {
         self.insert_with(state, false, credit_update)
     }
 
+    /// Persist a channel state after finalizing `funding_tx` witnesses on an established
+    /// pre-broadcast JIT channel, refreshing both the mutable and immutable records atomically.
+    pub(super) fn update_funding_tx(&self, state: ChannelActorState) {
+        #[cfg(debug_assertions)]
+        if state.state.is_established() {
+            super::store_impl::debug_assert_only_funding_tx_witnesses_changed(
+                self.store, &state.id, &state,
+            );
+        }
+        self.insert_with(state, true, None)
+    }
+
     /// Test-only write that always refreshes the fixed record, in the same batch as the mutable
     /// one, so a fixture may inject a fixed field of an established channel.
     #[cfg(any(test, feature = "sample", feature = "bench"))]

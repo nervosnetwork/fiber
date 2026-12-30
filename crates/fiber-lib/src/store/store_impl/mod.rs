@@ -555,6 +555,34 @@ fn debug_assert_immutable_unchanged(store: &Store, id: &Hash256, immutable: &Cha
     );
 }
 
+/// Catch any immutable field other than `funding_tx` witnesses changing when persisting
+/// finalized funding signatures on an established channel.
+#[cfg(debug_assertions)]
+pub(super) fn debug_assert_only_funding_tx_witnesses_changed(
+    store: &Store,
+    id: &Hash256,
+    state: &ChannelActorState,
+) {
+    let Some(stored) = store.get(channel_immutable_key(id)) else {
+        panic!("channel {id}: established state has no immutable record");
+    };
+    let stored: ChannelImmutableData = bincode::deserialize(&stored)
+        .unwrap_or_else(|e| panic!("stored immutable record of channel {id} is invalid: {e}"));
+    let (immutable, _) = state.core.clone().into_parts();
+    let differing = stored.differing_fields(&immutable);
+    debug_assert!(
+        differing.iter().all(|field| *field == "funding_tx"),
+        "channel {id}: non-funding_tx immutable fields changed during funding_tx update: {differing:?}"
+    );
+    if let (Some(old_tx), Some(new_tx)) = (&stored.funding_tx, &immutable.funding_tx) {
+        debug_assert_eq!(
+            old_tx.calc_tx_hash(),
+            new_tx.calc_tx_hash(),
+            "channel {id}: funding_tx raw transaction hash changed during witness update"
+        );
+    }
+}
+
 /// Exact decode of one stored record, reporting trailing bytes.
 fn check_exact<T: serde::de::DeserializeOwned>(
     value: &[u8],
@@ -1765,6 +1793,10 @@ impl ChannelActorStateStore for Store {
         self.channel_states().insert(state)
     }
 
+    fn update_channel_funding_tx(&self, state: ChannelActorState) {
+        self.channel_states().update_funding_tx(state)
+    }
+
     fn insert_channel_actor_state_with_jit_credit(
         &self,
         state: ChannelActorState,
@@ -2180,6 +2212,40 @@ impl InvoiceStore for Store {
     fn get_invoice(&self, id: &Hash256) -> Option<CkbInvoice> {
         let key = [&[CKB_INVOICE_PREFIX], id.as_ref()].concat();
         self.get(key).map(|v| deserialize_from(&v, "CkbInvoice"))
+    }
+
+    fn get_invoices_with_limit(
+        &self,
+        limit: usize,
+        after: Option<Hash256>,
+    ) -> Result<Vec<(CkbInvoice, CkbInvoiceStatus)>, InvoiceError> {
+        let prefix = [CKB_INVOICE_PREFIX];
+        let iter = match after {
+            Some(hash) => self.prefix_iterator_from(prefix, [&prefix[..], hash.as_ref()].concat()),
+            None => self.prefix_iterator(prefix),
+        };
+        let invoices: Vec<CkbInvoice> = iter
+            .take(limit)
+            .map(|(_, value)| deserialize_from(&value, "CkbInvoice"))
+            .collect();
+        let keys: Vec<_> = invoices
+            .iter()
+            .map(|invoice| {
+                [
+                    &[CKB_INVOICE_STATUS_PREFIX],
+                    invoice.payment_hash().as_ref(),
+                ]
+                .concat()
+            })
+            .collect();
+        invoices
+            .into_iter()
+            .zip(self.multi_get(&keys))
+            .map(|(invoice, status)| {
+                let status = status.ok_or(InvoiceError::InvoiceNotFound)?;
+                Ok((invoice, deserialize_from(&status, "CkbInvoiceStatus")))
+            })
+            .collect()
     }
 
     fn insert_invoice(

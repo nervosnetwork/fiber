@@ -1535,6 +1535,556 @@ fn record_payment_fail_with_index_does_not_panic_on_single_node_route() {
     assert!(!need_retry);
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_history_amount_zero_failure_recovers_over_time() {
+    use crate::fiber::history::DEFAULT_BIMODAL_DECAY_TIME;
+
+    struct ClearMockedTime;
+    impl Drop for ClearMockedTime {
+        fn drop(&mut self) {
+            crate::clear_mocked_time();
+        }
+    }
+    let _clear_mocked_time = ClearMockedTime;
+
+    let mock = MockHistory::new();
+    let mut history = mock.history;
+    let from = gen_rand_fiber_public_key();
+    let target = gen_rand_fiber_public_key();
+    let channel_outpoint = gen_rand_channel_outpoint();
+    let (direction, _) = output_direction(from, target);
+
+    let t0 = 1_700_000_000_000_u64;
+    crate::set_mocked_time(t0);
+    history.apply_pair_result(channel_outpoint.clone(), direction, 0, false, t0);
+
+    // Immediately after an amount-0 failure, probability is 0.0 so retries avoid this hop.
+    assert_eq!(
+        history.eval_probability(from, target, &channel_outpoint, 1_000_000, u128::MAX),
+        0.0
+    );
+
+    // Throughout min_fail_relax_interval (60s), probability stays 0.0 so the hop cannot be
+    // selected before apply_pair_result will accept a subsequent nonzero failure.
+    for elapsed in [10_000_u64, 30_000, 59_999] {
+        crate::set_mocked_time(t0 + elapsed);
+        assert_eq!(
+            history.eval_probability(from, target, &channel_outpoint, 1_000_000, u128::MAX),
+            0.0
+        );
+    }
+
+    // After 1 minute, probability exceeds DEFAULT_MIN_PROBABILITY (0.01) regardless of payment
+    // amount or asset decimals (0.01 CKB, 1 CKB, 18-decimal UDT) and capacity (known or u128::MAX).
+    crate::set_mocked_time(t0 + 60_000);
+    let prob_small =
+        history.eval_probability(from, target, &channel_outpoint, 1_000_000, u128::MAX);
+    let prob_ckb =
+        history.eval_probability(from, target, &channel_outpoint, 100_000_000, 1_000_000_000);
+    let prob_udt = history.eval_probability(
+        from,
+        target,
+        &channel_outpoint,
+        1_000_000_000_000_000_000,
+        u128::MAX,
+    );
+    assert!(prob_small > 0.01 && prob_small < 0.1);
+    assert!((prob_small - prob_ckb).abs() < 1e-12);
+    assert!((prob_small - prob_udt).abs() < 1e-12);
+
+    // Boundary checks still hold for invalid amounts/capacities.
+    assert_eq!(
+        history.eval_probability(from, target, &channel_outpoint, 0, 1_000_000_000),
+        0.0
+    );
+    assert_eq!(
+        history.eval_probability(from, target, &channel_outpoint, 1_000_000, 0),
+        0.0
+    );
+    assert_eq!(
+        history.eval_probability(from, target, &channel_outpoint, 2_000, 1_000),
+        0.0
+    );
+
+    // After one decay constant (30 min), probability recovers to ~1 - 1/e (~0.632).
+    crate::set_mocked_time(t0 + DEFAULT_BIMODAL_DECAY_TIME);
+    let prob_30m = history.eval_probability(from, target, &channel_outpoint, 1_000_000, u128::MAX);
+    assert!(prob_30m > 0.6 && prob_30m < 0.65);
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_direct_channel_final_amount_and_expiry_errors_do_not_penalize_channel() {
+    for error_code in [
+        TlcErrorCode::FinalIncorrectTlcAmount,
+        TlcErrorCode::FinalIncorrectExpiryDelta,
+    ] {
+        let mock = MockHistory::new();
+        let mut history = mock.history;
+        let node_a = gen_rand_fiber_public_key();
+        let node_b = gen_rand_fiber_public_key();
+        let channel_ab = gen_rand_channel_outpoint();
+        let route = vec![
+            SessionRouteNode {
+                pubkey: node_a,
+                amount: 50_000_000,
+                channel_outpoint: channel_ab.clone(),
+            },
+            SessionRouteNode {
+                pubkey: node_b,
+                amount: 50_000_000,
+                channel_outpoint: OutPoint::default(),
+            },
+        ];
+
+        let mut result = InternalResult::default();
+        let need_retry = result.record_payment_fail_at_hop(&route, 1, TlcErr::new(error_code));
+
+        assert!(!need_retry);
+        assert!(result.fail_node.is_none());
+        assert!(result.pairs.is_empty());
+
+        history.apply_internal_result(result);
+        assert_eq!(
+            history.eval_probability(node_a, node_b, &channel_ab, 10_000_000, 34_300_000_000),
+            1.0
+        );
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_direct_channel_other_final_hop_errors_do_not_fail_node() {
+    let node_a = gen_rand_fiber_public_key();
+    let node_b = gen_rand_fiber_public_key();
+    let channel_ab = gen_rand_channel_outpoint();
+    let (forward_dir, _) = output_direction(node_a, node_b);
+    let route = vec![
+        SessionRouteNode {
+            pubkey: node_a,
+            amount: 50_000_000,
+            channel_outpoint: channel_ab.clone(),
+        },
+        SessionRouteNode {
+            pubkey: node_b,
+            amount: 50_000_000,
+            channel_outpoint: OutPoint::default(),
+        },
+    ];
+
+    for error_code in [
+        TlcErrorCode::TemporaryNodeFailure,
+        TlcErrorCode::AmountBelowMinimum,
+        TlcErrorCode::InvalidOnionVersion,
+        TlcErrorCode::InvalidOnionHmac,
+        TlcErrorCode::InvalidOnionKey,
+        TlcErrorCode::InvalidOnionPayload,
+        TlcErrorCode::InvalidOnionError,
+        TlcErrorCode::IncorrectTlcDirection,
+        TlcErrorCode::UnknownNextPeer,
+        TlcErrorCode::FeeInsufficient,
+        TlcErrorCode::IncorrectTlcExpiry,
+    ] {
+        let mut result = InternalResult::default();
+        let need_retry = result.record_payment_fail_at_hop(&route, 1, TlcErr::new(error_code));
+
+        assert!(!need_retry, "unexpected retry for {error_code:?}");
+        assert!(
+            result.fail_node.is_none(),
+            "unexpected fail_node for {error_code:?}"
+        );
+        assert!(
+            result.pairs.is_empty(),
+            "unexpected pair penalty for {error_code:?}"
+        );
+    }
+
+    // TemporaryChannelFailure on a direct channel records only the refused amount, not 0.
+    let mock = MockHistory::new();
+    let mut history = mock.history;
+    let mut result = InternalResult::default();
+    let need_retry = result.record_payment_fail_at_hop(
+        &route,
+        1,
+        TlcErr::new(TlcErrorCode::TemporaryChannelFailure),
+    );
+    assert!(need_retry);
+    assert!(result.fail_node.is_none());
+    assert_eq!(result.pairs.len(), 1);
+    let pair = result
+        .pairs
+        .get(&(channel_ab.clone(), forward_dir))
+        .unwrap();
+    assert!(!pair.success);
+    assert_eq!(pair.amount, 50_000_000);
+    history.apply_internal_result(result);
+    assert!(
+        history.eval_probability(node_a, node_b, &channel_ab, 10_000_000, 34_300_000_000) > 0.0
+    );
+
+    // PermanentChannelFailure / ChannelDisabled penalize only the direct channel, not the peer node.
+    for error_code in [
+        TlcErrorCode::PermanentChannelFailure,
+        TlcErrorCode::ChannelDisabled,
+    ] {
+        let mut result = InternalResult::default();
+        let need_retry = result.record_payment_fail_at_hop(&route, 1, TlcErr::new(error_code));
+        assert!(need_retry);
+        assert!(result.fail_node.is_none());
+        assert!(result.pairs.iter().any(|((outpoint, _), pair)| {
+            outpoint == &channel_ab && !pair.success && pair.amount == 0
+        }));
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_history_success_clears_amount_zero_failure() {
+    struct ClearMockedTime;
+    impl Drop for ClearMockedTime {
+        fn drop(&mut self) {
+            crate::clear_mocked_time();
+        }
+    }
+    let _clear_mocked_time = ClearMockedTime;
+
+    let mock = MockHistory::new();
+    let mut history = mock.history;
+    let from = gen_rand_fiber_public_key();
+    let target = gen_rand_fiber_public_key();
+    let channel_outpoint = gen_rand_channel_outpoint();
+    let (direction, _) = output_direction(from, target);
+
+    let t0 = 1_700_000_000_000_u64;
+    crate::set_mocked_time(t0);
+    history.apply_pair_result(channel_outpoint.clone(), direction, 0, false, t0);
+
+    // A later small success proves the channel is reachable again and clears fail_time instead
+    // of turning the amount-0 failure into a bogus liquidity ceiling at amount + 1.
+    crate::set_mocked_time(t0 + 60_000);
+    history.apply_pair_result(
+        channel_outpoint.clone(),
+        direction,
+        1_000_000,
+        true,
+        t0 + 60_000,
+    );
+    assert_eq!(
+        history.get_result(&channel_outpoint, direction),
+        Some(&TimedResult {
+            fail_time: 0,
+            fail_amount: 0,
+            success_time: t0 + 60_000,
+            success_amount: 1_000_000,
+        })
+    );
+
+    // Sending a larger amount immediately afterwards must not be blocked at 0.0.
+    let prob_larger =
+        history.eval_probability(from, target, &channel_outpoint, 100_000_000, u128::MAX);
+    assert!(prob_larger > 0.5);
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_history_nonzero_failure_recorded_after_amount_zero_cooldown() {
+    struct ClearMockedTime;
+    impl Drop for ClearMockedTime {
+        fn drop(&mut self) {
+            crate::clear_mocked_time();
+        }
+    }
+    let _clear_mocked_time = ClearMockedTime;
+
+    let mock = MockHistory::new();
+    let mut history = mock.history;
+    let from = gen_rand_fiber_public_key();
+    let target = gen_rand_fiber_public_key();
+    let channel_outpoint = gen_rand_channel_outpoint();
+    let (direction, _) = output_direction(from, target);
+
+    let t0 = 1_700_000_000_000_u64;
+    crate::set_mocked_time(t0);
+    history.apply_pair_result(channel_outpoint.clone(), direction, 0, false, t0);
+
+    // Once min_fail_relax_interval (60s) has elapsed, the hop becomes eligible for probing again.
+    let t1 = t0 + 60_000;
+    crate::set_mocked_time(t1);
+    assert!(history.eval_probability(from, target, &channel_outpoint, 1_000_000, u128::MAX) > 0.01);
+
+    // If that probe hits a nonzero-amount failure (e.g. TemporaryChannelFailure), apply_pair_result
+    // must record it rather than dropping it, and probability for that amount must drop back to 0.0.
+    history.apply_pair_result(channel_outpoint.clone(), direction, 1_000_000, false, t1);
+    assert_eq!(
+        history.get_result(&channel_outpoint, direction),
+        Some(&TimedResult {
+            fail_time: t1,
+            fail_amount: 1_000_000,
+            success_time: 0,
+            success_amount: 0,
+        })
+    );
+    assert_eq!(
+        history.eval_probability(from, target, &channel_outpoint, 1_000_000, u128::MAX),
+        0.0
+    );
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_multihop_final_hop_errors_do_not_fail_target_node() {
+    let node_a = gen_rand_fiber_public_key();
+    let node_b = gen_rand_fiber_public_key();
+    let node_c = gen_rand_fiber_public_key();
+    let channel_ab = gen_rand_channel_outpoint();
+    let channel_bc = gen_rand_channel_outpoint();
+    let (bc_forward, _) = output_direction(node_b, node_c);
+    let route = vec![
+        SessionRouteNode {
+            pubkey: node_a,
+            amount: 1000,
+            channel_outpoint: channel_ab.clone(),
+        },
+        SessionRouteNode {
+            pubkey: node_b,
+            amount: 900,
+            channel_outpoint: channel_bc.clone(),
+        },
+        SessionRouteNode {
+            pubkey: node_c,
+            amount: 800,
+            channel_outpoint: OutPoint::default(),
+        },
+    ];
+
+    let mut temp_node_result = InternalResult::default();
+    let need_retry = temp_node_result.record_payment_fail_at_hop(
+        &route,
+        2,
+        TlcErr::new(TlcErrorCode::TemporaryNodeFailure),
+    );
+    assert!(!need_retry);
+    assert!(temp_node_result.fail_node.is_none());
+    assert!(temp_node_result.pairs.is_empty());
+
+    for error_code in [
+        TlcErrorCode::TemporaryChannelFailure,
+        TlcErrorCode::AmountBelowMinimum,
+    ] {
+        let mut result = InternalResult::default();
+        let need_retry = result.record_payment_fail_at_hop(&route, 2, TlcErr::new(error_code));
+        assert!(need_retry);
+        assert!(result.fail_node.is_none());
+        let bc_pair = result.pairs.get(&(channel_bc.clone(), bc_forward)).unwrap();
+        assert!(!bc_pair.success);
+        assert_eq!(bc_pair.amount, 800);
+        assert!(result.pairs.iter().any(|((outpoint, _), pair)| {
+            outpoint == &channel_ab && pair.success && pair.amount == 1000
+        }));
+    }
+
+    for error_code in [
+        TlcErrorCode::PermanentChannelFailure,
+        TlcErrorCode::ChannelDisabled,
+        TlcErrorCode::InvalidOnionPayload,
+        TlcErrorCode::InvalidOnionError,
+    ] {
+        let mut result = InternalResult::default();
+        let need_retry = result.record_payment_fail_at_hop(&route, 2, TlcErr::new(error_code));
+        assert!(need_retry);
+        assert!(result.fail_node.is_none());
+        assert!(result.pairs.iter().any(|((outpoint, _), pair)| {
+            outpoint == &channel_bc && !pair.success && pair.amount == 0
+        }));
+        assert!(result.pairs.iter().any(|((outpoint, _), pair)| {
+            outpoint == &channel_ab && pair.success && pair.amount == 1000
+        }));
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_direct_temporary_channel_failure_blocks_at_refused_amount_only() {
+    let mock = MockHistory::new();
+    let mut history = mock.history;
+    let node_a = gen_rand_fiber_public_key();
+    let node_b = gen_rand_fiber_public_key();
+    let channel_ab1 = gen_rand_channel_outpoint();
+    let channel_ab2 = gen_rand_channel_outpoint();
+    let (forward_dir, _) = output_direction(node_a, node_b);
+    let now = now_timestamp_as_millis_u64();
+
+    // Pre-seed a sibling direct channel so a buggy fail_node call would visibly penalize it.
+    history.apply_pair_result(channel_ab2.clone(), forward_dir, 10_000_000, true, now);
+    let before_ab2_entry = history.get_result(&channel_ab2, forward_dir).cloned();
+    let before_ab2_prob =
+        history.eval_probability(node_a, node_b, &channel_ab2, 50_000_000, 34_300_000_000);
+
+    let route = vec![
+        SessionRouteNode {
+            pubkey: node_a,
+            amount: 50_000_000,
+            channel_outpoint: channel_ab1.clone(),
+        },
+        SessionRouteNode {
+            pubkey: node_b,
+            amount: 50_000_000,
+            channel_outpoint: OutPoint::default(),
+        },
+    ];
+
+    let mut result = InternalResult::default();
+    let need_retry = result.record_payment_fail_at_hop(
+        &route,
+        1,
+        TlcErr::new(TlcErrorCode::TemporaryChannelFailure),
+    );
+    assert!(need_retry);
+    assert!(result.fail_node.is_none());
+    history.apply_internal_result(result);
+
+    // Refused amount and larger amounts on AB1 are blocked, while smaller amounts stay routable.
+    assert_eq!(
+        history.eval_probability(node_a, node_b, &channel_ab1, 50_000_000, 34_300_000_000),
+        0.0
+    );
+    assert_eq!(
+        history.eval_probability(node_a, node_b, &channel_ab1, 60_000_000, 34_300_000_000),
+        0.0
+    );
+    assert!(
+        history.eval_probability(node_a, node_b, &channel_ab1, 10_000_000, 34_300_000_000) > 0.0
+    );
+
+    // Pre-seeded sibling direct channel AB2 remains untouched.
+    assert_eq!(
+        history.get_result(&channel_ab2, forward_dir),
+        before_ab2_entry.as_ref()
+    );
+    assert_eq!(
+        history
+            .get_result(&channel_ab2, forward_dir)
+            .unwrap()
+            .fail_time,
+        0
+    );
+    assert_eq!(
+        history.eval_probability(node_a, node_b, &channel_ab2, 50_000_000, 34_300_000_000),
+        before_ab2_prob
+    );
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_multihop_final_hop_errors_preserve_seeded_sibling_channel() {
+    let node_a = gen_rand_fiber_public_key();
+    let node_b = gen_rand_fiber_public_key();
+    let node_c = gen_rand_fiber_public_key();
+    let channel_ab = gen_rand_channel_outpoint();
+    let channel_bc1 = gen_rand_channel_outpoint();
+    let channel_bc2 = gen_rand_channel_outpoint();
+    let (bc_forward, _) = output_direction(node_b, node_c);
+    let route = vec![
+        SessionRouteNode {
+            pubkey: node_a,
+            amount: 1_000,
+            channel_outpoint: channel_ab.clone(),
+        },
+        SessionRouteNode {
+            pubkey: node_b,
+            amount: 900,
+            channel_outpoint: channel_bc1.clone(),
+        },
+        SessionRouteNode {
+            pubkey: node_c,
+            amount: 800,
+            channel_outpoint: OutPoint::default(),
+        },
+    ];
+
+    let cases = [
+        (TlcErrorCode::FinalIncorrectTlcAmount, true, false),
+        (TlcErrorCode::FinalIncorrectExpiryDelta, true, false),
+        (TlcErrorCode::PermanentChannelFailure, true, false),
+        (TlcErrorCode::ChannelDisabled, true, false),
+        (TlcErrorCode::InvalidOnionPayload, true, false),
+        (TlcErrorCode::InvalidOnionError, true, false),
+        (TlcErrorCode::TemporaryChannelFailure, true, true),
+        (TlcErrorCode::AmountBelowMinimum, true, true),
+        (TlcErrorCode::TemporaryNodeFailure, false, false),
+    ];
+
+    for (error_code, blocks_refused, allows_smaller) in cases {
+        let mock = MockHistory::new();
+        let mut history = mock.history;
+        let now = now_timestamp_as_millis_u64();
+
+        // Pre-seed sibling final-hop channel BC2 so fail_node(C) would mark it failed.
+        history.apply_pair_result(channel_bc2.clone(), bc_forward, 100, true, now);
+        let before_bc2_entry = history.get_result(&channel_bc2, bc_forward).cloned();
+        let before_bc2_prob = history.eval_probability(node_b, node_c, &channel_bc2, 800, 10_000);
+
+        let mut result = InternalResult::default();
+        result.record_payment_fail_at_hop(&route, 2, TlcErr::new(error_code));
+        assert!(
+            result.fail_node.is_none(),
+            "unexpected fail_node for {error_code:?}"
+        );
+        history.apply_internal_result(result);
+
+        // Seeded sibling channel BC2 and upstream channel AB must remain unpenalized.
+        assert_eq!(
+            history.get_result(&channel_bc2, bc_forward),
+            before_bc2_entry.as_ref(),
+            "sibling BC2 entry changed for {error_code:?}"
+        );
+        assert_eq!(
+            history
+                .get_result(&channel_bc2, bc_forward)
+                .unwrap()
+                .fail_time,
+            0,
+            "sibling BC2 penalized for {error_code:?}"
+        );
+        assert_eq!(
+            history.eval_probability(node_b, node_c, &channel_bc2, 800, 10_000),
+            before_bc2_prob,
+            "sibling BC2 probability changed for {error_code:?}"
+        );
+        assert_eq!(
+            history.eval_probability(node_a, node_b, &channel_ab, 1_000, 10_000),
+            1.0,
+            "upstream AB penalized for {error_code:?}"
+        );
+
+        let bc1_refused_prob = history.eval_probability(node_b, node_c, &channel_bc1, 800, 10_000);
+        let bc1_smaller_prob = history.eval_probability(node_b, node_c, &channel_bc1, 400, 10_000);
+        if blocks_refused {
+            assert_eq!(
+                bc1_refused_prob, 0.0,
+                "BC1 refused amount should be blocked for {error_code:?}"
+            );
+            if allows_smaller {
+                assert!(
+                    bc1_smaller_prob > 0.0,
+                    "BC1 smaller amount should stay routable for {error_code:?}"
+                );
+            } else {
+                assert_eq!(
+                    bc1_smaller_prob, 0.0,
+                    "BC1 should be fully penalized for {error_code:?}"
+                );
+            }
+        } else {
+            assert_eq!(
+                bc1_refused_prob, 1.0,
+                "BC1 should remain unpenalized for {error_code:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn intermediate_hop_spoofing_trampoline_failed_is_penalized() {
     let node_a = gen_rand_fiber_public_key();

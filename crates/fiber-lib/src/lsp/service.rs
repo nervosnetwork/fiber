@@ -31,6 +31,17 @@ use super::{
     TenantRuntimeStatus, TenantSupervisor,
 };
 
+const INITIAL_DELIVERY_RETRY_DELAY_MS: u64 = 1_000;
+const MAX_DELIVERY_RETRY_DELAY_MS: u64 = 60_000;
+
+/// Compute capped exponential backoff for deferred hosted payment delivery retries.
+pub(super) fn delivery_retry_delay_ms(retry_count: u32) -> u64 {
+    let shift = retry_count.min(6);
+    INITIAL_DELIVERY_RETRY_DELAY_MS
+        .saturating_mul(1u64 << shift)
+        .min(MAX_DELIVERY_RETRY_DELAY_MS)
+}
+
 /// Runtime dependencies of the LSP service container.
 pub struct LspServiceArgs {
     pub config: LspConfig,
@@ -138,10 +149,11 @@ pub enum LspServiceMessage {
         tenant_id: TenantId,
         payment_hash: Hash256,
     },
-    GetPaymentDelivery(
-        Hash256,
-        RpcReplyPort<Result<Option<LspPaymentDelivery>, String>>,
-    ),
+    GetPaymentDelivery {
+        payment_hash: Hash256,
+        tenant_id: Option<TenantId>,
+        reply: RpcReplyPort<Result<Option<LspPaymentDelivery>, String>>,
+    },
     AcceptTrampolineDelivery(
         TrampolineForwardingRequest,
         RpcReplyPort<Result<DeliveryDecision, String>>,
@@ -193,6 +205,8 @@ pub struct LspServiceState {
     // Deduplicates pending delivery retry timers so overlapping failure paths
     // (e.g., temporary dispatch failure and PaymentOutcomeReady) arm only one timer.
     scheduled_delivery_retries: HashMap<LspPaymentDeliveryKey, AbortHandle>,
+    // Tracks consecutive retry scheduling counts per delivery for capped exponential backoff.
+    delivery_retry_attempts: HashMap<LspPaymentDeliveryKey, u32>,
     // Cached per-tenant effective pending unwatched channel counts (persisted openings
     // unioned with in-flight reservations), keeping global quota checks O(1) across tenants.
     #[cfg(feature = "watchtower")]
@@ -249,6 +263,38 @@ impl LspServiceState {
             .namespaced(NodeNamespace::hosted_tenant(delivery.tenant_id.as_str()))
             .get_invoice_status(&delivery.payment_hash)
             == Some(CkbInvoiceStatus::Cancelled)
+    }
+
+    async fn ensure_tenant(
+        &mut self,
+        record: &crate::lsp::HostedTenantRecord,
+    ) -> Result<(), String> {
+        let delivery_manager = &self.delivery_manager;
+        // Lazily load pending deliveries at most once per eviction pass instead of rescanning
+        // every pending delivery for each candidate tenant.
+        let pending_tenants: std::sync::OnceLock<Result<HashSet<TenantId>, ()>> =
+            std::sync::OnceLock::new();
+        let outcome = self
+            .supervisor
+            .ensure_evicting_idle(record, |tenant_id| {
+                let pending = pending_tenants.get_or_init(|| {
+                    delivery_manager
+                        .list_pending()
+                        .map(|deliveries| deliveries.into_iter().map(|d| d.tenant_id).collect())
+                        .map_err(|_| ())
+                });
+                match pending {
+                    Ok(tenants) => !tenants.contains(tenant_id),
+                    Err(()) => false,
+                }
+            })
+            .await;
+        for evicted_id in outcome.evicted {
+            self.ready_tenants.remove(&evicted_id);
+            #[cfg(feature = "watchtower")]
+            self.refresh_tenant_pending_unwatched_by_id(&evicted_id);
+        }
+        outcome.result
     }
 
     fn tenant_status(&self, record: crate::lsp::HostedTenantRecord) -> HostedTenantStatus {
@@ -612,6 +658,11 @@ impl LspServiceState {
         }
     }
 
+    fn clear_delivery_retry_state(&mut self, key: &LspPaymentDeliveryKey) {
+        self.cancel_scheduled_delivery_retry(key);
+        self.delivery_retry_attempts.remove(key);
+    }
+
     fn schedule_delivery_retry(
         &mut self,
         myself: &ActorRef<LspServiceMessage>,
@@ -620,11 +671,14 @@ impl LspServiceState {
     ) {
         let remaining = deadline.saturating_sub(crate::now_timestamp_as_millis_u64());
         if remaining == 0 {
-            self.cancel_scheduled_delivery_retry(&key);
+            self.clear_delivery_retry_state(&key);
             let _ = myself.send_message(LspServiceMessage::ExpireDelivery(key));
         } else if let Entry::Vacant(entry) = self.scheduled_delivery_retries.entry(key) {
+            let retry_count = self.delivery_retry_attempts.entry(key).or_insert(0);
+            let delay_ms = delivery_retry_delay_ms(*retry_count);
+            *retry_count = retry_count.saturating_add(1);
             let handle = myself
-                .send_after(Duration::from_millis(remaining.min(1_000)), move || {
+                .send_after(Duration::from_millis(remaining.min(delay_ms)), move || {
                     LspServiceMessage::ResumeDelivery(key)
                 });
             entry.insert(handle.abort_handle());
@@ -721,7 +775,7 @@ impl LspServiceState {
             delivery_status,
             crate::now_timestamp_as_millis_u64(),
         )?;
-        self.cancel_scheduled_delivery_retry(key);
+        self.clear_delivery_retry_state(key);
         self.cancel_reconciliation_retry(key);
         Ok(())
     }
@@ -794,6 +848,7 @@ impl Actor for LspService {
             token_epochs,
             reconciling_deliveries: HashMap::new(),
             scheduled_delivery_retries: HashMap::new(),
+            delivery_retry_attempts: HashMap::new(),
             #[cfg(feature = "watchtower")]
             pending_unwatched_by_tenant: HashMap::new(),
             #[cfg(feature = "watchtower")]
@@ -948,8 +1003,7 @@ impl Actor for LspService {
             LspServiceMessage::EnsureTenant(tenant_id, reply) => {
                 let result = match state.registry.get(&tenant_id) {
                     Ok(Some(record)) => state
-                        .supervisor
-                        .ensure(&record)
+                        .ensure_tenant(&record)
                         .await
                         .map(|()| state.tenant_status(record)),
                     Ok(None) => Err(format!("tenant {tenant_id} is not registered")),
@@ -987,8 +1041,7 @@ impl Actor for LspService {
             LspServiceMessage::GetTenantRpcContext(tenant_id, reply) => {
                 let result = match state.registry.get(&tenant_id) {
                     Ok(Some(record)) => state
-                        .supervisor
-                        .ensure(&record)
+                        .ensure_tenant(&record)
                         .await
                         .and_then(|()| state.supervisor.rpc_context(&tenant_id)),
                     Ok(None) => Err(format!("tenant {tenant_id} is not registered")),
@@ -1038,18 +1091,35 @@ impl Actor for LspService {
             } => {
                 // The tenant RPC has persisted the cancellation. Wake only its active
                 // delivery; ResumeDelivery fails the upstream TLC if it is still buffered.
-                if let Some(delivery) = state
-                    .delivery_manager
-                    .get_active_by_payment_hash(&payment_hash)?
-                {
-                    if delivery.tenant_id == tenant_id {
+                if let Some(tenant) = state.registry.get(&tenant_id)? {
+                    if let Some(delivery) = state
+                        .delivery_manager
+                        .get_active_by_tenant_and_payment_hash(
+                            &tenant.tenant_pubkey,
+                            &payment_hash,
+                        )?
+                    {
                         let _ =
                             myself.send_message(LspServiceMessage::ResumeDelivery(delivery.key()));
                     }
                 }
             }
-            LspServiceMessage::GetPaymentDelivery(payment_hash, reply) => {
-                let _ = reply.send(state.delivery_manager.get_by_payment_hash(&payment_hash));
+            LspServiceMessage::GetPaymentDelivery {
+                payment_hash,
+                tenant_id,
+                reply,
+            } => {
+                let result = match tenant_id {
+                    Some(tenant_id) => match state.registry.get(&tenant_id) {
+                        Ok(Some(tenant)) => state
+                            .delivery_manager
+                            .get_by_tenant_and_payment_hash(&tenant.tenant_pubkey, &payment_hash),
+                        Ok(None) => Ok(None),
+                        Err(error) => Err(error),
+                    },
+                    None => state.delivery_manager.get_by_payment_hash(&payment_hash),
+                };
+                let _ = reply.send(result);
             }
             LspServiceMessage::AcceptTrampolineDelivery(request, reply) => {
                 if reply.is_closed() {
@@ -1130,9 +1200,24 @@ impl Actor for LspService {
             }
             LspServiceMessage::TenantChannelOnline(tenant_pubkey, channel_id) => {
                 if let Some(tenant) = state.registry.find_by_tenant_pubkey(&tenant_pubkey)? {
+                    let tenant_store = state
+                        .store
+                        .namespaced(NodeNamespace::hosted_tenant(tenant.tenant_id.as_str()));
+                    let tenant_channel = tenant_store.get_channel_actor_state(&channel_id);
+                    let host_channel = state.watchtower_store.get_channel_actor_state(&channel_id);
+                    let is_closed = tenant_channel
+                        .as_ref()
+                        .is_some_and(|ch| matches!(ch.state, ChannelState::Closed(_)))
+                        || host_channel
+                            .as_ref()
+                            .is_some_and(|ch| matches!(ch.state, ChannelState::Closed(_)));
+                    // Restore watchtower monitoring before the `is_closed` early return so
+                    // force-closed channels in `Closed(WAITING_ONCHAIN_SETTLEMENT)` regain
+                    // protection while still staying offline (`ensure_hosted_watch_channel`
+                    // no-ops on permanently closed channels).
                     #[cfg(feature = "watchtower")]
-                    {
-                        let watch_result = super::watch::ensure_hosted_watch_channel(
+                    let watch_error = {
+                        let result = super::watch::ensure_hosted_watch_channel(
                             &state.signing_events,
                             &state.watchtower_store,
                             &tenant,
@@ -1140,32 +1225,34 @@ impl Actor for LspService {
                             &state.config.watchtower_quotas(),
                         );
                         state.refresh_tenant_pending_unwatched(&tenant);
-                        if let Err(error) = watch_result {
-                            let remove_tenant = if let Some(ready) =
-                                state.ready_tenants.get_mut(&tenant.tenant_id)
-                            {
+                        result.err()
+                    };
+                    #[cfg(not(feature = "watchtower"))]
+                    let watch_error: Option<String> = None;
+                    if is_closed || watch_error.is_some() {
+                        let remove_tenant =
+                            if let Some(ready) = state.ready_tenants.get_mut(&tenant.tenant_id) {
                                 ready.remove(&channel_id);
                                 ready.is_empty()
                             } else {
                                 false
                             };
-                            if remove_tenant {
-                                state.ready_tenants.remove(&tenant.tenant_id);
-                            }
+                        if remove_tenant {
+                            state.ready_tenants.remove(&tenant.tenant_id);
+                        }
+                        if let Some(error) = watch_error {
                             tracing::warn!(
                                 tenant_id = %tenant.tenant_id,
                                 %channel_id,
                                 %error,
                                 "Refusing to mark hosted channel online without watchtower monitoring"
                             );
-                            return Ok(());
                         }
+                        return Ok(());
                     }
-                    let tenant_store = state
-                        .store
-                        .namespaced(NodeNamespace::hosted_tenant(tenant.tenant_id.as_str()));
-                    let asset = tenant_store
-                        .get_channel_actor_state(&channel_id)
+                    let asset = tenant_channel
+                        .as_ref()
+                        .or(host_channel.as_ref())
                         .and_then(|channel| channel.funding_udt_type_script.clone());
                     let tenant =
                         match state
@@ -1183,6 +1270,31 @@ impl Actor for LspService {
                                 return Ok(());
                             }
                         };
+                    let is_shutting_down = tenant_channel
+                        .as_ref()
+                        .is_some_and(|ch| matches!(ch.state, ChannelState::ShuttingDown(_)))
+                        || host_channel
+                            .as_ref()
+                            .is_some_and(|ch| matches!(ch.state, ChannelState::ShuttingDown(_)));
+                    if is_shutting_down {
+                        let remove_tenant =
+                            if let Some(ready) = state.ready_tenants.get_mut(&tenant.tenant_id) {
+                                ready.remove(&channel_id);
+                                ready.is_empty()
+                            } else {
+                                false
+                            };
+                        if remove_tenant {
+                            state.ready_tenants.remove(&tenant.tenant_id);
+                        }
+                        return Ok(());
+                    }
+                    // Durable watchtower registration and channel binding above must still
+                    // persist if a channel just became ready, but do not mark a cold/evicted
+                    // tenant's channel online or wake deliveries from a stale online event.
+                    if !state.supervisor.is_active(&tenant.tenant_id) {
+                        return Ok(());
+                    }
                     state
                         .ready_tenants
                         .entry(tenant.tenant_id.clone())
@@ -1193,8 +1305,9 @@ impl Actor for LspService {
                             && (delivery.private_channel_id == channel_id
                                 || delivery.can_reselect_channel())
                         {
-                            let _ = myself
-                                .send_message(LspServiceMessage::ResumeDelivery(delivery.key()));
+                            let key = delivery.key();
+                            state.clear_delivery_retry_state(&key);
+                            let _ = myself.send_message(LspServiceMessage::ResumeDelivery(key));
                         }
                     }
                 }
@@ -1238,7 +1351,7 @@ impl Actor for LspService {
                                 state.schedule_delivery_retry(&myself, key, deadline);
                             }
                             Ok(PaymentOutcomeDecision::SettleUpstream) => {
-                                state.cancel_scheduled_delivery_retry(&key);
+                                state.clear_delivery_retry_state(&key);
                             }
                             Err(_) => {}
                         }
@@ -1341,7 +1454,7 @@ impl LspService {
             },
             crate::now_timestamp_as_millis_u64(),
         )?;
-        state.cancel_scheduled_delivery_retry(key);
+        state.clear_delivery_retry_state(key);
         state.cancel_reconciliation_retry(key);
         Ok(())
     }
@@ -1562,7 +1675,7 @@ impl LspService {
             state.schedule_delivery_retry(&myself, key, delivery.buffer_deadline);
             return Ok(());
         }
-        if let Err(error) = state.supervisor.ensure(&tenant).await {
+        if let Err(error) = state.ensure_tenant(&tenant).await {
             tracing::debug!(
                 "Deferred hosted delivery {} while tenant {} starts: {}",
                 payment_hash,
@@ -1648,7 +1761,7 @@ impl LspService {
             return Ok(());
         }
         if delivery.status.is_final() {
-            state.cancel_scheduled_delivery_retry(&key);
+            state.clear_delivery_retry_state(&key);
             state.cancel_reconciliation_retry(&key);
             return Ok(());
         }
@@ -1656,7 +1769,7 @@ impl LspService {
             delivery.status,
             LspPaymentDeliveryStatus::SettlingUpstream { .. }
         ) {
-            state.cancel_scheduled_delivery_retry(&key);
+            state.clear_delivery_retry_state(&key);
             state.schedule_reconciliation_retry(&myself, key);
             return Ok(());
         }
@@ -1690,7 +1803,7 @@ impl LspService {
             }
         }
         let reason = Self::EXPIRATION_REASON.to_string();
-        state.cancel_scheduled_delivery_retry(&key);
+        state.clear_delivery_retry_state(&key);
         state.cancel_reconciliation_retry(&key);
         let delivery = state.delivery_manager.transition_with_error(
             &key,

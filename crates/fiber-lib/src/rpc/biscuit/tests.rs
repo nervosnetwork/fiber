@@ -53,6 +53,7 @@ fn tenant_token_issuer_binds_identity_and_data_plane_capabilities() {
     auth.check_permission("settle_invoice", &token).unwrap();
     auth.check_permission("send_payment", &token).unwrap();
     auth.check_permission("get_invoice", &token).unwrap();
+    auth.check_permission("list_invoices", &token).unwrap();
     auth.check_permission("get_payment", &token).unwrap();
     auth.check_permission("list_payments", &token).unwrap();
     auth.check_permission("get_watchtower_signing_status", &token)

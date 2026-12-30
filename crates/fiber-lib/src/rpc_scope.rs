@@ -18,7 +18,9 @@ use jsonrpsee::types::ErrorObjectOwned;
 
 use crate::fiber::network::FiberActorRef;
 use crate::fiber_types::{Pubkey, TenantId};
-use crate::rpc::tenant::{resolve_tenant_rpc_context, HostedTenantRpcContext, LspActorHandle};
+use crate::rpc::tenant::{
+    resolve_tenant_rpc_context, HostedTenantRpcContext, LspActorHandle, TenantRuntimeLease,
+};
 use crate::store::Store;
 
 /// Wrapper for Biscuit revocation epochs so internal non-RPC structs under `src/rpc/`
@@ -60,6 +62,7 @@ pub struct ScopedBackend<S> {
     actor: Option<FiberActorRef>,
     pub(crate) store: S,
     pub(crate) tenant: Option<TenantScope>,
+    runtime_lease: Option<TenantRuntimeLease>,
     _sealed: (),
 }
 
@@ -83,6 +86,11 @@ impl<S> ScopedBackend<S> {
     /// The tenant this request runs for, if any.
     pub(crate) fn tenant(&self) -> Option<&TenantScope> {
         self.tenant.as_ref()
+    }
+
+    /// Clone the active hosted tenant runtime lease, if this scope holds one.
+    pub(crate) fn runtime_lease(&self) -> Option<TenantRuntimeLease> {
+        self.runtime_lease.clone()
     }
 }
 
@@ -129,6 +137,7 @@ impl<S: RpcBackendStore> BackendResolver<S> {
             actor: self.public_actor.clone(),
             store: self.public_store.clone(),
             tenant: None,
+            runtime_lease: None,
             _sealed: (),
         }
     }
@@ -145,6 +154,7 @@ impl<S: RpcBackendStore> BackendResolver<S> {
                     actor: self.public_actor.clone(),
                     store: self.public_store.clone(),
                     tenant: None,
+                    runtime_lease: None,
                     _sealed: (),
                 },
             },
@@ -170,6 +180,7 @@ impl<S: RpcBackendStore> BackendResolver<S> {
                     actor: self.public_actor.clone(),
                     store: self.public_store.clone(),
                     tenant: None,
+                    runtime_lease: None,
                     _sealed: (),
                 },
             },
@@ -185,6 +196,7 @@ impl<S: RpcBackendStore> BackendResolver<S> {
                 public_node_id: context.public_node_id,
                 config: context.config,
             }),
+            runtime_lease: context.runtime_lease,
             _sealed: (),
         }
     }

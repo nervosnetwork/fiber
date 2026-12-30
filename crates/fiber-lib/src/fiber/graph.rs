@@ -46,6 +46,10 @@ use thiserror::Error;
 use tracing::log::error;
 use tracing::{debug, info, trace, warn};
 const DEFAULT_MIN_PROBABILITY: f64 = 0.01;
+const PENDING_COUNT_PROBABILITY_DECAY: f64 = 0.95;
+// Cap the pending-count decay exponent so distance penalty stays finite and within u128 bounds
+// even for very high cumulative pending counts.
+const MAX_PENDING_COUNT_PENALTY_EXPONENT: i32 = 500;
 // Budget a short forwarding route for each remaining trampoline segment.
 pub(crate) const TRAMPOLINE_FORWARDING_ROUTE_DELTA_COUNT: u64 = 3;
 
@@ -300,9 +304,9 @@ impl ChannelStatElem {
     pub fn new_attempt(&mut self, send_node: SentNode, amount: u128) {
         self.pending_count += 1;
         if send_node == SentNode::Node1 {
-            self.node1_sent_amount += amount;
+            self.node1_sent_amount = self.node1_sent_amount.saturating_add(amount);
         } else {
-            self.node2_sent_amount += amount;
+            self.node2_sent_amount = self.node2_sent_amount.saturating_add(amount);
         }
     }
 
@@ -354,10 +358,11 @@ impl GraphChannelStat {
         self.base
             .as_ref()
             .map_or(0, |base| base.lock().get_channel_count(channel_outpoint))
-            + self
-                .inner
-                .get(channel_outpoint)
-                .map_or(0, |stat| stat.pending_count)
+            .saturating_add(
+                self.inner
+                    .get(channel_outpoint)
+                    .map_or(0, |stat| stat.pending_count),
+            )
     }
 
     pub fn get_channel_sent_amount(
@@ -365,17 +370,21 @@ impl GraphChannelStat {
         channel_outpoint: &OutPoint,
         sent_node: SentNode,
     ) -> u128 {
-        self.base.as_ref().map_or(0, |base| {
-            base.lock()
-                .get_channel_sent_amount(channel_outpoint, sent_node)
-        }) + self
-            .inner
-            .get(channel_outpoint)
-            .map(|stat| match sent_node {
-                SentNode::Node1 => stat.node1_sent_amount,
-                SentNode::Node2 => stat.node2_sent_amount,
+        self.base
+            .as_ref()
+            .map_or(0, |base| {
+                base.lock()
+                    .get_channel_sent_amount(channel_outpoint, sent_node)
             })
-            .unwrap_or(0)
+            .saturating_add(
+                self.inner
+                    .get(channel_outpoint)
+                    .map(|stat| match sent_node {
+                        SentNode::Node1 => stat.node1_sent_amount,
+                        SentNode::Node2 => stat.node2_sent_amount,
+                    })
+                    .unwrap_or(0),
+            )
     }
 
     pub fn add_channel(&mut self, channel_outpoint: &OutPoint, sent_node: SentNode, amount: u128) {
@@ -483,6 +492,12 @@ pub struct NetworkGraph<S> {
     hosted_lsp: Option<Pubkey>,
     // All the channels in the network.
     pub(crate) channels: HashMap<OutPoint, ChannelInfo>,
+    // Owned local channels currently known to be offline (at startup before reestablish,
+    // or after `OwnedChannelUpdateEvent::Down`). Kept separately from `channels` so
+    // `load_from_store()` reloading public gossip announcements cannot resurrect offline
+    // local channels as routable, while leaving static-graph tests with no `FiberActor`
+    // unaffected.
+    offline_owned_channels: HashSet<OutPoint>,
     // Index: node_id -> set of channel outpoints involving this node
     // This accelerates queries like get_node_inbounds/get_channels_by_peer
     node_channels: HashMap<Pubkey, HashSet<OutPoint>>,
@@ -504,7 +519,7 @@ pub struct NetworkGraph<S> {
     // The formal use of the store is defined as a GossipMessageStore, while the latter is defined
     // as a NetworkGraphStateStore.
     store: S,
-    history: PaymentHistory<S>,
+    pub(crate) history: PaymentHistory<S>,
     // Whether to process announcement of private address
     announce_private_addr: bool,
 
@@ -664,6 +679,7 @@ where
             scope,
             hosted_lsp: None,
             channels: HashMap::new(),
+            offline_owned_channels: HashSet::new(),
             node_channels: HashMap::new(),
             channel_stats: Default::default(),
             nodes: HashMap::new(),
@@ -747,9 +763,15 @@ where
     }
 
     // Process the events that are relevant for our own channels, and update the graph accordingly.
+    pub(crate) fn mark_owned_channel_offline(&mut self, channel_outpoint: OutPoint) {
+        self.offline_owned_channels.insert(channel_outpoint);
+    }
+
     pub(crate) fn process_owned_channel_update_event(&mut self, event: OwnedChannelUpdateEvent) {
         match event {
             OwnedChannelUpdateEvent::Up(channel_info) => {
+                self.offline_owned_channels
+                    .remove(&channel_info.channel_outpoint);
                 // Normally the channel_info passed here is the latest channel info,
                 // so we can just overwrite the old channel info.
                 self.history
@@ -767,6 +789,7 @@ where
                     .insert(channel_info.channel_outpoint.clone(), channel_info);
             }
             OwnedChannelUpdateEvent::Down(channel_outpoint) => {
+                self.offline_owned_channels.insert(channel_outpoint.clone());
                 // Remove from node_channels index
                 if let Some(channel) = self.channels.get(&channel_outpoint) {
                     if let Some(set) = self.node_channels.get_mut(&channel.node1()) {
@@ -1164,6 +1187,7 @@ where
         node_id: Pubkey,
     ) -> impl Iterator<Item = (Pubkey, &ChannelInfo, &ChannelUpdateInfo)> {
         self.get_channels_by_peer(node_id)
+            .filter(|channel| !self.offline_owned_channels.contains(channel.out_point()))
             .filter_map(move |channel| {
                 let (_, to, update) = channel.direction(channel.get_send_node(node_id)?);
                 Some((to, channel, update.filter(|u| u.enabled)?))
@@ -1176,6 +1200,7 @@ where
     ) -> impl Iterator<Item = (Pubkey, Pubkey, &ChannelInfo, &ChannelUpdateInfo)> {
         let mut channels: Vec<_> = self
             .get_channels_by_peer(node_id)
+            .filter(|channel| !self.offline_owned_channels.contains(channel.out_point()))
             .filter_map(|channel| {
                 let sender = match channel.get_send_node(node_id)? {
                     SentNode::Node1 => SentNode::Node2,
@@ -1337,6 +1362,7 @@ where
     pub fn reset(&mut self) {
         self.latest_cursor = Cursor::default();
         self.channels.clear();
+        self.offline_owned_channels.clear();
         self.node_channels.clear();
         self.nodes.clear();
         self.history.reset();
@@ -2635,7 +2661,7 @@ where
     // This should be called after some sanity checks on the edge, e.g. the amount to send
     // is less than the capacity and the expiry is less than the limit.
     #[allow(clippy::too_many_arguments)]
-    fn eval_and_update(
+    pub(crate) fn eval_and_update(
         &self,
         // The channel outpoint of the edge.
         channel_outpoint: &OutPoint,
@@ -2668,7 +2694,7 @@ where
         nodes_heap: &mut NodeHeap,
         channel_stats: &GraphChannelStat,
     ) {
-        let mut probability = cur_probability
+        let probability = cur_probability
             * self.history.eval_probability(
                 from,
                 target,
@@ -2676,6 +2702,11 @@ where
                 next_hop_received_amount,
                 channel_capacity,
             );
+
+        if probability < DEFAULT_MIN_PROBABILITY {
+            debug!("probability is too low: {:?}", probability);
+            return;
+        }
 
         let Some(pending_count) = channel_stats
             .get_channel_count(channel_outpoint)
@@ -2685,14 +2716,14 @@ where
             return;
         };
 
-        if pending_count > 0 {
-            probability *= (0.95f64).powi(pending_count as i32);
-        }
-
-        if probability < DEFAULT_MIN_PROBABILITY {
-            debug!("probability is too low: {:?}", probability);
-            return;
-        }
+        // Apply pending-count decay only to the routing distance so busy channels are
+        // deprioritized when alternatives exist without pruning the last available path.
+        let effective_probability = if pending_count > 0 {
+            let exponent = pending_count.min(MAX_PENDING_COUNT_PENALTY_EXPONENT as usize) as i32;
+            probability * PENDING_COUNT_PROBABILITY_DECAY.powi(exponent)
+        } else {
+            probability
+        };
 
         let agg_weight = match self.edge_weight(next_hop_received_amount, fee, tlc_expiry_delta) {
             Ok(weight) => weight,
@@ -2706,13 +2737,14 @@ where
             return;
         };
 
-        let distance = match self.calculate_distance_based_probability(probability, weight) {
-            Ok(distance) => distance,
-            Err(err) => {
-                debug!("distance overflow while evaluating path edge: {}", err);
-                return;
-            }
-        };
+        let distance =
+            match self.calculate_distance_based_probability(effective_probability, weight) {
+                Ok(distance) => distance,
+                Err(err) => {
+                    debug!("distance overflow while evaluating path edge: {}", err);
+                    return;
+                }
+            };
 
         if let Some(node) = distances.get(&from) {
             if distance >= node.distance {
@@ -3390,7 +3422,7 @@ where
         Ok(checked_add_u128(fee, time_lock_penalty, "edge weight")?)
     }
 
-    fn calculate_distance_based_probability(
+    pub(crate) fn calculate_distance_based_probability(
         &self,
         probability: f64,
         weight: u128,

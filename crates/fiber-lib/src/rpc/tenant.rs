@@ -31,6 +31,11 @@
 //! question; the tests exist so that forgetting to give a handler the inputs
 //! fails CI instead of leaking public state silently.
 
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+
 #[cfg(not(target_arch = "wasm32"))]
 use anyhow::{anyhow, bail};
 #[cfg(not(target_arch = "wasm32"))]
@@ -75,6 +80,39 @@ pub(crate) type LspActorHandle = Option<UnavailableLspActor>;
 #[derive(Clone, Debug)]
 pub enum UnavailableLspActor {}
 
+/// RAII lease tracking an in-flight RPC reference to a hosted tenant runtime.
+///
+/// Cloning increments the shared counter and dropping decrements it so the
+/// supervisor will not evict the runtime as idle while an RPC is mid-flight
+/// (e.g. awaiting watchtower admission before dispatching an actor command).
+#[derive(Debug)]
+pub(crate) struct TenantRuntimeLease {
+    active_leases: Arc<AtomicUsize>,
+}
+
+impl TenantRuntimeLease {
+    #[cfg_attr(not(feature = "lsp"), allow(dead_code))]
+    pub(crate) fn acquire(active_leases: Arc<AtomicUsize>) -> Self {
+        active_leases.fetch_add(1, Ordering::AcqRel);
+        Self { active_leases }
+    }
+}
+
+impl Clone for TenantRuntimeLease {
+    fn clone(&self) -> Self {
+        self.active_leases.fetch_add(1, Ordering::AcqRel);
+        Self {
+            active_leases: Arc::clone(&self.active_leases),
+        }
+    }
+}
+
+impl Drop for TenantRuntimeLease {
+    fn drop(&mut self) {
+        self.active_leases.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Tenant-scoped handles used by the authenticated LSP RPC facade.
 ///
 /// Lives here rather than in the LSP module so the RPC layer keeps its signature
@@ -89,6 +127,7 @@ pub struct HostedTenantRpcContext {
     pub(crate) fiber_actor: FiberActorRef,
     pub(crate) public_node_id: Pubkey,
     pub(crate) store: Store,
+    pub(crate) runtime_lease: Option<TenantRuntimeLease>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -137,6 +176,7 @@ pub(crate) const TENANT_SCOPED_METHODS: &[&str] = &[
     "get_payment",
     "get_watchtower_signing_status",
     "list_channels",
+    "list_invoices",
     "list_payments",
     "new_invoice",
     "open_channel_with_external_funding",
@@ -257,7 +297,7 @@ pub(crate) async fn resolve_tenant_rpc_context(
     Ok(None)
 }
 
-/// Resolve a query target for the ordinary `get_invoice`/`get_payment` methods.
+/// Resolve a query target for `get_invoice`, `list_invoices`, and `get_payment`.
 ///
 /// Tenant tokens default to their own namespace and may only name themselves.
 /// Operator requests without a target use the public namespace; selecting any

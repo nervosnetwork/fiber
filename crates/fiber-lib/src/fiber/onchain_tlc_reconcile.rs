@@ -3,13 +3,9 @@
 //! settlement snapshot committed by the force-closed commitment transaction before persisting
 //! a settlement proof for an exact local TLC id and full 32-byte payment hash.
 
-use crate::fiber::channel::{
-    settlement_tlc_to_witness, tlc_expiry_delay, ChannelActorState, ChannelActorStateStore,
-};
 use ckb_hash::blake2b_256;
 use ckb_sdk::util::blake160;
-use ckb_types::core::EpochNumberWithFraction;
-use ckb_types::packed::Script;
+use ckb_types::{core::EpochNumberWithFraction, packed::Script};
 use fiber_types::watchtower::settlement_data_witness;
 use fiber_types::{
     AppliedFlags, ChannelData, ChannelFeatures, ChannelState, CloseFlags, Hash256, HashAlgorithm,
@@ -19,6 +15,10 @@ use fiber_types::{
 use musig2::{secp::Point, KeyAggContext};
 use serde::{Deserialize, Serialize};
 use tracing::{error, warn};
+
+use crate::fiber::channel::{
+    settlement_tlc_to_witness, tlc_expiry_delay, ChannelActorState, ChannelActorStateStore,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrackedSettlementTlc {

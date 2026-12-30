@@ -926,6 +926,12 @@ async fn open_channel_with_underfunded_initial_tx(
                 funded: funded.clone(),
                 verify_with_real_funding_tx,
             }));
+        } else if verify_with_real_funding_tx {
+            builder = builder.mock_chain_actor_middleware(Box::new(UnderfundInitialFundingTx {
+                kind: underfunding.clone(),
+                funded: Arc::new(Mutex::new(true)),
+                verify_with_real_funding_tx: true,
+            }));
         }
         builder.build()
     })
@@ -10254,6 +10260,10 @@ async fn test_abandon_channel_with_peer_accept() {
     let res = node_a.send_abandon_channel(temp_channel_id).await;
     assert!(res.is_err());
 
+    // V2 has durably advertised its bootstrap nonce before collaboration.
+    let node_b_channel_actor_state = node_b.get_channel_actor_state_unchecked(new_channel_id);
+    assert_v2_session_durable(&node_b_channel_actor_state.unwrap());
+
     let channel_actor_state = node_a
         .get_channel_actor_state_unchecked(new_channel_id)
         .expect("channel actor state");
@@ -10263,28 +10273,149 @@ async fn test_abandon_channel_with_peer_accept() {
     assert!(res.is_ok());
 
     // make sure the channel actor is stopped
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
     node_a.expect_debug_event("ChannelActorStopped").await;
+    node_a
+        .expect_event(|event| matches!(event, NetworkServiceEvent::ChannelAbandon(id) if *id == new_channel_id))
+        .await;
 
     // make sure the channel is removed from DB
     let channel = node_a.get_channel_actor_state_unchecked(new_channel_id);
     assert!(channel.is_none());
 
-    // ----------------------------------------------------------------------------
+    // Node_b should receive TxAbort from node_a and automatically abort and clean up the channel.
+    node_b
+        .expect_event(|event| matches!(event, NetworkServiceEvent::ChannelFundingAborted(id) if *id == new_channel_id))
+        .await;
+    let channel_b = node_b.get_channel_actor_state_unchecked(new_channel_id);
+    assert!(channel_b.is_none());
+}
 
-    // Node_b can also abandon channel, node_a's CKB chain actor is stopped,
-    // so node_b will not received `TxCollaborationCommand::TxUpdate` message
-    // V2 has durably advertised its bootstrap nonce before collaboration.
-    let channel_actor_state = node_b.get_channel_actor_state_unchecked(new_channel_id);
-    assert_v2_session_durable(&channel_actor_state.unwrap());
+#[tokio::test]
+async fn test_abandon_external_funding_channel_notifies_peer() {
+    init_tracing();
 
-    let res = node_b.send_abandon_channel(new_channel_id).await;
-    eprintln!("res: {:?}", res);
-    assert!(res.is_ok());
+    let [mut node_a, mut node_b] = new_2_nodes_with_auto_accept().await;
 
-    // make sure the channel actor is stopped
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-    node_b.expect_debug_event("ChannelActorStopped").await;
+    let open_external_funding = |opener: &NetworkNode, acceptor_pubkey: Pubkey| {
+        let opener_actor = opener.network_actor.clone();
+        async move {
+            let message = |rpc_reply| {
+                NetworkActorMessage::new_command(FiberActorCommand::OpenChannelWithExternalFunding(
+                    OpenChannelWithExternalFundingCommand {
+                        external_channel_signer: None,
+                        pubkey: acceptor_pubkey,
+                        funding_amount: 100_000_000_000,
+                        public: false,
+                        shutdown_script: Script::default(),
+                        funding_lock_script: Script::default(),
+                        funding_lock_script_cell_deps: Vec::new(),
+                        funding_udt_type_script: None,
+                        commitment_fee_rate: None,
+                        commitment_delay_epoch: None,
+                        funding_fee_rate: None,
+                        tlc_expiry_delta: None,
+                        tlc_min_value: None,
+                        tlc_fee_proportional_millionths: None,
+                        max_tlc_value_in_flight: None,
+                        max_tlc_number_in_flight: None,
+                    },
+                    rpc_reply,
+                ))
+            };
+            call!(opener_actor, message)
+                .expect("opener alive")
+                .expect("open external funding channel")
+        }
+    };
+
+    // Scenario 1 (issue #1878): Opener abandons an accepted external-funding channel while both
+    // sides are in SigningCommitment before submitting the signed funding tx. Acceptor must
+    // receive TxAbort, abort funding, and clean up its channel state.
+    let open_res_1 = open_external_funding(&node_a, node_b.pubkey).await;
+    let channel_id_1 = open_res_1.channel_id;
+    wait_until_timeout(5_000, || {
+        matches!(
+            node_a
+                .get_channel_actor_state_unchecked(channel_id_1)
+                .map(|s| s.state),
+            Some(ChannelState::SigningCommitment(_))
+        ) && matches!(
+            node_b
+                .get_channel_actor_state_unchecked(channel_id_1)
+                .map(|s| s.state),
+            Some(ChannelState::SigningCommitment(_))
+        )
+    })
+    .await;
+
+    node_a
+        .send_abandon_channel(channel_id_1)
+        .await
+        .expect("opener abandon_channel succeeds");
+    node_a
+        .expect_event(
+            |event| matches!(event, NetworkServiceEvent::ChannelAbandon(id) if *id == channel_id_1),
+        )
+        .await;
+    assert!(node_a
+        .get_channel_actor_state_unchecked(channel_id_1)
+        .is_none());
+
+    node_b
+        .expect_event(|event| {
+            matches!(event, NetworkServiceEvent::ChannelFundingAborted(id) if *id == channel_id_1)
+        })
+        .await;
+    assert!(
+        node_b
+            .get_channel_actor_state_unchecked(channel_id_1)
+            .is_none(),
+        "acceptor must clean up channel state after opener abandons in SigningCommitment"
+    );
+
+    // Scenario 2: Subsequent open succeeds, and when acceptor abandons in SigningCommitment,
+    // opener also receives TxAbort and cleans up its channel state.
+    let open_res_2 = open_external_funding(&node_a, node_b.pubkey).await;
+    let channel_id_2 = open_res_2.channel_id;
+    wait_until_timeout(5_000, || {
+        matches!(
+            node_a
+                .get_channel_actor_state_unchecked(channel_id_2)
+                .map(|s| s.state),
+            Some(ChannelState::SigningCommitment(_))
+        ) && matches!(
+            node_b
+                .get_channel_actor_state_unchecked(channel_id_2)
+                .map(|s| s.state),
+            Some(ChannelState::SigningCommitment(_))
+        )
+    })
+    .await;
+
+    node_b
+        .send_abandon_channel(channel_id_2)
+        .await
+        .expect("acceptor abandon_channel succeeds");
+    node_b
+        .expect_event(
+            |event| matches!(event, NetworkServiceEvent::ChannelAbandon(id) if *id == channel_id_2),
+        )
+        .await;
+    assert!(node_b
+        .get_channel_actor_state_unchecked(channel_id_2)
+        .is_none());
+
+    node_a
+        .expect_event(|event| {
+            matches!(event, NetworkServiceEvent::ChannelFundingAborted(id) if *id == channel_id_2)
+        })
+        .await;
+    assert!(
+        node_a
+            .get_channel_actor_state_unchecked(channel_id_2)
+            .is_none(),
+        "opener must clean up channel state after acceptor abandons in SigningCommitment"
+    );
 }
 
 #[tokio::test]
@@ -12013,11 +12144,8 @@ async fn test_submit_signed_funding_tx() {
     // In a real scenario, the user signs the tx with their wallet.
     // In this mock, we just add a placeholder witness to simulate signing.
     // as_advanced_builder().build() returns TransactionView, .data() converts to packed::Transaction.
-    let signed_tx: Transaction = unsigned_tx
-        .as_advanced_builder()
-        .set_witnesses(vec![ckb_types::packed::Bytes::default()])
-        .build()
-        .data();
+    let signed_tx: Transaction =
+        mock_sign_external_funding_tx_with_witness(&unsigned_tx, [9u8; 65].pack());
 
     // Submit the signed funding tx
     let submit_message = |rpc_reply| {
@@ -12064,11 +12192,8 @@ async fn test_submit_signed_funding_tx_unblocks_acceptor_commitment_handshake() 
     let (channel_id, unsigned_tx) =
         open_external_funding_channel(&node_a, &node_b, funding_amount).await;
 
-    let signed_tx: Transaction = unsigned_tx
-        .as_advanced_builder()
-        .set_witnesses(vec![ckb_types::packed::Bytes::default()])
-        .build()
-        .data();
+    let signed_tx: Transaction =
+        mock_sign_external_funding_tx_with_witness(&unsigned_tx, [9u8; 65].pack());
 
     let submit_message = |rpc_reply| {
         NetworkActorMessage::new_command(FiberActorCommand::SubmitSignedFundingTx {
@@ -12272,11 +12397,8 @@ async fn test_submit_signed_funding_tx_duplicate() {
         open_external_funding_channel(&node_a, &node_b, funding_amount).await;
 
     // Simulate signing
-    let signed_tx: Transaction = unsigned_tx
-        .as_advanced_builder()
-        .set_witnesses(vec![ckb_types::packed::Bytes::default()])
-        .build()
-        .data();
+    let signed_tx: Transaction =
+        mock_sign_external_funding_tx_with_witness(&unsigned_tx, [9u8; 65].pack());
 
     // First submission should succeed
     let submit_message = |rpc_reply| {
@@ -12951,11 +13073,8 @@ async fn test_external_funding_signed_submission_not_aborted_by_stale_timeout() 
     let (channel_id, unsigned_tx) =
         open_external_funding_channel(&nodes[0], &nodes[1], 100_000_000_000).await;
 
-    let signed_tx: Transaction = unsigned_tx
-        .as_advanced_builder()
-        .set_witnesses(vec![ckb_types::packed::Bytes::default()])
-        .build()
-        .data();
+    let signed_tx: Transaction =
+        mock_sign_external_funding_tx_with_witness(&unsigned_tx, [9u8; 65].pack());
 
     let submit_message = |rpc_reply| {
         NetworkActorMessage::new_command(FiberActorCommand::SubmitSignedFundingTx {
@@ -13304,7 +13423,10 @@ async fn test_external_funding_acceptor_not_locked_by_peer_tx_update_v2() {
                     acceptor.pubkey,
                     FiberMessage::tx_update(TxUpdate {
                         channel_id,
-                        tx: open_res.unsigned_funding_tx,
+                        tx: mock_sign_external_funding_tx_with_witness(
+                            &open_res.unsigned_funding_tx,
+                            [9u8; 65].pack(),
+                        ),
                     }),
                 )),
             ))
@@ -13866,7 +13988,7 @@ async fn test_external_funding_replays_lost_tx_signatures_after_acceptor_restart
     let [mut node_a, mut node_b] = new_2_nodes_with_auto_accept().await;
     let (channel_id, unsigned) =
         open_external_funding_channel(&node_a, &node_b, 100_000_000_000).await;
-    let signed = mock_sign_external_funding_tx(&unsigned);
+    let signed = mock_sign_external_funding_tx_with_witness(&unsigned, [9u8; 65].pack());
     node_a
         .hold_next_fiber_messages(
             node_b.pubkey,
@@ -13941,11 +14063,7 @@ async fn test_external_funding_acceptor_restart_after_signed_submit_resumes_hand
     let [mut node_a, mut node_b] = new_2_nodes_with_auto_accept().await;
     let (channel_id, unsigned_tx) =
         open_external_funding_channel(&node_a, &node_b, 100_000_000_000).await;
-    let signed_tx = unsigned_tx
-        .as_advanced_builder()
-        .set_witnesses(vec![ckb_types::packed::Bytes::default()])
-        .build()
-        .data();
+    let signed_tx = mock_sign_external_funding_tx_with_witness(&unsigned_tx, [9u8; 65].pack());
 
     let submit_message = |rpc_reply| {
         NetworkActorMessage::new_command(FiberActorCommand::SubmitSignedFundingTx {
@@ -14018,11 +14136,7 @@ async fn test_reproduce_acceptor_restart_race_in_external_funding() {
     let [mut node_a, mut node_b] = new_2_nodes_with_auto_accept().await;
     let (channel_id, unsigned_tx) =
         open_external_funding_channel(&node_a, &node_b, 100_000_000_000).await;
-    let signed_tx = unsigned_tx
-        .as_advanced_builder()
-        .set_witnesses(vec![ckb_types::packed::Bytes::default()])
-        .build()
-        .data();
+    let signed_tx = mock_sign_external_funding_tx_with_witness(&unsigned_tx, [9u8; 65].pack());
 
     let submit_message = |rpc_reply| {
         NetworkActorMessage::new_command(FiberActorCommand::SubmitSignedFundingTx {
@@ -14108,11 +14222,7 @@ async fn test_external_funding_state_cleared_after_terminal_path() {
     let [mut node_a, mut node_b] = new_2_nodes_with_auto_accept().await;
     let (channel_id, unsigned_tx) =
         open_external_funding_channel(&node_a, &node_b, 100_000_000_000).await;
-    let signed_tx = unsigned_tx
-        .as_advanced_builder()
-        .set_witnesses(vec![ckb_types::packed::Bytes::default()])
-        .build()
-        .data();
+    let signed_tx = mock_sign_external_funding_tx_with_witness(&unsigned_tx, [9u8; 65].pack());
 
     let submit_message = |rpc_reply| {
         NetworkActorMessage::new_command(FiberActorCommand::SubmitSignedFundingTx {
@@ -14218,6 +14328,33 @@ fn check_accept_channel_parameters_rejects_non_udt_total_capacity_overflow() {
         ),
         "The total funding amount",
     );
+}
+
+#[test]
+fn check_public_channel_udt_type_script_size_bounds_only_public_channels() {
+    use crate::fiber::fee::check_public_channel_udt_type_script_size;
+
+    let max_bytes = fiber_types::MAX_CHANNEL_ANNOUNCEMENT_UDT_SCRIPT_BYTES;
+    let within_limit_script = Some(Script::new_builder().args(vec![0u8; 512].pack()).build());
+    assert!(within_limit_script.as_ref().unwrap().as_slice().len() <= max_bytes);
+
+    let oversized_script = Some(
+        Script::new_builder()
+            .args(vec![0u8; max_bytes].pack())
+            .build(),
+    );
+    assert!(oversized_script.as_ref().unwrap().as_slice().len() > max_bytes);
+
+    // Public channels accept scripts within the 3 KiB cap and reject oversized ones.
+    assert!(check_public_channel_udt_type_script_size(true, &within_limit_script).is_ok());
+    expect_invalid_parameter(
+        check_public_channel_udt_type_script_size(true, &oversized_script),
+        "UDT type script size",
+    );
+
+    // Private channels are allowed on both sides of the 3 KiB boundary.
+    assert!(check_public_channel_udt_type_script_size(false, &within_limit_script).is_ok());
+    assert!(check_public_channel_udt_type_script_size(false, &oversized_script).is_ok());
 }
 
 #[test]

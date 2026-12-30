@@ -179,6 +179,7 @@ fn pending_accept_channel_to_rpc(pending: PendingAcceptChannel) -> Channel {
         enabled: false,
         tlc_expiry_delta: 0,
         tlc_fee_proportional_millionths: 0,
+        commitment_delay_epoch: Some(pending.commitment_delay_epoch.into()),
         shutdown_transaction_hash: None,
         failure_detail: None,
     }
@@ -683,6 +684,10 @@ where
                 continue;
             };
             let rpc_state: ChannelState = state.state.into();
+            // The record is read after the index, so the channel may have become ready in between.
+            if only_pending && !rpc_state.is_pending() {
+                continue;
+            }
             let offered_tlc_balance = state.get_offered_tlc_balance().rpc_err()?;
             let received_tlc_balance = state.get_received_tlc_balance().rpc_err()?;
             // Enrich with failure_detail from ChannelOpenRecord when available
@@ -705,8 +710,7 @@ where
                 offered_tlc_balance,
                 received_tlc_balance,
                 pending_tlcs: state
-                    .tlc_state
-                    .all_tlcs()
+                    .pending_tlcs()
                     .map(|tlc| {
                         let id = match tlc.tlc_id {
                             TLCId::Offered(id) => id,
@@ -735,6 +739,7 @@ where
                 tlc_fee_proportional_millionths: state
                     .local_tlc_info
                     .tlc_fee_proportional_millionths,
+                commitment_delay_epoch: Some(state.commitment_delay_epoch.into()),
                 shutdown_transaction_hash: state.shutdown_transaction_hash.clone(),
                 failure_detail,
             });
@@ -819,6 +824,7 @@ where
                     enabled: false,
                     tlc_expiry_delta: 0,
                     tlc_fee_proportional_millionths: 0,
+                    commitment_delay_epoch: None,
                     shutdown_transaction_hash: None,
                     failure_detail: record.failure_detail,
                 });

@@ -11,7 +11,8 @@ use super::{
 use crate::fiber::config::{CKB_SHANNONS, MILLI_SECONDS_PER_EPOCH};
 pub(crate) use crate::fiber::fee::MAX_TLC_FEE_PROPORTIONAL_MILLIONTHS;
 use crate::fiber::fee::{
-    check_commitment_reserved_fee, check_open_channel_parameters, check_tlc_delta_with_epochs,
+    check_commitment_reserved_fee, check_open_channel_parameters,
+    check_public_channel_udt_type_script_size, check_tlc_delta_with_epochs,
     check_tlc_fee_proportional_millionths, checked_calculate_commitment_tx_fee,
     checked_calculate_shutdown_tx_fee,
 };
@@ -279,6 +280,10 @@ pub enum ChannelCommand {
     /// Submit the signed funding transaction for external funding channels.
     /// The user has signed the transaction with their wallet.
     SubmitExternalFundingTx(Transaction, RpcReplyPort<Result<Hash256, String>>),
+    /// Read-only FIFO barrier used by hosted tenant eviction to ensure prior
+    /// channel messages have been processed and the live channel state is idle.
+    #[cfg(not(target_arch = "wasm32"))]
+    CheckHostedTenantIdle(RpcReplyPort<bool>),
     #[cfg(any(test, feature = "bench"))]
     SetDeferPeerTlcUpdates(bool),
     #[cfg(any(test, feature = "bench"))]
@@ -315,6 +320,8 @@ impl Display for ChannelCommand {
             ChannelCommand::CompleteForward(_, _) => write!(f, "CompleteForward"),
             ChannelCommand::SetUnsignedFundingTx(_) => write!(f, "SetUnsignedFundingTx"),
             ChannelCommand::SubmitExternalFundingTx(_, _) => write!(f, "SubmitExternalFundingTx"),
+            #[cfg(not(target_arch = "wasm32"))]
+            ChannelCommand::CheckHostedTenantIdle(_) => write!(f, "CheckHostedTenantIdle"),
             #[cfg(any(test, feature = "bench"))]
             ChannelCommand::SetDeferPeerTlcUpdates(enabled) => {
                 write!(f, "SetDeferPeerTlcUpdates [{enabled}]")
@@ -689,7 +696,8 @@ where
             && !matches!(message, FiberChannelMessage::ReestablishChannelV2(_))
             && !(matches!(message, FiberChannelMessage::TxAbort(_))
                 && state.state.can_abort_funding()
-                && !state.has_submitted_local_external_funding())
+                && !state.has_submitted_local_external_funding()
+                && state.funding_tx_confirmed_at.is_none())
         {
             return state.queue_pending_peer_message(message);
         }
@@ -1047,7 +1055,7 @@ where
                             .data();
                         state.funding_tx = Some(updated_tx.clone());
                         state.funding_tx_broadcast = true;
-                        self.store.insert_channel_actor_state(state.clone());
+                        self.store.update_channel_funding_tx(state.clone());
                         self.network
                             .send_message(FiberActorMessage::new_event(
                                 FiberActorEvent::FundingTransactionPending(
@@ -1380,6 +1388,7 @@ where
                     && !has_complete_funding_witnesses;
                 if (state.state.can_abort_funding() || pre_broadcast_abortable)
                     && !state.has_submitted_local_external_funding()
+                    && state.funding_tx_confirmed_at.is_none()
                 {
                     let peer_msg = String::from_utf8_lossy(&tx_abort.message);
                     let detail = if !tx_abort.message.is_empty() {
@@ -3481,6 +3490,9 @@ where
                     state.pre_broadcast_jit_authorized = true;
                 }
                 let result = state.apply_funding_tx_signed(tx);
+                if result.is_ok() && state.state.is_established() {
+                    self.store.update_channel_funding_tx(state.clone());
+                }
                 let _ = reply.send(result.clone().map_err(|err| err.to_string()));
                 result
             }
@@ -3655,6 +3667,9 @@ where
                 match self.handle_shutdown_command(state, command).await {
                     Ok(_) => {
                         debug!("Shutdown command processed successfully");
+                        // Persist ShuttingDown state before replying so a caller dropping
+                        // its hosted tenant RPC lease cannot race eviction against stale DB state.
+                        self.persist_state_and_publish_pending_effects(state);
                         let _ = reply.send(Ok(()));
                         Ok(())
                     }
@@ -3724,6 +3739,11 @@ where
                         Err(err)
                     }
                 }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            ChannelCommand::CheckHostedTenantIdle(reply) => {
+                let _ = reply.send(state.is_hosted_tenant_idle());
+                Ok(())
             }
             #[cfg(any(test, feature = "bench"))]
             ChannelCommand::SetDeferPeerTlcUpdates(enabled) => {
@@ -4943,17 +4963,7 @@ where
                         .get_pre_broadcast_jit(&state.get_id())
                         .is_some_and(|r| r.broadcast_authorized || r.broadcast_started);
                     let state_forbids_abandon = !state.is_unauthorized_pre_broadcast_jit()
-                        && (matches!(
-                            state.state,
-                            ChannelState::ChannelReady
-                                | ChannelState::AwaitingChannelReady(_)
-                                | ChannelState::ShuttingDown(_)
-                                | ChannelState::Closed(_)
-                        ) || matches!(
-                            state.state,
-                            ChannelState::AwaitingTxSignatures(flags)
-                                if flags.contains(AwaitingTxSignaturesFlags::OUR_TX_SIGNATURES_SENT)
-                        ));
+                        && !state.state.can_abort_funding();
                     if state.funding_tx_confirmed_at.is_some()
                         || state.funding_tx_broadcast
                         || pb_committed
@@ -4970,6 +4980,21 @@ where
                         return Ok(());
                     }
                     state.update_state(ChannelState::Closed(CloseFlags::ABANDONED));
+                    let abort_message = FiberMessageWithTarget {
+                        target: state.get_remote_pubkey(),
+                        message: FiberMessage::ChannelNormalOperation(
+                            FiberChannelMessage::TxAbort(TxAbort {
+                                channel_id: state.get_id(),
+                                message: b"Channel abandoned".to_vec(),
+                            }),
+                        ),
+                    };
+                    state
+                        .network()
+                        .send_message(FiberActorMessage::new_command(
+                            FiberActorCommand::SendFiberMessage(abort_message),
+                        ))
+                        .expect(ASSUME_NETWORK_ACTOR_ALIVE);
                 } else if reason.is_abort_funding() {
                     // For timeout-based aborts: re-verify that the channel
                     // hasn't advanced past the abortable state. FundingFailed
@@ -5617,6 +5642,8 @@ where
             )));
         }
 
+        check_tlc_fee_proportional_millionths(tlc_info.tlc_fee_proportional_millionths)?;
+        check_public_channel_udt_type_script_size(public, funding_udt_type_script)?;
         ChannelActorState::check_accept_channel_parameters_for_values(
             local_funding_amount,
             *funding_amount,
@@ -5825,6 +5852,7 @@ where
             private_key,
         )?;
 
+        check_public_channel_udt_type_script_size(public, &channel.funding_udt_type_script)?;
         check_open_channel_parameters(
             &channel.funding_udt_type_script,
             &channel.local_shutdown_script,
@@ -6038,6 +6066,7 @@ where
             .external_funding
             .funding_lock_script_cell_deps = funding_lock_script_cell_deps;
 
+        check_public_channel_udt_type_script_size(public, &channel.funding_udt_type_script)?;
         check_open_channel_parameters(
             &channel.funding_udt_type_script,
             &channel.local_shutdown_script,
@@ -6209,6 +6238,15 @@ where
             "fiber.channel_actor",
             ACTOR_HANDLE_WARN_THRESHOLD_MS,
         );
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let ChannelActorMessage::Command(ChannelCommand::CheckHostedTenantIdle(reply)) = message
+        {
+            if !reply.is_closed() {
+                let _ = reply.send(state.is_hosted_tenant_idle());
+            }
+            return Ok(());
+        }
 
         let signature_exchange_was_finished =
             Self::funding_signature_exchange_finished(state.state);
@@ -7416,6 +7454,21 @@ impl ChannelActorState {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn is_hosted_tenant_idle(&self) -> bool {
+        let parked_pending_open = super::network::is_pending_channel_state(&self.state)
+            && self.signing_context.awaiting_signature().is_some();
+        super::network::count_active_hosted_tlcs(self) == 0
+            && !super::network::is_channel_in_progress_for_hosted_eviction(self)
+            && (parked_pending_open || self.pending_messages.peer_messages.is_empty())
+            && !self.defer_peer_tlc_updates
+            && self.deferred_peer_tlc_updates.is_empty()
+            && self.pending_notify_settle_tlcs.is_empty()
+            && self.pending_payment_notifications.is_empty()
+            && self.pending_remove_effects_v2 == 0
+            && !self.resigning_outgoing_v2
+    }
+
     pub fn offline_restore_mode(&self) -> Option<OfflineChannelRestoreMode> {
         match self.state {
             ChannelState::ChannelReady
@@ -8580,6 +8633,7 @@ impl ChannelActorState {
     }
 
     fn check_accept_channel_parameters(&self) -> ProcessingChannelResult {
+        check_public_channel_udt_type_script_size(self.is_public(), &self.funding_udt_type_script)?;
         Self::check_accept_channel_parameters_for_values(
             self.to_local_amount,
             self.to_remote_amount,
@@ -9613,10 +9667,16 @@ impl ChannelActorState {
             .collect()
     }
 
-    pub fn any_tlc_pending(&self) -> bool {
+    /// Failed TLCs can remain in the channel until a later commitment round.
+    /// Only local application of the removal, not the peer's ack, ends pending status.
+    pub(crate) fn pending_tlcs(&self) -> impl Iterator<Item = &TlcInfo> {
         self.tlc_state
             .all_tlcs()
-            .any(|tlc| !tlc.applied_flags.contains(AppliedFlags::REMOVE))
+            .filter(|tlc| !tlc.applied_flags.contains(AppliedFlags::REMOVE))
+    }
+
+    pub fn any_tlc_pending(&self) -> bool {
+        self.pending_tlcs().next().is_some()
     }
 
     pub fn get_local_funding_pubkey(&self) -> &Pubkey {
@@ -10019,6 +10079,7 @@ impl ChannelActorState {
             )));
         }
 
+        check_public_channel_udt_type_script_size(self.is_public(), &self.funding_udt_type_script)?;
         ChannelActorState::check_accept_channel_parameters_for_values(
             self.to_local_amount,
             accept_channel.funding_amount,
@@ -10660,7 +10721,6 @@ impl ChannelActorState {
         }
         self.notify_channel_connectivity(ChannelConnectivityState::Online);
         let pubkey = self.get_remote_pubkey();
-        self.on_owned_channel_updated(myself, false);
         self.network()
             .send_message(FiberActorMessage::new_event(FiberActorEvent::ChannelReady(
                 self.get_id(),
@@ -10668,6 +10728,7 @@ impl ChannelActorState {
                 self.must_get_funding_transaction_outpoint(),
             )))
             .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+        self.on_owned_channel_updated(myself, false);
     }
 
     fn on_reestablished_channel_ready(&mut self, myself: &ActorRef<ChannelActorMessage>) {
@@ -11818,6 +11879,13 @@ pub trait ChannelActorStateStore {
     /// opening path writes it, and test fixtures go through
     /// `Store::insert_channel_actor_state_for_test`).
     fn insert_channel_actor_state(&self, state: ChannelActorState);
+
+    /// Persist a channel state after finalizing `funding_tx` witnesses on an established
+    /// pre-broadcast JIT channel, updating the stored immutable record atomically with
+    /// the mutable state and cache snapshot.
+    fn update_channel_funding_tx(&self, state: ChannelActorState) {
+        self.insert_channel_actor_state(state);
+    }
 
     /// Persist a channel state together with a JIT reserve credit put/delete atomically.
     fn insert_channel_actor_state_with_jit_credit(
