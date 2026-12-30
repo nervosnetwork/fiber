@@ -2386,19 +2386,72 @@ fn test_graph_build_path_rejects_amount_overflow() {
 
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_graph_build_path_adds_channel_expiry_delta_per_hop() {
+    let hour = 60 * 60 * 1000;
+    let mut network = MockNetworkGraph::new(4);
+    let mut add_edge = |from, to, expiry_delta| {
+        network.add_edge_with_config(
+            from,
+            to,
+            Some(1000),
+            Some(0),
+            None,
+            None,
+            None,
+            Some(expiry_delta),
+        )
+    };
+    // The payer's own channel adds nothing.
+    add_edge(0, 1, 7 * hour);
+    // Of two parallel channels, only the selected one counts.
+    add_edge(1, 2, 3 * hour);
+    add_edge(1, 2, 40 * hour);
+    add_edge(2, 3, 5 * hour);
+
+    let hop = |node: usize| HopRequire {
+        pubkey: network.keys[node].into(),
+        channel_outpoint: None,
+    };
+    let route = network
+        .graph
+        .build_path(
+            network.keys[0].into(),
+            BuildRouterCommand {
+                amount: Some(100),
+                udt_type_script: None,
+                hops_info: vec![hop(1), hop(2), hop(3)],
+                final_tlc_expiry_delta: Some(10 * hour),
+            },
+        )
+        .unwrap();
+
+    assert_eq!(route[1].channel_outpoint, network.edges[1].2);
+    let expiries: Vec<_> = route.iter().map(|hop| hop.incoming_tlc_expiry).collect();
+    assert_eq!(expiries, vec![18 * hour, 15 * hour, 10 * hour]);
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 fn test_graph_build_path_rejects_expiry_overflow() {
-    let mut network = MockNetworkGraph::new(2);
+    let mut network = MockNetworkGraph::new(3);
     network.add_edge(0, 1, Some(1000), Some(0));
+    network.add_edge(1, 2, Some(1000), Some(0));
 
     let result = network.graph.build_path(
         network.keys[0].into(),
         BuildRouterCommand {
             amount: Some(100),
             udt_type_script: None,
-            hops_info: vec![HopRequire {
-                pubkey: network.keys[1].into(),
-                channel_outpoint: Some(network.edges[0].2.clone()),
-            }],
+            hops_info: vec![
+                HopRequire {
+                    pubkey: network.keys[1].into(),
+                    channel_outpoint: Some(network.edges[0].2.clone()),
+                },
+                HopRequire {
+                    pubkey: network.keys[2].into(),
+                    channel_outpoint: Some(network.edges[1].2.clone()),
+                },
+            ],
             final_tlc_expiry_delta: Some(u64::MAX),
         },
     );

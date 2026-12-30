@@ -3473,6 +3473,54 @@ async fn test_send_payment_build_router_pay_self() {
     );
 }
 
+/// The shortest final expiry leaves no slack: every hop needs its channel's full delta.
+#[tokio::test]
+async fn test_send_payment_with_built_router_and_minimum_final_expiry() {
+    init_tracing();
+
+    let funding = (
+        MIN_RESERVED_CKB + 10000000000,
+        MIN_RESERVED_CKB + 10000000000,
+    );
+    let (nodes, _channels) =
+        create_n_nodes_network(&[((0, 1), funding), ((1, 2), funding)], 3).await;
+    let [node_0, node_1, node_2] = nodes.try_into().expect("3 nodes");
+
+    let preimage = gen_rand_sha256_hash();
+    let invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(1000))
+        .payment_preimage(preimage)
+        .payee_pub_key(node_2.get_public_key().into())
+        .final_expiry_delta(MIN_TLC_EXPIRY_DELTA)
+        .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &node_2.private_key.0))
+        .expect("build invoice");
+    node_2.insert_invoice(invoice.clone(), Some(preimage));
+
+    let hop = |pubkey| HopRequire {
+        pubkey,
+        channel_outpoint: None,
+    };
+    let router = node_0
+        .build_router(BuildRouterCommand {
+            amount: Some(1000),
+            hops_info: vec![hop(node_1.pubkey), hop(node_2.pubkey)],
+            udt_type_script: None,
+            final_tlc_expiry_delta: Some(MIN_TLC_EXPIRY_DELTA),
+        })
+        .await
+        .unwrap()
+        .router_hops;
+    let payment = node_0
+        .send_payment_with_router(SendPaymentWithRouterCommand {
+            invoice: Some(invoice.to_string()),
+            router,
+            ..Default::default()
+        })
+        .await
+        .expect("a route from build_router must be accepted");
+    node_0.wait_until_success(payment.payment_hash).await;
+}
+
 #[tokio::test]
 async fn test_send_payment_build_router_amount_range() {
     init_tracing();
