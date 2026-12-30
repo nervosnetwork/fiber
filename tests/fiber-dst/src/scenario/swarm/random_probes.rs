@@ -141,6 +141,28 @@ impl Driver {
             }
             Ok(None)
         })?;
+        // Ensure the delayed second shard has actually completed its first hop and entered
+        // `relays[delayed_second]`'s outbound TLC state on `final_channels[delayed_second]`
+        // (hitting `second_blackhole`) before we heal and disconnect; disconnecting earlier
+        // causes the relay to legitimately fail forwarding with `TemporaryChannelFailure`.
+        let delayed_second_relay = relays[delayed_second];
+        let delayed_second_ch = final_channels[delayed_second];
+        self.until(
+            "random staggered MPP second shard queued on delayed relay",
+            |s| {
+                let queued = s
+                    .runtime
+                    .channel(delayed_second_relay, &delayed_second_ch)
+                    .is_some_and(|st| {
+                        st.tlc_state
+                            .offered_tlcs
+                            .tlcs
+                            .iter()
+                            .any(|tlc| tlc.payment_hash == payment_hash)
+                    });
+                Ok(queued.then_some(()))
+            },
+        )?;
 
         let clock_gap_ms = rng.random_range(2_000..=8_000);
         self.advance_clock_by(clock_gap_ms);
@@ -194,6 +216,24 @@ impl Driver {
             first_row.hold_expire_at
         );
 
+        let delayed_third_relay = relays[delayed_third];
+        let delayed_third_ch = final_channels[delayed_third];
+        self.until(
+            "random staggered MPP third shard queued on delayed relay",
+            |s| {
+                let queued = s
+                    .runtime
+                    .channel(delayed_third_relay, &delayed_third_ch)
+                    .is_some_and(|st| {
+                        st.tlc_state
+                            .offered_tlcs
+                            .tlcs
+                            .iter()
+                            .any(|tlc| tlc.payment_hash == payment_hash)
+                    });
+                Ok(queued.then_some(()))
+            },
+        )?;
         third_blackhole.heal(&mut self.runtime);
         let _ = Fault::Disconnect(relays[delayed_third], payee).inject(&mut self.runtime)?;
         let outcome = self.until("random staggered MPP payment reaches terminal", |s| {

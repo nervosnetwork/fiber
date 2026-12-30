@@ -56,7 +56,12 @@ impl Driver {
                 gap_ticks: 0,
                 commitment_delay_epoch,
             };
-            let (channel, edge) = self.open_between_attempt(order, fee, public, fault)?;
+            // Earlier retries exercise full V2 funding chaos + clean two-sided abort;
+            // quiesce continuous chaos on the final retry so liveness is checked after
+            // faults heal rather than under perpetual funding interruption.
+            let quiesce_chaos = retry + 1 == max_attempts && self.chaos.is_some();
+            let (channel, edge) =
+                self.open_between_attempt(order, fee, public, fault, quiesce_chaos)?;
             if let Some(edge) = edge {
                 return Ok(edge);
             }
@@ -78,6 +83,7 @@ impl Driver {
         fee: u128,
         public: bool,
         fault: OpeningFault,
+        quiesce_chaos: bool,
     ) -> Result<(Hash256, Option<Edge>)> {
         let FundingOrder {
             opener: a,
@@ -120,7 +126,9 @@ impl Driver {
                 NAMES[b], NAMES[a]
             ));
         }
-        self.allow_open_faults(a, b, channel)?;
+        if !quiesce_chaos {
+            self.allow_open_faults(a, b, channel)?;
+        }
         if let Some(outage) = outage {
             self.restore_ckb_funding(b, &channel, outage)?;
         }
@@ -137,6 +145,11 @@ impl Driver {
                 format!("channel {channel} persisted endpoints {endpoints:?}")
             })?;
         self.finish_open_faults();
+        if quiesce_chaos {
+            if let Some(chaos) = self.chaos.as_mut() {
+                chaos.unprotect_open();
+            }
+        }
         let edge = attempt.verify(&self.runtime, outcome, fee)?;
         if edge.is_some() {
             self.runtime.note(format_args!(

@@ -5202,6 +5202,33 @@ impl Driver {
             );
         }
 
+        // Ensure the recovered `intent_hash` outgoing Fiber TLC handshake finishes on
+        // `self.runtime` before teleporting virtual wall-clock time by `ttl_advance_mins`;
+        // advancing >30s while `waiting_ack == true` legitimately triggers
+        // `PEER_CHANNEL_RESPONSE_TIMEOUT` force-close on the active UDT channel.
+        self.until(
+            "CCH restart: recovered intent Fiber hold TLC committed and acked",
+            |s| {
+                tick_rt(&rt, Duration::from_millis(10));
+                let received = s.runtime.store(peer_idx)?.get_invoice_status(&intent_hash)
+                    == Some(CkbInvoiceStatus::Received);
+                let peer_pubkey = s.runtime.peers[peer_idx];
+                let acked = s
+                    .runtime
+                    .store(0)?
+                    .get_channel_states(Some(peer_pubkey))
+                    .into_iter()
+                    .all(|(_, ch_id, _)| {
+                        [0, peer_idx].iter().all(|&node| {
+                            s.runtime
+                                .channel(node, &ch_id)
+                                .is_none_or(|st| !st.tlc_state.waiting_ack)
+                        })
+                    });
+                Ok((received && acked).then_some(()))
+            },
+        )?;
+
         // 3. Advance virtual clock past UNPAID_TRACKER_RESERVATION_TTL_SECS (15 min) so only
         //    the restarted orders are older than the unpaid reservation TTL.
         self.advance_clock_by(ttl_advance_mins * 60 * 1_000);

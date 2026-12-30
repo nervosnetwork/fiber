@@ -4469,6 +4469,22 @@ impl Driver {
             self.until("trampoline-mpp-fc-reorg payee cancels hold invoice", |_| {
                 receive(&mut cancel)?.transpose().map_err(Into::into)
             })?;
+            // Wait for off-chain `RemoveTlc` handshakes on surviving downstream channels to
+            // settle before teleporting virtual wall-clock time forward; jumping >30s while
+            // `waiting_ack == true` would legitimately trigger `PEER_CHANNEL_RESPONSE_TIMEOUT`.
+            self.until(
+                "trampoline-mpp-fc-reorg surviving downstream off-chain cancel settles",
+                |s| {
+                    let drained = surviving_downs.iter().all(|(ch, _)| {
+                        [relay, payee].iter().all(|&node| {
+                            s.runtime.channel(node, ch).is_some_and(|st| {
+                                !st.any_tlc_pending() && !st.tlc_state.waiting_ack
+                            })
+                        })
+                    });
+                    Ok(drained.then_some(()))
+                },
+            )?;
             self.drain_external_watchtowers()?;
             self.advance_clock_past(closed_shard_expiry);
         }
