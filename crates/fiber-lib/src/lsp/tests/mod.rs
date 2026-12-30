@@ -3643,6 +3643,11 @@ async fn tenant_channel_online_resets_backoff_for_matching_channel_only() {
         register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer()).await;
     let payment_hash = Hash256::from([27; 32]);
     register_test_invoice(&service, tenant_id.clone(), &tenant_key, payment_hash).await;
+    ractor::call!(service, |reply| {
+        LspServiceMessage::EnsureTenant(tenant_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("activate tenant");
     let primary_channel_id = Hash256::from([37; 32]);
     let unrelated_channel_id = Hash256::from([38; 32]);
     service
@@ -3752,6 +3757,11 @@ async fn delivery_retry_clamps_to_remaining_deadline_and_expires() {
         register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer()).await;
     let payment_hash = Hash256::from([28; 32]);
     register_test_invoice(&service, tenant_id.clone(), &tenant_key, payment_hash).await;
+    ractor::call!(service, |reply| {
+        LspServiceMessage::EnsureTenant(tenant_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("activate tenant");
     let private_channel_id = Hash256::from([39; 32]);
     service
         .send_message(LspServiceMessage::TenantChannelOnline(
