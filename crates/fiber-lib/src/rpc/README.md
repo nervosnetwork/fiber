@@ -1925,6 +1925,10 @@ The channel data structure.
  Not that, we use outbound channel to calculate the fee for TLC forwarding. For example,
  if we have a path A -> B -> C, then the fee B requires for TLC forwarding, is calculated
  the channel configuration of B and C, not A and B.
+* `commitment_delay_epoch` - <em>`Option<EpochNumberWithFraction>`</em>, The delay time for the commitment transaction, chosen by the initiator of the channel, as an
+ [EpochNumberWithFraction](https://github.com/nervosnetwork/rfcs/blob/master/rfcs/0017-tx-valid-since/e-i-l-encoding.png)
+ packed in u64 format and encoded as a hex string. Returned when stored channel state or a
+ pending inbound offer supplies it; `null` when only the opening record is available.
 * `shutdown_transaction_hash` - <em>`Option<H256>`</em>, The hash of the shutdown transaction
 * `failure_detail` - <em>`Option<String>`</em>, Human-readable reason why the channel opening failed.
  Only present when the channel is in a failed state (e.g. abandoned or funding aborted).
