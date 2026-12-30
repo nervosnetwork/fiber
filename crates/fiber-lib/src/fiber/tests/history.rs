@@ -1902,3 +1902,185 @@ fn test_multihop_final_hop_errors_do_not_fail_target_node() {
         }));
     }
 }
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_direct_temporary_channel_failure_blocks_at_refused_amount_only() {
+    let mock = MockHistory::new();
+    let mut history = mock.history;
+    let node_a = gen_rand_fiber_public_key();
+    let node_b = gen_rand_fiber_public_key();
+    let channel_ab1 = gen_rand_channel_outpoint();
+    let channel_ab2 = gen_rand_channel_outpoint();
+    let (forward_dir, _) = output_direction(node_a, node_b);
+    let now = now_timestamp_as_millis_u64();
+
+    // Pre-seed a sibling direct channel so a buggy fail_node call would visibly penalize it.
+    history.apply_pair_result(channel_ab2.clone(), forward_dir, 10_000_000, true, now);
+    let before_ab2_entry = history.get_result(&channel_ab2, forward_dir).cloned();
+    let before_ab2_prob =
+        history.eval_probability(node_a, node_b, &channel_ab2, 50_000_000, 34_300_000_000);
+
+    let route = vec![
+        SessionRouteNode {
+            pubkey: node_a,
+            amount: 50_000_000,
+            channel_outpoint: channel_ab1.clone(),
+        },
+        SessionRouteNode {
+            pubkey: node_b,
+            amount: 50_000_000,
+            channel_outpoint: OutPoint::default(),
+        },
+    ];
+
+    let mut result = InternalResult::default();
+    let need_retry = result.record_payment_fail_at_hop(
+        &route,
+        1,
+        TlcErr::new(TlcErrorCode::TemporaryChannelFailure),
+    );
+    assert!(need_retry);
+    assert!(result.fail_node.is_none());
+    history.apply_internal_result(result);
+
+    // Refused amount and larger amounts on AB1 are blocked, while smaller amounts stay routable.
+    assert_eq!(
+        history.eval_probability(node_a, node_b, &channel_ab1, 50_000_000, 34_300_000_000),
+        0.0
+    );
+    assert_eq!(
+        history.eval_probability(node_a, node_b, &channel_ab1, 60_000_000, 34_300_000_000),
+        0.0
+    );
+    assert!(
+        history.eval_probability(node_a, node_b, &channel_ab1, 10_000_000, 34_300_000_000) > 0.0
+    );
+
+    // Pre-seeded sibling direct channel AB2 remains untouched.
+    assert_eq!(
+        history.get_result(&channel_ab2, forward_dir),
+        before_ab2_entry.as_ref()
+    );
+    assert_eq!(
+        history
+            .get_result(&channel_ab2, forward_dir)
+            .unwrap()
+            .fail_time,
+        0
+    );
+    assert_eq!(
+        history.eval_probability(node_a, node_b, &channel_ab2, 50_000_000, 34_300_000_000),
+        before_ab2_prob
+    );
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_multihop_final_hop_errors_preserve_seeded_sibling_channel() {
+    let node_a = gen_rand_fiber_public_key();
+    let node_b = gen_rand_fiber_public_key();
+    let node_c = gen_rand_fiber_public_key();
+    let channel_ab = gen_rand_channel_outpoint();
+    let channel_bc1 = gen_rand_channel_outpoint();
+    let channel_bc2 = gen_rand_channel_outpoint();
+    let (bc_forward, _) = output_direction(node_b, node_c);
+    let route = vec![
+        SessionRouteNode {
+            pubkey: node_a,
+            amount: 1_000,
+            channel_outpoint: channel_ab.clone(),
+        },
+        SessionRouteNode {
+            pubkey: node_b,
+            amount: 900,
+            channel_outpoint: channel_bc1.clone(),
+        },
+        SessionRouteNode {
+            pubkey: node_c,
+            amount: 800,
+            channel_outpoint: OutPoint::default(),
+        },
+    ];
+
+    let cases = [
+        (TlcErrorCode::FinalIncorrectTlcAmount, true, false),
+        (TlcErrorCode::FinalIncorrectExpiryDelta, true, false),
+        (TlcErrorCode::PermanentChannelFailure, true, false),
+        (TlcErrorCode::ChannelDisabled, true, false),
+        (TlcErrorCode::InvalidOnionPayload, true, false),
+        (TlcErrorCode::InvalidOnionError, true, false),
+        (TlcErrorCode::TemporaryChannelFailure, true, true),
+        (TlcErrorCode::AmountBelowMinimum, true, true),
+        (TlcErrorCode::TemporaryNodeFailure, false, false),
+    ];
+
+    for (error_code, blocks_refused, allows_smaller) in cases {
+        let mock = MockHistory::new();
+        let mut history = mock.history;
+        let now = now_timestamp_as_millis_u64();
+
+        // Pre-seed sibling final-hop channel BC2 so fail_node(C) would mark it failed.
+        history.apply_pair_result(channel_bc2.clone(), bc_forward, 100, true, now);
+        let before_bc2_entry = history.get_result(&channel_bc2, bc_forward).cloned();
+        let before_bc2_prob = history.eval_probability(node_b, node_c, &channel_bc2, 800, 10_000);
+
+        let mut result = InternalResult::default();
+        result.record_payment_fail_at_hop(&route, 2, TlcErr::new(error_code));
+        assert!(
+            result.fail_node.is_none(),
+            "unexpected fail_node for {error_code:?}"
+        );
+        history.apply_internal_result(result);
+
+        // Seeded sibling channel BC2 and upstream channel AB must remain unpenalized.
+        assert_eq!(
+            history.get_result(&channel_bc2, bc_forward),
+            before_bc2_entry.as_ref(),
+            "sibling BC2 entry changed for {error_code:?}"
+        );
+        assert_eq!(
+            history
+                .get_result(&channel_bc2, bc_forward)
+                .unwrap()
+                .fail_time,
+            0,
+            "sibling BC2 penalized for {error_code:?}"
+        );
+        assert_eq!(
+            history.eval_probability(node_b, node_c, &channel_bc2, 800, 10_000),
+            before_bc2_prob,
+            "sibling BC2 probability changed for {error_code:?}"
+        );
+        assert_eq!(
+            history.eval_probability(node_a, node_b, &channel_ab, 1_000, 10_000),
+            1.0,
+            "upstream AB penalized for {error_code:?}"
+        );
+
+        let bc1_refused_prob = history.eval_probability(node_b, node_c, &channel_bc1, 800, 10_000);
+        let bc1_smaller_prob = history.eval_probability(node_b, node_c, &channel_bc1, 400, 10_000);
+        if blocks_refused {
+            assert_eq!(
+                bc1_refused_prob, 0.0,
+                "BC1 refused amount should be blocked for {error_code:?}"
+            );
+            if allows_smaller {
+                assert!(
+                    bc1_smaller_prob > 0.0,
+                    "BC1 smaller amount should stay routable for {error_code:?}"
+                );
+            } else {
+                assert_eq!(
+                    bc1_smaller_prob, 0.0,
+                    "BC1 should be fully penalized for {error_code:?}"
+                );
+            }
+        } else {
+            assert_eq!(
+                bc1_refused_prob, 1.0,
+                "BC1 should remain unpenalized for {error_code:?}"
+            );
+        }
+    }
+}
