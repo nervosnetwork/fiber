@@ -3,10 +3,11 @@ fn main() -> anyhow::Result<()> {
     use anyhow::{bail, Context};
     use fiber_dst::{
         format_corpus_entry, load_corpus, parse_corpus, parse_fixture_scenario, parse_seed_or_sha,
-        run_coverage_fixture, run_with_report, shrink_random_seed, shrink_random_seed_ddmin,
-        with_fault_profile_override, with_probe_budget, with_schedule_filter, with_trace_mode,
-        DerivedRandomConfig, FailureFingerprint, FaultProfile, ProbeBudget, ProbeBudgetScheduler,
-        RandomFaultPolicy, Scenario, ScheduleFilter, TraceMode, TAIL_PROBE_SCHEDULED_PREFIX,
+        run_canary_suite, run_coverage_fixture, run_with_report, shrink_random_seed,
+        shrink_random_seed_ddmin, with_fault_profile_override, with_probe_budget,
+        with_schedule_filter, with_trace_mode, DerivedRandomConfig, FailureFingerprint,
+        FaultProfile, ProbeBudget, ProbeBudgetScheduler, RandomFaultPolicy, Scenario,
+        ScheduleFilter, TraceMode, TAIL_PROBE_SCHEDULED_PREFIX,
     };
     use std::collections::{BTreeMap, BTreeSet};
     use std::io::Write as _;
@@ -20,7 +21,8 @@ usage:
   fiber-dst shrink <seed|sha> [--payments N] [--phases N] [--chaos | --chaos-payments] [--no-lsp] [--fault-profile P] [--ddmin]
   fiber-dst sweep <runs> [start-seed|sha] [--payments N] [--phases N] [--chaos | --chaos-payments] [--no-lsp] [--fault-profile P] [--probe-budget fast|full] [--guided] [--max-seconds N] [--trace full|short|digest] [--metrics-ndjson PATH] [--assert-coverage]
   fiber-dst promote <seed|sha> --note TEXT [--payments N] [--phases N] [--chaos | --chaos-payments] [--no-lsp] [--fault-profile P] [--no-shrink] [--corpus PATH]
-  fiber-dst corpus [PATH] [--fixtures-only] [--skip-pending] [--probe-budget fast|full] [--trace full|short|digest] [--assert-coverage]";
+  fiber-dst corpus [PATH] [--fixtures-only] [--skip-pending] [--probe-budget fast|full] [--trace full|short|digest] [--assert-coverage]
+  fiber-dst canary";
 
     fn parse_csv_indices(raw: &str) -> anyhow::Result<BTreeSet<usize>> {
         let mut set = BTreeSet::new();
@@ -42,12 +44,27 @@ usage:
         Some("sweep") => "sweep",
         Some("promote") => "promote",
         Some("corpus") => "corpus",
+        Some("canary") => "canary",
         Some("--help" | "-h") => {
             println!("{USAGE}");
             return Ok(());
         }
         _ => bail!("{USAGE}"),
     };
+
+    if subcommand == "canary" {
+        if let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--help" | "-h" => {
+                    println!("{USAGE}");
+                    return Ok(());
+                }
+                _ => bail!("unexpected argument {arg}\n{USAGE}"),
+            }
+        }
+        run_canary_suite()?;
+        return Ok(());
+    }
 
     if subcommand == "fixture" {
         let name = args.next().context("fixture requires a scenario <name>")?;

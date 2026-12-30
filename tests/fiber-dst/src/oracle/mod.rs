@@ -1,5 +1,6 @@
 //! Strict simulation oracles and deterministic coverage accounting for `fiber-dst`.
 
+pub mod canary;
 mod contracts;
 mod error;
 #[cfg(test)]
@@ -2253,7 +2254,7 @@ impl ConsistencyOracle {
     }
 }
 
-fn audit_store_scope(
+pub(crate) fn audit_store_scope(
     store: &fnn::store::Store,
     node_pubkey: Option<fnn::fiber::Pubkey>,
     label: &str,
