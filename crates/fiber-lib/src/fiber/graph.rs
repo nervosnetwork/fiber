@@ -1932,6 +1932,7 @@ where
                             source,
                             mid,
                             amount,
+                            max_fee_amount,
                             payment_data,
                         );
 
@@ -1970,10 +1971,16 @@ where
         source: Pubkey,
         lower_bound: u128,
         upper_bound: u128,
+        max_fee_amount: Option<u128>,
         payment_data: &SendPaymentState,
     ) -> (Vec<RouterHop>, u128) {
-        if let Ok(res) = self.probe_max_capacity_for_route(source, upper_bound, route, payment_data)
-        {
+        if let Ok(res) = self.probe_max_capacity_for_route(
+            source,
+            upper_bound,
+            route,
+            max_fee_amount,
+            payment_data,
+        ) {
             return (res, upper_bound);
         }
 
@@ -1985,7 +1992,9 @@ where
 
         while low <= high {
             let mid = low + (high - low) / 2;
-            if let Ok(res) = self.probe_max_capacity_for_route(source, mid, route, payment_data) {
+            if let Ok(res) =
+                self.probe_max_capacity_for_route(source, mid, route, max_fee_amount, payment_data)
+            {
                 best_amount = mid;
                 best_route = res;
                 low = mid + 1;
@@ -2001,6 +2010,7 @@ where
         source: Pubkey,
         amount: u128,
         route: &[RouterHop],
+        max_fee_amount: Option<u128>,
         payment_data: &SendPaymentState,
     ) -> Result<std::vec::Vec<RouterHop>, PathFindError> {
         let route_tlc_expiry_limit = self.route_tlc_expiry_limit(payment_data.tlc_expiry_limit)?;
@@ -2008,7 +2018,7 @@ where
             source,
             payment_data.target_pubkey,
             Some(amount),
-            payment_data.max_fee_amount,
+            max_fee_amount,
             payment_data.udt_type_script.clone(),
             payment_data.final_tlc_expiry_delta,
             route_tlc_expiry_limit,

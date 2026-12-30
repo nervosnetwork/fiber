@@ -4530,3 +4530,39 @@ async fn test_send_mpp_find_path_perf() {
     // sleep for a while
     tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
 }
+
+/// The first part spends most of the fee budget, so later parts must fit what is left.
+#[tokio::test]
+async fn test_mpp_split_respects_remaining_fee_budget() {
+    init_tracing();
+    let channel = |capacity: u128, fee_rate: u128| ChannelParameters {
+        a_tlc_fee_proportional_millionths: Some(fee_rate),
+        ..ChannelParameters::new(MIN_RESERVED_CKB + capacity, MIN_RESERVED_CKB)
+    };
+    let (nodes, _channels) = create_n_nodes_network_with_params(
+        &[
+            ((0, 1), channel(2_000_000_000, 1_000)),
+            ((0, 2), channel(2_000_000_000, 1_000)),
+            ((1, 3), channel(605_000_000, 7_000)),
+            ((2, 3), channel(450_000_000, 3_000)),
+            ((0, 3), channel(150_000_000, 1_000)),
+        ],
+        4,
+        None,
+    )
+    .await;
+    let [payer, _via_a, _via_b, payee] = nodes.try_into().expect("4 nodes");
+    for dry_run in [true, false] {
+        let payment = payer
+            .send_mpp_payment_with_dry_run_option(&payee, 1_000_000_000, Some(4), dry_run)
+            .await
+            .expect("a split within the fee budget exists");
+        let received: u128 = payment.routers.iter().map(|r| r.receiver_amount()).sum();
+        assert_eq!(received, 1_000_000_000);
+        // The default budget is 0.5 % of the amount.
+        assert!(payment.fee <= 5_000_000, "fee {}", payment.fee);
+        if !dry_run {
+            payer.wait_until_success(payment.payment_hash).await;
+        }
+    }
+}
