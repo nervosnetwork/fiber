@@ -1,6 +1,8 @@
 //! VFS fault injection for real SQLite connections opened by Fiber DST.
 
 #[cfg(test)]
+mod fault_physics_tests;
+#[cfg(test)]
 mod image_tests;
 
 use std::any::Any;
@@ -220,6 +222,12 @@ struct DiskState {
     /// Persistent bitrot locations `(path, byte_offset) -> xor_mask` so `SilentBitrot`
     /// deterministically returns the exact same flipped bit across retries until overwritten.
     silent_bitrot: BTreeMap<(PathBuf, usize), u8>,
+    /// Optional deterministic seed controlling WAL torn-write prefix truncation length.
+    torn_write_seed: Option<u64>,
+    /// When true, `DiskFault::TornWrite` only triggers on `-wal` writes.
+    wal_torn_only: bool,
+    /// Optional deterministic seed controlling silent page bitrot coordinate selection.
+    bitrot_seed: Option<u64>,
     total_fault_hits: u64,
     fatal_fault_hits: u64,
     write_ops: u64,
@@ -583,6 +591,24 @@ struct DiskRegistration {
     state: Arc<Mutex<DiskState>>,
 }
 
+/// Outcome of verifying SQLite recovery after a WAL torn write + power loss.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WalTornRecoveryOutcome {
+    /// SQLite cleanly rolled back the torn WAL frame and passed `PRAGMA integrity_check`.
+    CleanRollback,
+    /// SQLite failed closed with an explicit corruption/integrity error without silent divergence.
+    FailClosedDetected(String),
+}
+
+/// Outcome of verifying deterministic silent page bitrot across consecutive reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BitrotVerificationOutcome {
+    /// Bitrot persisted identically across consecutive reads and triggered fail-closed detection.
+    FailClosedDetected { first: String, second: String },
+    /// Bitrot persisted identically across reads, but SQLite reported `"ok"` (e.g. hit unused space).
+    SilentUndetected { first: String, second: String },
+}
+
 impl SimulatedDisk {
     /// Register a disk-backed directory before opening its SQLite databases.
     pub fn new(path: &Path) -> Result<Self, String> {
@@ -623,8 +649,132 @@ impl SimulatedDisk {
         state.skip_syncs = 0;
         state.nth_fault = None;
         state.sticky_fault = None;
+        state.torn_write_seed = None;
+        state.wal_torn_only = false;
+        state.bitrot_seed = None;
         state.hit = None;
         state.fatal_hit = None;
+    }
+
+    /// Arm a seed-driven WAL torn write (partial header/frame truncation on the next `-wal`
+    /// append, followed by `SQLITE_IOERR_WRITE` and preserved torn tail across power loss).
+    pub fn arm_wal_torn_write(&self, seed: u64) {
+        let mut state = lock(&self.0.state);
+        state.armed = Some(DiskFault::TornWrite);
+        state.batch = None;
+        state.skip_batches = 0;
+        state.skip_syncs = 0;
+        state.nth_fault = None;
+        state.sticky_fault = None;
+        state.torn_write_seed = Some(seed);
+        state.wal_torn_only = true;
+        state.bitrot_seed = None;
+        state.hit = None;
+        state.fatal_hit = None;
+    }
+
+    /// Arm a seed-driven silent page bitrot (deterministic 1-bit flip on `xRead` returning
+    /// `SQLITE_OK` and persisting identically across retries until overwritten).
+    pub fn arm_silent_page_bitrot(&self, seed: u64) {
+        let mut state = lock(&self.0.state);
+        state.armed = Some(DiskFault::SilentBitrot);
+        state.batch = None;
+        state.skip_batches = 0;
+        state.skip_syncs = 0;
+        state.nth_fault = None;
+        state.sticky_fault = None;
+        state.torn_write_seed = None;
+        state.wal_torn_only = false;
+        state.bitrot_seed = Some(seed);
+        state.hit = None;
+        state.fatal_hit = None;
+    }
+
+    /// Inspect all currently active persistent bitrot coordinates `(path, byte_offset, xor_mask)`
+    /// in deterministic `BTreeMap` order.
+    #[allow(dead_code)]
+    pub fn silent_bitrot_coords(&self) -> Vec<(PathBuf, usize, u8)> {
+        let state = lock(&self.0.state);
+        state
+            .silent_bitrot
+            .iter()
+            .map(|((path, off), &mask)| (path.clone(), *off, mask))
+            .collect()
+    }
+
+    /// Verify that a database recovered after a WAL torn write either cleanly rolled back the
+    /// torn frame (`PRAGMA integrity_check == "ok"`) or failed closed with a corruption error.
+    #[allow(dead_code)]
+    pub fn verify_wal_torn_write_recovery(
+        &self,
+        db_path: &Path,
+    ) -> Result<WalTornRecoveryOutcome, String> {
+        let vfs = if lock(&self.0.state).in_memory {
+            VFS_MEM_NAME
+        } else {
+            VFS_NAME
+        };
+        let conn = match rusqlite::Connection::open_with_flags_and_vfs(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+            vfs,
+        ) {
+            Ok(c) => c,
+            Err(err) => return Ok(WalTornRecoveryOutcome::FailClosedDetected(err.to_string())),
+        };
+        match conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)) {
+            Ok(res) if res == "ok" => Ok(WalTornRecoveryOutcome::CleanRollback),
+            Ok(res) => Ok(WalTornRecoveryOutcome::FailClosedDetected(res)),
+            Err(err) => Ok(WalTornRecoveryOutcome::FailClosedDetected(err.to_string())),
+        }
+    }
+
+    /// Verify that an armed `SilentBitrot` fires deterministically, persists identically across
+    /// two independent connections/reads, and triggers fail-closed SQLite corruption detection.
+    pub fn verify_silent_bitrot_fail_closed(
+        &self,
+        db_path: &Path,
+    ) -> Result<BitrotVerificationOutcome, String> {
+        let vfs = if lock(&self.0.state).in_memory {
+            VFS_MEM_NAME
+        } else {
+            VFS_NAME
+        };
+        let run_check = || -> Result<String, String> {
+            let conn = rusqlite::Connection::open_with_flags_and_vfs(
+                db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+                vfs,
+            )
+            .map_err(|e| e.to_string())?;
+            conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())
+        };
+        let first = run_check();
+        if self.hit() != Some(DiskFault::SilentBitrot) {
+            return Err("SilentBitrot did not fire on SQLite read".to_owned());
+        }
+        let second = run_check();
+        if first != second {
+            return Err(format!(
+                "SilentBitrot did not persist deterministically across retries: first={first:?} second={second:?}"
+            ));
+        }
+        match (first, second) {
+            (Ok(r1), Ok(r2)) if r1 == "ok" => Ok(BitrotVerificationOutcome::SilentUndetected {
+                first: r1,
+                second: r2,
+            }),
+            (Ok(r1), Ok(r2)) => Ok(BitrotVerificationOutcome::FailClosedDetected {
+                first: r1,
+                second: r2,
+            }),
+            (Err(e1), Err(e2)) => Ok(BitrotVerificationOutcome::FailClosedDetected {
+                first: e1,
+                second: e2,
+            }),
+            _ => unreachable!("first == second already verified"),
+        }
     }
 
     /// Arm an error for a matching batch. It is consumed when the VFS delivers the error.
@@ -642,6 +792,9 @@ impl SimulatedDisk {
         state.skip_syncs = 0;
         state.nth_fault = None;
         state.sticky_fault = None;
+        state.torn_write_seed = None;
+        state.wal_torn_only = false;
+        state.bitrot_seed = None;
         state.hit = None;
         state.fatal_hit = None;
     }
@@ -670,6 +823,9 @@ impl SimulatedDisk {
         state.skip_syncs = skip_syncs;
         state.nth_fault = None;
         state.sticky_fault = None;
+        state.torn_write_seed = None;
+        state.wal_torn_only = false;
+        state.bitrot_seed = None;
         state.hit = None;
         state.fatal_hit = None;
     }
@@ -685,6 +841,9 @@ impl SimulatedDisk {
         state.skip_batches = 0;
         state.skip_syncs = 0;
         state.sticky_fault = None;
+        state.torn_write_seed = None;
+        state.wal_torn_only = false;
+        state.bitrot_seed = None;
         state.hit = None;
         state.fatal_hit = None;
         let target_count = state.sync_counter.saturating_add(nth.max(1));
@@ -706,6 +865,9 @@ impl SimulatedDisk {
         state.skip_batches = 0;
         state.skip_syncs = 0;
         state.sticky_fault = None;
+        state.torn_write_seed = None;
+        state.wal_torn_only = false;
+        state.bitrot_seed = None;
         state.hit = None;
         state.fatal_hit = None;
         let target_count = state.write_counter.saturating_add(nth.max(1));
@@ -827,6 +989,9 @@ impl SimulatedDisk {
         state.global_dirty_epoch = state.global_dirty_epoch.saturating_add(1);
         state.channel_dirty_gen.clear();
         state.silent_bitrot.clear();
+        state.torn_write_seed = None;
+        state.wal_torn_only = false;
+        state.bitrot_seed = None;
         state.torn_wal_write = None;
         state.power_loss_active = false;
         state.pending_power_loss = None;
@@ -1011,6 +1176,9 @@ impl SimulatedDisk {
         state.skip_syncs = 0;
         state.nth_fault = None;
         state.sticky_fault = None;
+        state.torn_write_seed = None;
+        state.wal_torn_only = false;
+        state.bitrot_seed = None;
         state.hit = None;
         state.fatal_hit = None;
         state.power_loss_active = false;
@@ -1133,12 +1301,11 @@ impl SimulatedDisk {
                         let existing_len = mem_files.get(&path).map_or(0, |f| f.data.len());
                         // Avoid creating a stray 0-byte WAL file when `offset > 0` precedes the header.
                         if offset == 0 || existing_len >= 32 {
-                            let entry =
-                                mem_files.entry(path.clone()).or_insert_with(|| MemFile {
-                                    is_wal: true,
-                                    synced: None,
-                                    ..MemFile::default()
-                                });
+                            let entry = mem_files.entry(path.clone()).or_insert_with(|| MemFile {
+                                is_wal: true,
+                                synced: None,
+                                ..MemFile::default()
+                            });
                             let end = offset.saturating_add(bytes.len());
                             if entry.data.len() < end {
                                 entry.data.resize(end, 0);
@@ -1349,23 +1516,19 @@ impl SimulatedDisk {
 }
 
 fn is_sqlite_snapshot_file(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| {
-            (n == "data.sqlite" || n == "data.sqlite-wal" || n == "data.sqlite-journal")
-                && !n.ends_with("-shm")
-        })
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        (n == "data.sqlite" || n == "data.sqlite-wal" || n == "data.sqlite-journal")
+            && !n.ends_with("-shm")
+    })
 }
 
 fn is_sqlite_file_or_shm(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| {
-            n == "data.sqlite"
-                || n == "data.sqlite-wal"
-                || n == "data.sqlite-shm"
-                || n == "data.sqlite-journal"
-        })
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        n == "data.sqlite"
+            || n == "data.sqlite-wal"
+            || n == "data.sqlite-shm"
+            || n == "data.sqlite-journal"
+    })
 }
 
 fn select_reordered_dirty_subset<T>(seed: u64, mut ops: Vec<T>) -> Vec<T> {
@@ -1387,8 +1550,30 @@ fn select_reordered_dirty_subset<T>(seed: u64, mut ops: Vec<T>) -> Vec<T> {
     ops
 }
 
-fn deterministic_bitrot_coord(offset: usize, buf: &[u8]) -> (usize, u8) {
+fn deterministic_torn_prefix(bytes: usize, offset: usize, seed: Option<u64>) -> usize {
+    if bytes <= 1 {
+        return bytes;
+    }
+    let Some(seed) = seed else {
+        return bytes / 2;
+    };
+    let mut prng =
+        crate::prng::SimPrng::from_seed(seed ^ (offset as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            .fork("wal_torn");
+    // With 1/3 probability on WAL frames/headers (> 24 bytes), tear inside the 24-byte WAL
+    // frame header; otherwise choose a deterministic non-empty strict prefix in `1..bytes`.
+    if bytes > 24 && prng.below_u64(3) == 0 {
+        1 + (prng.below_u64(24) as usize)
+    } else {
+        1 + (prng.below_u64((bytes - 1) as u64) as usize)
+    }
+}
+
+fn deterministic_bitrot_coord(offset: usize, buf: &[u8], seed: Option<u64>) -> (usize, u8) {
     let mut hasher = ckb_hash::new_blake2b();
+    if let Some(seed) = seed {
+        hasher.update(&seed.to_le_bytes());
+    }
     hasher.update(&(offset as u64).to_le_bytes());
     hasher.update(buf);
     let mut digest = [0u8; 32];
@@ -1629,8 +1814,7 @@ fn vfs_for(path: &Path) -> Result<Option<VfsBinding>, String> {
     let disk = match existing {
         Some(disk) => disk,
         None => {
-            let ephemeral_enabled =
-                EPHEMERAL_MEM_DISKS.with(|slot| slot.borrow().is_some());
+            let ephemeral_enabled = EPHEMERAL_MEM_DISKS.with(|slot| slot.borrow().is_some());
             if !ephemeral_enabled {
                 return Ok(None);
             }
@@ -2171,10 +2355,11 @@ unsafe extern "C" fn read(
             let start = offset as usize;
             let mut state = lock(&tail.disk);
             if code == ffi::SQLITE_OK && bitrot_armed {
+                let bitrot_seed = state.bitrot_seed;
                 if let Some((DiskFault::SilentBitrot, _)) =
                     fault(&tail.disk, &mut state, VfsOp::Read)
                 {
-                    let (rel_idx, mask) = deterministic_bitrot_coord(start, buf);
+                    let (rel_idx, mask) = deterministic_bitrot_coord(start, buf, bitrot_seed);
                     state
                         .silent_bitrot
                         .insert((tail.path.clone(), start + rel_idx), mask);
@@ -2202,11 +2387,28 @@ unsafe extern "C" fn write(
         if state.power_loss_active {
             return ffi::SQLITE_OK;
         }
-        let (bytes, target_offset, injected_error, is_torn) =
+        let is_wal_path = state.wal_path.as_ref() == Some(&tail.path)
+            || tail
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with("-wal"));
+        let skip_wal_only_torn = state.wal_torn_only
+            && !is_wal_path
+            && matches!(state.armed, Some(DiskFault::TornWrite));
+        let torn_seed = state.torn_write_seed;
+        let (bytes, target_offset, injected_error, is_torn) = if skip_wal_only_torn {
+            (bytes, offset, None, false)
+        } else {
             match fault(&tail.disk, &mut state, VfsOp::Write) {
-                // Write a torn half-page/half-frame prefix before returning the injected error.
+                // Write a torn partial prefix before returning the injected error.
                 Some((DiskFault::TornWrite, code)) if bytes > 1 => {
-                    (bytes / 2, offset, Some(code), true)
+                    let prefix = deterministic_torn_prefix(
+                        bytes as usize,
+                        offset.max(0) as usize,
+                        torn_seed,
+                    ) as c_int;
+                    (prefix, offset, Some(code), true)
                 }
                 // PhantomWrite: silently drop the write while returning SQLITE_OK.
                 Some((DiskFault::PhantomWrite, _)) => return ffi::SQLITE_OK,
@@ -2219,7 +2421,8 @@ unsafe extern "C" fn write(
                 ),
                 Some((_, code)) => return code,
                 None => (bytes, offset, None, false),
-            };
+            }
+        };
         let Some(parent_write) = (*tail.original).xWrite else {
             return injected_error.unwrap_or(ffi::SQLITE_IOERR_WRITE);
         };
@@ -2232,12 +2435,6 @@ unsafe extern "C" fn write(
                 start.saturating_add(bytes as usize),
             );
         }
-        let is_wal_path = state.wal_path.as_ref() == Some(&tail.path)
-            || tail
-                .path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with("-wal"));
         let mut image = state.images.get_mut(&tail.path);
         if let Some(image) = image.as_deref_mut() {
             image.before_mutation(&tail.path);
@@ -2865,10 +3062,10 @@ unsafe extern "C" fn mem_read(
     if available >= amt {
         dst.copy_from_slice(&mem_file.data[start..start + amt]);
         if bitrot_armed {
-            if let Some((DiskFault::SilentBitrot, _)) =
-                fault(&handle.disk, &mut state, VfsOp::Read)
+            let bitrot_seed = state.bitrot_seed;
+            if let Some((DiskFault::SilentBitrot, _)) = fault(&handle.disk, &mut state, VfsOp::Read)
             {
-                let (rel_idx, mask) = deterministic_bitrot_coord(start, dst);
+                let (rel_idx, mask) = deterministic_bitrot_coord(start, dst, bitrot_seed);
                 state
                     .silent_bitrot
                     .insert((handle.path.clone(), start + rel_idx), mask);
@@ -2906,18 +3103,28 @@ unsafe extern "C" fn mem_write(
     if state.power_loss_active {
         return ffi::SQLITE_OK;
     }
-    let (write_len, start, injected_error, is_torn) =
+    let skip_wal_only_torn =
+        state.wal_torn_only && !handle.is_wal && matches!(state.armed, Some(DiskFault::TornWrite));
+    let torn_seed = state.torn_write_seed;
+    let (write_len, start, injected_error, is_torn) = if skip_wal_only_torn {
+        (bytes as usize, offset as usize, None, false)
+    } else {
         match fault(&handle.disk, &mut state, VfsOp::Write) {
             Some((DiskFault::TornWrite, code)) if bytes > 1 => {
-                ((bytes / 2) as usize, offset as usize, Some(code), true)
+                let prefix = deterministic_torn_prefix(bytes as usize, offset as usize, torn_seed);
+                (prefix, offset as usize, Some(code), true)
             }
             Some((DiskFault::PhantomWrite, _)) => return ffi::SQLITE_OK,
-            Some((DiskFault::MisdirectPage, _)) => {
-                (bytes as usize, misdirect_offset(offset as usize), None, false)
-            }
+            Some((DiskFault::MisdirectPage, _)) => (
+                bytes as usize,
+                misdirect_offset(offset as usize),
+                None,
+                false,
+            ),
             Some((_, code)) => return code,
             None => (bytes as usize, offset as usize, None, false),
-        };
+        }
+    };
     let end = start + write_len;
     clear_bitrot_in_range(&mut state.silent_bitrot, &handle.path, start, end);
     let src = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), write_len) };
@@ -3984,7 +4191,10 @@ mod tests {
         disk.clear();
         disk.restore_disk_snapshot(&clean_snap).unwrap();
         let restored = Store::open_db(temp.path()).unwrap();
-        assert_eq!(restored.get([b'r', 17]).as_deref(), Some([17 ^ 0x5A; 256].as_slice()));
+        assert_eq!(
+            restored.get([b'r', 17]).as_deref(),
+            Some([17 ^ 0x5A; 256].as_slice())
+        );
     }
 
     #[test]

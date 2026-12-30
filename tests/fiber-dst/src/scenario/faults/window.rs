@@ -105,6 +105,9 @@ impl FaultWindow {
             Fault::ClogLink { .. } => "link-clog",
             Fault::CorruptWireBytes { .. } => "corrupt-wire-bytes",
             Fault::FreezeNode { .. } => "freeze-node",
+            Fault::AsymmetricPartition { .. } => "asymmetric_partition",
+            Fault::FrameReplay { .. } => "frame_replay",
+            Fault::WalTornWrite { .. } => "wal_torn_write",
         }
     }
 

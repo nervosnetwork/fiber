@@ -1,5 +1,8 @@
+#[cfg(test)]
+mod tests;
+
 use std::cell::{Cell, RefCell};
-use std::collections::{hash_map::DefaultHasher, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::io;
@@ -368,8 +371,7 @@ impl Trace {
                 let bytes = inner.scratch.as_bytes();
                 let mut i = 0;
                 while i + 64 <= bytes.len() {
-                    if bytes[i].is_ascii_hexdigit()
-                        && (i == 0 || !bytes[i - 1].is_ascii_hexdigit())
+                    if bytes[i].is_ascii_hexdigit() && (i == 0 || !bytes[i - 1].is_ascii_hexdigit())
                     {
                         let mut end = i;
                         while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
@@ -808,6 +810,60 @@ pub(crate) enum GossipLinkFault {
     PartialFrameEof,
 }
 
+/// Maximum number of recent protocol frames retained per directed link `(from, to)`
+/// for deterministic historical frame replay.
+pub(crate) const FRAME_REPLAY_CAPACITY: usize = 32;
+
+/// Bounded, deterministic FIFO ring buffer of captured protocol frame bytes for one directed link.
+#[derive(Clone, Debug)]
+pub(crate) struct FrameReplayBuffer {
+    capacity: usize,
+    frames: VecDeque<Vec<u8>>,
+}
+
+impl Default for FrameReplayBuffer {
+    fn default() -> Self {
+        Self::new(FRAME_REPLAY_CAPACITY)
+    }
+}
+
+impl FrameReplayBuffer {
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            frames: VecDeque::with_capacity(cap),
+        }
+    }
+
+    pub fn record(&mut self, frame_bytes: Vec<u8>) {
+        if frame_bytes.is_empty() || frame_bytes.len() > MAX_FRAME_SIZE {
+            return;
+        }
+        if self.frames.len() >= self.capacity {
+            self.frames.pop_front();
+        }
+        self.frames.push_back(frame_bytes);
+    }
+
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    pub fn select_frame(&self, prng: &mut crate::prng::SimPrng) -> Option<&[u8]> {
+        if self.frames.is_empty() {
+            return None;
+        }
+        let idx = prng.below_u64(self.frames.len() as u64) as usize;
+        self.frames.get(idx).map(Vec::as_slice)
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct LinkControl {
     reset: watch::Sender<()>,
@@ -849,9 +905,73 @@ pub(crate) struct LinkControl {
     clog_dropped_frames: Rc<Cell<u64>>,
     corrupt_bytes: Rc<Cell<Option<CorruptBytesRule>>>,
     corrupted_frames: Rc<Cell<u64>>,
+    asymmetric_partition: Rc<Cell<bool>>,
+    asymmetric_dropped_frames: Rc<Cell<u64>>,
+    frame_history: Rc<RefCell<FrameReplayBuffer>>,
+    replayed_frames: Rc<Cell<u64>>,
 }
 
 impl LinkControl {
+    /// Enable strict one-way frame drop on this directed link (`from -> to`) while leaving
+    /// the reverse direction (`to -> from`) completely open and deliverable.
+    pub fn asymmetric_partition(&self) {
+        self.asymmetric_partition.set(true);
+    }
+
+    /// Heal a previously enabled one-way asymmetric partition on this directed link.
+    pub fn heal_asymmetric_partition(&self) {
+        self.asymmetric_partition.set(false);
+    }
+
+    #[allow(dead_code)]
+    pub fn is_asymmetric_partitioned(&self) -> bool {
+        self.asymmetric_partition.get()
+    }
+
+    pub fn asymmetric_dropped_frames(&self) -> u64 {
+        self.asymmetric_dropped_frames.get()
+    }
+
+    pub(crate) fn should_asymmetric_drop(&self) -> bool {
+        if self.asymmetric_partition.get() {
+            self.asymmetric_dropped_frames
+                .set(self.asymmetric_dropped_frames.get().saturating_add(1));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Record an observed protocol frame's molecule bytes into this link's bounded replay ring buffer.
+    pub fn record_protocol_frame(&self, bytes: &[u8]) {
+        self.frame_history.borrow_mut().record(bytes.to_vec());
+    }
+
+    /// Number of historical protocol frames currently buffered for replay on this link.
+    pub fn recorded_frame_count(&self) -> usize {
+        self.frame_history.borrow().len()
+    }
+
+    /// Cumulative number of historical frames re-injected onto this link.
+    pub fn replayed_frames(&self) -> u64 {
+        self.replayed_frames.get()
+    }
+
+    /// Deterministically select a historical frame from this link's ring buffer via `prng`
+    /// and enqueue it for wire re-injection (`from -> to`).
+    pub fn replay_historical_frame(&self, prng: &mut crate::prng::SimPrng) -> Option<FiberMessage> {
+        let selected = self
+            .frame_history
+            .borrow()
+            .select_frame(prng)
+            .map(<[u8]>::to_vec)?;
+        let message = FiberMessage::from_molecule_slice(&selected).ok()?;
+        self.push_wire_action(InjectedWireAction::SendFrame(message.clone()));
+        self.replayed_frames
+            .set(self.replayed_frames.get().saturating_add(1));
+        Some(message)
+    }
+
     pub fn set_clogged_until(&self, until: Option<Duration>) {
         self.clogged_until.send_replace(until);
     }
@@ -881,8 +1001,7 @@ impl LinkControl {
         rule.remaining -= 1;
         let out_seed = rule.seed;
         rule.seed = rule.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        self.corrupt_bytes
-            .set((rule.remaining > 0).then_some(rule));
+        self.corrupt_bytes.set((rule.remaining > 0).then_some(rule));
         self.corrupted_frames
             .set(self.corrupted_frames.get().saturating_add(1));
         Some((rule.mode, out_seed))
@@ -1804,6 +1923,16 @@ impl Host {
                         self.freeze_pauses.fetch_add(1, Ordering::Relaxed);
                     }
                     let _ = frozen_wr.wait_for(|f| !*f).await;
+                    if peer.control.should_asymmetric_drop() {
+                        record(
+                            &self.trace,
+                            format_args!(
+                                "{} asymmetric-partition dropped gossip frame to {}",
+                                NAMES[self.index], NAMES[peer.index]
+                            ),
+                        );
+                        continue;
+                    }
                     if peer.control.should_base_drop() {
                         record(
                             &self.trace,
@@ -2392,6 +2521,20 @@ impl Host {
                 let frame_delay = control.next_frame_delay();
                 let decoded = FiberMessage::from_molecule_slice(&bytes)
                     .map_err(|err| anyhow!("decode outbound FiberMessage: {err}"))?;
+                if !matches!(decoded, FiberMessage::Init(_)) {
+                    control.record_protocol_frame(&bytes);
+                }
+                if control.should_asymmetric_drop() {
+                    let kind = frame_kind(&decoded);
+                    record(
+                        &self.trace,
+                        format_args!(
+                            "{} asymmetric-partition dropped peer frame to {} {kind}",
+                            NAMES[self.index], NAMES[peer.index]
+                        ),
+                    );
+                    continue;
+                }
                 if let FiberMessage::ChannelNormalOperation(
                     FiberChannelMessage::AnnouncementSignatures(ann),
                 ) = &decoded
@@ -2579,6 +2722,54 @@ fn frame_kind(message: &FiberMessage) -> String {
         }
         FiberMessage::ChannelNormalOperation(message) => message.to_string(),
     }
+}
+
+/// Enable an asymmetric one-way partition dropping all frames strictly in direction `from -> to`
+/// while leaving `to -> from` completely open.
+#[allow(dead_code)]
+pub(crate) fn asymmetric_partition(
+    links: &BTreeMap<(usize, usize), LinkControl>,
+    from: usize,
+    to: usize,
+) -> bool {
+    if let Some(control) = links.get(&(from, to)) {
+        control.asymmetric_partition();
+        true
+    } else {
+        false
+    }
+}
+
+/// Heal an asymmetric one-way partition on `from -> to`, restoring bidirectional flow.
+#[allow(dead_code)]
+pub(crate) fn heal_asymmetric_partition(
+    links: &BTreeMap<(usize, usize), LinkControl>,
+    from: usize,
+    to: usize,
+) -> bool {
+    if let Some(control) = links.get(&(from, to)) {
+        control.heal_asymmetric_partition();
+        true
+    } else {
+        false
+    }
+}
+
+/// Optionally record a newly observed frame on `(from, to)` and deterministically replay a
+/// historical frame from `(from, to)`'s ring buffer onto the wire.
+#[allow(dead_code)]
+pub(crate) fn record_and_replay_frame(
+    links: &BTreeMap<(usize, usize), LinkControl>,
+    from: usize,
+    to: usize,
+    frame_bytes: Option<&[u8]>,
+    prng: &mut crate::prng::SimPrng,
+) -> Option<FiberMessage> {
+    let control = links.get(&(from, to))?;
+    if let Some(bytes) = frame_bytes {
+        control.record_protocol_frame(bytes);
+    }
+    control.replay_historical_frame(prng)
 }
 
 pub(crate) fn send<M: ractor::Message>(actor: &ActorRef<M>, message: M) -> Result<()> {

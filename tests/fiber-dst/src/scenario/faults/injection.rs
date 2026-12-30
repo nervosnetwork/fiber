@@ -147,6 +147,25 @@ pub(in crate::scenario) enum Fault {
         node: usize,
         duration: Duration,
     },
+    /// Strict one-way link-level asymmetric partition: drop all outbound Fiber & gossip frames
+    /// in direction `from -> to` while leaving `to -> from` completely open and deliverable.
+    AsymmetricPartition {
+        from: usize,
+        to: usize,
+    },
+    /// Generic protocol frame replay: deterministically pick a historical frame from `(from, to)`'s
+    /// bounded ring buffer via `SimPrng` and re-inject it onto the wire.
+    FrameReplay {
+        from: usize,
+        to: usize,
+        seed: u64,
+    },
+    /// Seed-driven WAL torn write on a node's SQLite VFS (partial WAL header/frame truncation
+    /// followed by `SQLITE_IOERR_WRITE` and preserved torn tail across power loss).
+    WalTornWrite {
+        node: usize,
+        seed: u64,
+    },
 }
 
 #[allow(dead_code)]
@@ -297,6 +316,19 @@ pub(in crate::scenario) enum Injection {
         mailbox: Option<MailboxDelay>,
         previously_paused: u64,
     },
+    AsymmetricPartition {
+        control: LinkControl,
+        previously_dropped: u64,
+        from: usize,
+        to: usize,
+    },
+    FrameReplay {
+        control: LinkControl,
+        previously_replayed: u64,
+    },
+    WalTornWrite {
+        node: usize,
+    },
 }
 
 impl Fault {
@@ -349,8 +381,10 @@ impl Fault {
                         None => tower.access.set(fault),
                     }
                     if let Some(actor) = tower.actor.borrow().clone() {
-                        let _ =
-                            crate::host::send(&actor, fnn::watchtower::WatchtowerMessage::PeriodicCheck);
+                        let _ = crate::host::send(
+                            &actor,
+                            fnn::watchtower::WatchtowerMessage::PeriodicCheck,
+                        );
                     }
                 }
                 Injection::WatchtowerChain {
@@ -747,8 +781,8 @@ impl Fault {
                 }
             }
             Self::FreezeNode { node, duration } => {
-                let previously_paused = harness.node_freeze_pauses[node]
-                    .load(std::sync::atomic::Ordering::Relaxed);
+                let previously_paused =
+                    harness.node_freeze_pauses[node].load(std::sync::atomic::Ordering::Relaxed);
                 harness.set_node_frozen(node, true);
                 let mailbox = harness.nodes.borrow()[node]
                     .node
@@ -759,6 +793,31 @@ impl Fault {
                     mailbox,
                     previously_paused,
                 }
+            }
+            Self::AsymmetricPartition { from, to } => {
+                let control = harness.links[&(from, to)].clone();
+                let previously_dropped = control.asymmetric_dropped_frames();
+                control.asymmetric_partition();
+                Injection::AsymmetricPartition {
+                    control,
+                    previously_dropped,
+                    from,
+                    to,
+                }
+            }
+            Self::FrameReplay { from, to, seed } => {
+                let control = harness.links[&(from, to)].clone();
+                let previously_replayed = control.replayed_frames();
+                let mut prng = crate::prng::SimPrng::from_seed(seed).fork("frame_replay");
+                let _ = control.replay_historical_frame(&mut prng);
+                Injection::FrameReplay {
+                    control,
+                    previously_replayed,
+                }
+            }
+            Self::WalTornWrite { node, seed } => {
+                harness.disks[node].arm_wal_torn_write(seed);
+                Injection::WalTornWrite { node }
             }
             Self::FloodWire {
                 from,
@@ -796,17 +855,14 @@ impl Injection {
                 first_hit,
                 request,
                 fault,
-            } => harness
-                .tower_hits
-                .get(*node)
-                .is_some_and(|hits| {
-                    hits[*first_hit..].iter().any(|hit| {
-                        hit.fault == *fault
-                            && request.is_none_or(|(endpoint, name)| {
-                                hit.endpoint == endpoint && hit.request == name
-                            })
-                    })
-                }),
+            } => harness.tower_hits.get(*node).is_some_and(|hits| {
+                hits[*first_hit..].iter().any(|hit| {
+                    hit.fault == *fault
+                        && request.is_none_or(|(endpoint, name)| {
+                            hit.endpoint == endpoint && hit.request == name
+                        })
+                })
+            }),
             Self::Sqlite { node, fault } => harness.disks[*node].hit() == Some(*fault),
             Self::WatchtowerSqlite { node, fault } => {
                 harness.watchtower_disks[*node].hit() == Some(*fault)
@@ -891,10 +947,19 @@ impl Injection {
                 previously_paused,
             } => {
                 mailbox.as_ref().is_some_and(|m| m.hits() > 0)
-                    || harness.node_freeze_pauses[*node]
-                        .load(std::sync::atomic::Ordering::Relaxed)
+                    || harness.node_freeze_pauses[*node].load(std::sync::atomic::Ordering::Relaxed)
                         > *previously_paused
             }
+            Self::AsymmetricPartition {
+                control,
+                previously_dropped,
+                ..
+            } => control.asymmetric_dropped_frames() > *previously_dropped,
+            Self::FrameReplay {
+                control,
+                previously_replayed,
+            } => control.replayed_frames() > *previously_replayed,
+            Self::WalTornWrite { node } => harness.disks[*node].hit() == Some(DiskFault::TornWrite),
         }
     }
 
@@ -929,6 +994,9 @@ impl Injection {
     pub(in crate::scenario) fn fatal_sqlite_hit(&self, harness: &Harness) -> bool {
         match *self {
             Self::Sqlite { node, fault } => harness.disks[node].fatal_hit() == Some(fault),
+            Self::WalTornWrite { node } => {
+                harness.disks[node].fatal_hit() == Some(DiskFault::TornWrite)
+            }
             Self::WatchtowerSqlite { node, fault } => {
                 harness.watchtower_disks[node].fatal_hit() == Some(fault)
             }
@@ -937,8 +1005,9 @@ impl Injection {
     }
 
     pub(in crate::scenario) fn stop_after_sqlite_fault(self, harness: &mut Harness) {
-        let Self::Sqlite { node, .. } = self else {
-            unreachable!("expected SQLite injection");
+        let node = match self {
+            Self::Sqlite { node, .. } | Self::WalTornWrite { node } => node,
+            _ => unreachable!("expected SQLite injection"),
         };
         assert!(self.hit(harness), "SQLite fault must hit before crashing");
         let _ = harness.disks[node].begin_power_loss();
@@ -1093,6 +1162,28 @@ impl Injection {
             Self::FreezeNode { node, mailbox, .. } => {
                 drop(mailbox);
                 harness.set_node_frozen(node, false);
+            }
+            Self::AsymmetricPartition {
+                control,
+                previously_dropped,
+                from,
+                to,
+            } => {
+                control.heal_asymmetric_partition();
+                if control.asymmetric_dropped_frames() > previously_dropped {
+                    // Dropped application frames over a live TCP stream require a clean reconnect
+                    // so channel state resynchronizes via `ReestablishChannelV2`.
+                    harness.reset_link(from, to);
+                }
+            }
+            Self::FrameReplay { .. } => {}
+            Self::WalTornWrite { node } => {
+                if harness.disks[node].fatal_hit() == Some(DiskFault::TornWrite) {
+                    self.stop_after_sqlite_fault(harness);
+                    harness.restart(node);
+                } else if harness.disks[node].fatal_hit().is_none() {
+                    harness.disks[node].clear();
+                }
             }
         }
     }

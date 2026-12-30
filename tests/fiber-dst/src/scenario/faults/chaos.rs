@@ -134,12 +134,18 @@ fn active_label_category(label: &str) -> Option<FaultCategory> {
     {
         return Some(FaultCategory::Watchtower);
     }
-    if label.starts_with("sqlite") || label == "startup-reconcile-sqlite" {
+    if label.starts_with("sqlite")
+        || matches!(
+            label,
+            "startup-reconcile-sqlite" | "wal_torn_write" | "silent_page_bitrot"
+        )
+    {
         return Some(FaultCategory::Storage);
     }
     match label {
         "crash" | "freeze-node" => Some(FaultCategory::Crash),
         "partition"
+        | "asymmetric_partition"
         | "eclipse-partition"
         | "nontransitive-partition"
         | "bisection-partition" => Some(FaultCategory::Partition),
@@ -347,6 +353,7 @@ struct PaymentWave {
     read_io_fired: bool,
     nontransitive_fired: bool,
     corrupt_wire_count: usize,
+    silent_bitrot_probes: usize,
     large_wave: bool,
     snapshot_ticks: u64,
 }
@@ -553,6 +560,7 @@ impl Chaos {
             read_io_fired: false,
             nontransitive_fired: false,
             corrupt_wire_count: 0,
+            silent_bitrot_probes: 0,
             large_wave: planned_orders > 256,
             snapshot_ticks: 0,
         });
@@ -1183,7 +1191,8 @@ impl Chaos {
                 // Targeted R10-D3 fault: pre-arm upstream fail-path pause points right before
                 // `CancelInvoice` sends `RemoveTlc(Fail)` + `CommitmentSigned` to the upstream
                 // peer.
-                let Some(peer_idx) = harness.peers.iter().position(|pk| *pk == remote_pubkey) else {
+                let Some(peer_idx) = harness.peers.iter().position(|pk| *pk == remote_pubkey)
+                else {
                     return Ok(());
                 };
                 if !self.node_can_fault_for(harness, peer_idx, FaultCategory::ProtocolPause) {
@@ -1193,9 +1202,8 @@ impl Chaos {
                     return Ok(());
                 };
                 let mut candidates = Vec::with_capacity(2);
-                let peer_has_forwarded_tlc = harness
-                    .channel(peer_idx, &channel)
-                    .is_some_and(|st| {
+                let peer_has_forwarded_tlc =
+                    harness.channel(peer_idx, &channel).is_some_and(|st| {
                         st.tlc_state
                             .offered_tlcs
                             .tlcs
@@ -1411,8 +1419,8 @@ impl Chaos {
                 .filter(|&node| self.node_can_fault_for(harness, node, FaultCategory::Storage))
                 .collect();
             eligible.shuffle(&mut self.rng);
-            let Some((node, (label, batch))) =
-                snapshot.find_live_channel(eligible.into_iter(), |store, state| {
+            let Some((node, (label, batch))) = snapshot
+                .find_live_channel(eligible.into_iter(), |store, state| {
                     batch_target(kind, store, state)
                 })
             else {
@@ -1544,10 +1552,7 @@ impl Chaos {
                                         self.rng.random_range(15..=35),
                                     )),
                                 ),
-                                1 => (
-                                    None,
-                                    ChainFault::IndexerLag(self.rng.random_range(1..=5)),
-                                ),
+                                1 => (None, ChainFault::IndexerLag(self.rng.random_range(1..=5))),
                                 2 => (
                                     Some((
                                         crate::chain_fault::ChainEndpoint::Watchtower,
@@ -1620,7 +1625,8 @@ impl Chaos {
                         let wt_server = Self::resolve_watchtower_node(harness, node);
                         if !watchtower_chain_offline
                             && !watchtower_sqlite_armed
-                            && !self.has_active_node_fault_in(wt_server, &[FaultCategory::Watchtower])
+                            && !self
+                                .has_active_node_fault_in(wt_server, &[FaultCategory::Watchtower])
                             && !channel_already_settled
                             && !already_has_wt_cut
                             && harness.node_available(node)
@@ -1653,7 +1659,9 @@ impl Chaos {
                         .active
                         .iter()
                         .any(|a| a.target == Target::Node(node) && a.label == "chain-fault");
-                    if !has_node_chain && harness.node_available(node) && self.rng.random_ratio(1, 2)
+                    if !has_node_chain
+                        && harness.node_available(node)
+                        && self.rng.random_ratio(1, 2)
                     {
                         let fault = ChainFault::IndexerLag(self.rng.random_range(1..=4));
                         harness.note(format_args!(
@@ -1811,10 +1819,7 @@ impl Chaos {
     }
 
     fn active_categories(&self) -> BTreeSet<FaultCategory> {
-        let need_read_io = self
-            .payment_wave
-            .as_ref()
-            .is_some_and(|w| !w.read_io_fired);
+        let need_read_io = self.payment_wave.as_ref().is_some_and(|w| !w.read_io_fired);
         let mut categories: BTreeSet<FaultCategory> = self
             .active
             .iter()
@@ -1901,7 +1906,9 @@ impl Chaos {
                             .is_none_or(|w| w.post_expiry_only_until.is_none_or(|u| now >= u))
                         && !already_armed
                         && self.protected_node != Some(node)
-                        && !self.protected_open.is_some_and(|(a, b)| node == a || node == b)
+                        && !self
+                            .protected_open
+                            .is_some_and(|(a, b)| node == a || node == b)
                         && harness.disks[node].fatal_hit().is_none()
                         && !self.has_active_node_fault_in(
                             node,
@@ -1968,6 +1975,12 @@ impl Chaos {
                             | "opening-chain-timeout"
                     ) {
                         coverage.record_fired(format!("chaos:{}", active.label), 1);
+                        if matches!(
+                            active.label,
+                            "asymmetric_partition" | "frame_replay" | "wal_torn_write"
+                        ) {
+                            coverage.hit(active.label);
+                        }
                     }
                 } else {
                     if let Some(batch_idx) = batch_label_index(active.label) {
@@ -1976,12 +1989,18 @@ impl Chaos {
                         }
                     }
                     // Speculative directional/traffic-gated windows (`link-clog`,
-                    // `corrupt-wire-bytes`, `freeze-node`) disarm cleanly when no matching frame
-                    // or actor message crossed the node/direction during the short window so
+                    // `corrupt-wire-bytes`, `freeze-node`, `asymmetric_partition`,
+                    // `frame_replay`, `wal_torn_write`) disarm cleanly when no matching frame,
+                    // WAL write, or actor message crossed during the short window so
                     // `--assert-coverage` stays 100% honest without false vacuity failures.
                     if matches!(
                         active.label,
-                        "link-clog" | "corrupt-wire-bytes" | "freeze-node"
+                        "link-clog"
+                            | "corrupt-wire-bytes"
+                            | "freeze-node"
+                            | "asymmetric_partition"
+                            | "frame_replay"
+                            | "wal_torn_write"
                     ) {
                         coverage.disarm(format!("chaos:{}", active.label));
                     }
@@ -2004,9 +2023,10 @@ impl Chaos {
                     && self.rng.random_ratio(1, 3)
                 {
                     if let Target::Node(node) = active.target {
-                        let has_reest = self.cuts.iter().any(|c| {
-                            matches!(c.point, ProtocolPoint::ReestablishBeforePersist)
-                        });
+                        let has_reest = self
+                            .cuts
+                            .iter()
+                            .any(|c| matches!(c.point, ProtocolPoint::ReestablishBeforePersist));
                         if !has_reest && self.cuts.len() >= 3 {
                             if let Some(evict_idx) = self.cuts.iter().position(|c| {
                                 !is_tier1_payment_cut(c.point)
@@ -2508,7 +2528,7 @@ impl Chaos {
                     let roll = self
                         .eclipse_rng
                         .as_mut()
-                        .map(|rng| rng.random_range(0..8u8));
+                        .map(|rng| rng.random_range(0..10u8));
                     if matches!(roll, Some(0..=1))
                         && self.launch_bisection_partition(harness, coverage, now)?
                     {
@@ -2521,6 +2541,11 @@ impl Chaos {
                     }
                     if matches!(roll, Some(4..=5))
                         && self.launch_nontransitive_partition(harness, coverage, now)?
+                    {
+                        return Ok(true);
+                    }
+                    if matches!(roll, Some(6..=7))
+                        && self.launch_asymmetric_partition(harness, coverage, now)?
                     {
                         return Ok(true);
                     }
@@ -3053,9 +3078,7 @@ impl Chaos {
             .links
             .keys()
             .copied()
-            .filter(|&(u, v)| {
-                u < v && (island_a.contains(&u) != island_a.contains(&v))
-            })
+            .filter(|&(u, v)| u < v && (island_a.contains(&u) != island_a.contains(&v)))
             .collect();
         if cut_edges.is_empty() {
             return Ok(false);
@@ -3087,7 +3110,11 @@ impl Chaos {
             coverage.hit("chaos:bisection-symmetric");
         }
         for (idx, (u, v)) in cut_edges.into_iter().enumerate() {
-            let (from, to) = if island_a.contains(&u) { (u, v) } else { (v, u) };
+            let (from, to) = if island_a.contains(&u) {
+                (u, v)
+            } else {
+                (v, u)
+            };
             let injection = Fault::Partition { from, to, one_way }.inject(harness)?;
             let label = if idx == 0 {
                 "bisection-partition"
@@ -3156,10 +3183,7 @@ impl Chaos {
         }
         if category == FaultCategory::Crash {
             return !self.cuts.iter().any(|cut| cut.node == node)
-                && !self
-                    .external_reservations
-                    .iter()
-                    .any(|&(n, _)| n == node)
+                && !self.external_reservations.iter().any(|&(n, _)| n == node)
                 && !self.active.iter().any(|active| {
                     active.target == Target::Node(node)
                         && (active.label == "crash"
@@ -3176,10 +3200,7 @@ impl Chaos {
         }
         if category == FaultCategory::ProtocolPause {
             return !self.cuts.iter().any(|cut| cut.node == node)
-                && !self
-                    .external_reservations
-                    .iter()
-                    .any(|&(n, _)| n == node)
+                && !self.external_reservations.iter().any(|&(n, _)| n == node)
                 && !self.active.iter().any(|active| {
                     active.target == Target::Node(node)
                         && (active.label == "crash"
@@ -3571,10 +3592,43 @@ impl Chaos {
             DiskFault::Locked,
             DiskFault::Busy,
         ];
-        let need_read_io = self
-            .payment_wave
-            .as_ref()
-            .is_some_and(|w| !w.read_io_fired);
+        let need_read_io = self.payment_wave.as_ref().is_some_and(|w| !w.read_io_fired);
+        let can_bitrot_probe = !need_read_io
+            && self
+                .payment_wave
+                .as_ref()
+                .is_some_and(|w| w.silent_bitrot_probes < 2);
+        if can_bitrot_probe && rng.random_ratio(1, 6) {
+            let bitrot_seed = rng.next_u64();
+            if let Some(wave) = self.payment_wave.as_mut() {
+                wave.silent_bitrot_probes += 1;
+            }
+            if run_bounded_silent_bitrot_probe(harness, coverage, node, bitrot_seed)? {
+                self.fired_categories.insert(FaultCategory::Storage);
+                return Ok(true);
+            }
+        }
+        if !need_read_io && rng.random_ratio(1, 5) {
+            let torn_seed = rng.next_u64();
+            let length = rng.random_range(120..=260);
+            harness.note(format_args!(
+                "chaos wal_torn_write {} seed={torn_seed:#x} duration={length}ms",
+                NAMES[node]
+            ));
+            coverage.arm("chaos:wal_torn_write");
+            let injection = Fault::WalTornWrite {
+                node,
+                seed: torn_seed,
+            }
+            .inject(harness)?;
+            self.active.push(Active {
+                target: Target::Node(node),
+                ends: now + Duration::from_millis(length),
+                fault: injection,
+                label: "wal_torn_write",
+            });
+            return Ok(true);
+        }
         let disk_fault = if need_read_io
             || (self.profile == FaultProfile::RelayCrashStorm && rng.random_ratio(1, 2))
         {
@@ -3775,7 +3829,10 @@ impl Chaos {
                     win.target.touches_unordered_link(pair.0, pair.1)
                         && matches!(
                             win.label,
-                            "partition" | "eclipse-partition" | "nontransitive-partition" | "disconnect"
+                            "partition"
+                                | "eclipse-partition"
+                                | "nontransitive-partition"
+                                | "disconnect"
                         )
                 })
         };
@@ -3860,6 +3917,64 @@ impl Chaos {
         Ok(true)
     }
 
+    /// Strict one-way link-level asymmetric partition: drop all outbound Fiber & gossip frames
+    /// in direction `from -> to` while leaving `to -> from` completely open and deliverable.
+    fn launch_asymmetric_partition(
+        &mut self,
+        harness: &mut Harness,
+        coverage: &crate::oracle::CoverageTracker,
+        now: Duration,
+    ) -> Result<bool> {
+        let directed_links: Vec<(usize, usize)> = harness
+            .links
+            .keys()
+            .copied()
+            .filter(|&(from, to)| {
+                let (a, b) = (from.min(to), from.max(to));
+                harness.link(a, b)
+                    && harness.node_available(a)
+                    && harness.node_available(b)
+                    && self.protected_open != Some((a, b))
+                    && self.protected_node != Some(a)
+                    && self.protected_node != Some(b)
+                    && !self
+                        .active
+                        .iter()
+                        .any(|w| w.target.conflicts_directed(from, to))
+            })
+            .collect();
+        let active_links: Vec<(usize, usize)> = directed_links
+            .iter()
+            .copied()
+            .filter(|&(from, to)| link_has_active_traffic(harness, from.min(to), from.max(to)))
+            .collect();
+        let pool = if !active_links.is_empty() {
+            active_links
+        } else {
+            directed_links
+        };
+        let Some(rng) = self.eclipse_rng.as_mut() else {
+            return Ok(false);
+        };
+        let Some((from, to)) = pool.into_iter().choose(rng) else {
+            return Ok(false);
+        };
+        let length = rng.random_range(80..=220);
+        harness.note(format_args!(
+            "chaos asymmetric_partition {}->{} (reverse {}->{} open) duration={length}ms",
+            NAMES[from], NAMES[to], NAMES[to], NAMES[from]
+        ));
+        coverage.arm("chaos:asymmetric_partition");
+        let injection = Fault::AsymmetricPartition { from, to }.inject(harness)?;
+        self.active.push(Active {
+            target: Target::DirectedLink(from, to),
+            ends: now + Duration::from_millis(length),
+            fault: injection,
+            label: "asymmetric_partition",
+        });
+        Ok(true)
+    }
+
     fn launch_adversarial(
         &mut self,
         harness: &mut Harness,
@@ -3912,10 +4027,26 @@ impl Chaos {
         } else {
             FrameMatcher::any()
         };
-        let choice = rng.random_range(0..4);
+        let choice = rng.random_range(0..5);
 
         let mut reset_after_arm = false;
         let (fault, label, length): (Fault, &'static str, u64) = match choice {
+            4 if harness
+                .links
+                .get(&(from, to))
+                .is_some_and(|ctrl| ctrl.recorded_frame_count() > 0) =>
+            {
+                let replay_seed = rng.next_u64();
+                (
+                    Fault::FrameReplay {
+                        from,
+                        to,
+                        seed: replay_seed,
+                    },
+                    "frame_replay",
+                    40,
+                )
+            }
             0 => {
                 let delay_ms = rng.random_range(25..=250);
                 let out_of_order = rng.random_ratio(1, 2);
@@ -4030,6 +4161,45 @@ impl Chaos {
         });
         Ok(true)
     }
+}
+
+fn run_bounded_silent_bitrot_probe(
+    harness: &Harness,
+    coverage: &crate::oracle::CoverageTracker,
+    node: usize,
+    seed: u64,
+) -> Result<bool> {
+    let Ok(snapshot) = harness.disks[node].snapshot_disk() else {
+        return Ok(false);
+    };
+    let Ok(temp) = tempfile::tempdir() else {
+        return Ok(false);
+    };
+    let Ok(rebased) = snapshot.rebased_to(temp.path()) else {
+        return Ok(false);
+    };
+    let Ok(scratch_disk) = crate::sqlite_vfs::SimulatedDisk::new_in_memory(temp.path()) else {
+        return Ok(false);
+    };
+    if scratch_disk.restore_disk_snapshot(&rebased).is_err() {
+        return Ok(false);
+    }
+    let db_path = temp.path().join("data.sqlite");
+    if !crate::sqlite_vfs::db_exists(&db_path) {
+        return Ok(false);
+    }
+    scratch_disk.arm_silent_page_bitrot(seed);
+    let outcome = scratch_disk
+        .verify_silent_bitrot_fail_closed(&db_path)
+        .map_err(|err| anyhow::anyhow!("silent_page_bitrot probe on {}: {err}", NAMES[node]))?;
+    harness.note(format_args!(
+        "chaos silent_page_bitrot {} seed={seed:#x} outcome={outcome:?}",
+        NAMES[node]
+    ));
+    coverage.arm("chaos:silent_page_bitrot");
+    coverage.record_fired("chaos:silent_page_bitrot", 1);
+    coverage.hit("silent_page_bitrot");
+    Ok(true)
 }
 
 fn channel_is_public(harness: &Harness, a: usize, b: usize, channel: Hash256) -> bool {
