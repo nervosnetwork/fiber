@@ -735,46 +735,52 @@ impl SimulatedDisk {
         &self,
         db_path: &Path,
     ) -> Result<BitrotVerificationOutcome, String> {
-        let vfs = if lock(&self.0.state).in_memory {
+        let in_memory = lock(&self.0.state).in_memory;
+        let vfs = if in_memory {
+            let _ = MEM_VFS.get_or_init(register_mem_vfs);
             VFS_MEM_NAME
         } else {
+            let _ = VFS.get_or_init(register);
             VFS_NAME
         };
-        let run_check = || -> Result<String, String> {
-            let conn = rusqlite::Connection::open_with_flags_and_vfs(
-                db_path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-                vfs,
-            )
-            .map_err(|e| e.to_string())?;
-            conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
-                .map_err(|e| e.to_string())
-        };
-        let first = run_check();
-        if self.hit() != Some(DiskFault::SilentBitrot) {
-            return Err("SilentBitrot did not fire on SQLite read".to_owned());
-        }
-        let second = run_check();
-        if first != second {
-            return Err(format!(
-                "SilentBitrot did not persist deterministically across retries: first={first:?} second={second:?}"
-            ));
-        }
-        match (first, second) {
-            (Ok(r1), Ok(r2)) if r1 == "ok" => Ok(BitrotVerificationOutcome::SilentUndetected {
-                first: r1,
-                second: r2,
-            }),
-            (Ok(r1), Ok(r2)) => Ok(BitrotVerificationOutcome::FailClosedDetected {
-                first: r1,
-                second: r2,
-            }),
-            (Err(e1), Err(e2)) => Ok(BitrotVerificationOutcome::FailClosedDetected {
-                first: e1,
-                second: e2,
-            }),
-            _ => unreachable!("first == second already verified"),
-        }
+        let canonical = canonicalize_file_path(db_path).unwrap_or_else(|| db_path.to_path_buf());
+        allow_faults_for_standalone_disk(|| {
+            let run_check = || -> Result<String, String> {
+                let conn = rusqlite::Connection::open_with_flags_and_vfs(
+                    &canonical,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+                    vfs,
+                )
+                .map_err(|e| e.to_string())?;
+                conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())
+            };
+            let first = run_check();
+            if self.hit() != Some(DiskFault::SilentBitrot) {
+                return Err("SilentBitrot did not fire on SQLite read".to_owned());
+            }
+            let second = run_check();
+            if first != second {
+                return Err(format!(
+                    "SilentBitrot did not persist deterministically across retries: first={first:?} second={second:?}"
+                ));
+            }
+            match (first, second) {
+                (Ok(r1), Ok(r2)) if r1 == "ok" => Ok(BitrotVerificationOutcome::SilentUndetected {
+                    first: r1,
+                    second: r2,
+                }),
+                (Ok(r1), Ok(r2)) => Ok(BitrotVerificationOutcome::FailClosedDetected {
+                    first: r1,
+                    second: r2,
+                }),
+                (Err(e1), Err(e2)) => Ok(BitrotVerificationOutcome::FailClosedDetected {
+                    first: e1,
+                    second: e2,
+                }),
+                _ => unreachable!("first == second already verified"),
+            }
+        })
     }
 
     /// Arm an error for a matching batch. It is consumed when the VFS delivers the error.

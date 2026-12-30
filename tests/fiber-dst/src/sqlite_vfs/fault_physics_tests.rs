@@ -156,3 +156,38 @@ fn silent_page_bitrot_is_seed_driven_persistent_and_fail_closed() {
         Some([19u8.wrapping_mul(37) ^ 0xA5; 256].as_slice())
     );
 }
+
+#[test]
+fn silent_page_bitrot_fires_even_under_active_driver_fault_guard() {
+    let temp = tempfile::tempdir().unwrap();
+    let disk = SimulatedDisk::new_in_memory(temp.path()).unwrap();
+    {
+        let mut store = Store::open_db(temp.path()).unwrap();
+        store.set_sync_writes(true);
+        for i in 0..24u8 {
+            store.put([b'g', i], [i ^ 0x3C; 256]);
+        }
+    }
+    let db_path = temp.path().join("data.sqlite");
+
+    // Simulate the live Harness driver thread where `DriverFaultGuard` is active:
+    // `verify_silent_bitrot_fail_closed` MUST still allow bitrot on the standalone scratch disk.
+    let outcome = super::with_driver_inspection(|| {
+        disk.arm_silent_page_bitrot(300_087);
+        disk.verify_silent_bitrot_fail_closed(&db_path)
+    })
+    .expect("SilentBitrot must fire under active DriverFaultGuard");
+    assert_eq!(disk.hit(), Some(DiskFault::SilentBitrot));
+    assert!(
+        !disk.silent_bitrot_coords().is_empty(),
+        "bitrot coordinate must be recorded under DriverFaultGuard"
+    );
+    assert!(
+        matches!(
+            outcome,
+            BitrotVerificationOutcome::FailClosedDetected { .. }
+                | BitrotVerificationOutcome::SilentUndetected { .. }
+        ),
+        "unexpected bitrot verification outcome: {outcome:?}"
+    );
+}

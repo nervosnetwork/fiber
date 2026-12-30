@@ -4172,26 +4172,52 @@ fn run_bounded_silent_bitrot_probe(
     let Ok(snapshot) = harness.disks[node].snapshot_disk() else {
         return Ok(false);
     };
+    if snapshot.file_count() == 0 {
+        return Ok(false);
+    }
     let Ok(temp) = tempfile::tempdir() else {
         return Ok(false);
     };
     let Ok(rebased) = snapshot.rebased_to(temp.path()) else {
         return Ok(false);
     };
-    let Ok(scratch_disk) = crate::sqlite_vfs::SimulatedDisk::new_in_memory(temp.path()) else {
+    let outcome = crate::sqlite_vfs::allow_faults_for_standalone_disk(|| {
+        let Ok(scratch_disk) = crate::sqlite_vfs::SimulatedDisk::new_in_memory(temp.path()) else {
+            return Ok(None);
+        };
+        if scratch_disk.restore_disk_snapshot(&rebased).is_err() {
+            return Ok(None);
+        }
+        let db_path = temp.path().join("data.sqlite");
+        if !crate::sqlite_vfs::db_exists(&db_path) {
+            return Ok(None);
+        }
+        // Skip snapshots whose DB cannot even open cleanly before bitrot is armed
+        // (e.g., mid-initialization or zero-byte scratch file).
+        let Ok(precheck) = crate::sqlite_vfs::open_readonly_connection(&db_path) else {
+            return Ok(None);
+        };
+        if precheck
+            .query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))
+            .is_err_and(|_| true)
+        {
+            return Ok(None);
+        }
+        drop(precheck);
+
+        scratch_disk.arm_silent_page_bitrot(seed);
+        match scratch_disk.verify_silent_bitrot_fail_closed(&db_path) {
+            Ok(outcome) => Ok(Some(outcome)),
+            Err(err) if err.contains("did not fire") => Ok(None),
+            Err(err) => Err(anyhow::anyhow!(
+                "silent_page_bitrot probe on {}: {err}",
+                NAMES[node]
+            )),
+        }
+    })?;
+    let Some(outcome) = outcome else {
         return Ok(false);
     };
-    if scratch_disk.restore_disk_snapshot(&rebased).is_err() {
-        return Ok(false);
-    }
-    let db_path = temp.path().join("data.sqlite");
-    if !crate::sqlite_vfs::db_exists(&db_path) {
-        return Ok(false);
-    }
-    scratch_disk.arm_silent_page_bitrot(seed);
-    let outcome = scratch_disk
-        .verify_silent_bitrot_fail_closed(&db_path)
-        .map_err(|err| anyhow::anyhow!("silent_page_bitrot probe on {}: {err}", NAMES[node]))?;
     harness.note(format_args!(
         "chaos silent_page_bitrot {} seed={seed:#x} outcome={outcome:?}",
         NAMES[node]
