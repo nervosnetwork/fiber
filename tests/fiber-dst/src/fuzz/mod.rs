@@ -6,6 +6,7 @@
 
 pub mod exhaustigen;
 pub mod gossip_policy;
+pub mod multi_channel_sync;
 pub mod payment_mpp_router;
 pub mod watchtower_settlement;
 
@@ -71,6 +72,7 @@ impl FuzzRunner {
     /// Returns all registered production fuzzers.
     pub fn registered_fuzzers() -> Vec<Box<dyn DeterministicFuzzer>> {
         vec![
+            Box::new(multi_channel_sync::MultiChannelSyncFuzzer),
             Box::new(watchtower_settlement::WatchtowerSettlementFuzzer),
             Box::new(payment_mpp_router::PaymentMppRouterFuzzer),
             Box::new(gossip_policy::GossipPolicyFuzzer),
