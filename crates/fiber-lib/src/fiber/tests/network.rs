@@ -3965,3 +3965,62 @@ async fn test_accept_channel_invalid_params_preserves_offer_and_allows_retry() {
         "final channel_id must have a ChannelOpenRecord"
     );
 }
+
+#[tokio::test]
+async fn test_node_announcement_timestamp_stays_monotonic_after_clock_step_back() {
+    use crate::fiber::gossip::GossipMessageStore;
+    use crate::fiber::network::PublicNetworkCommand;
+    use crate::fiber::types::NodeAnnouncement;
+    use crate::now_timestamp_as_millis_u64;
+
+    init_tracing();
+    let node = NetworkNode::new_with_node_name("monotonic-na-node").await;
+
+    // Seed the store with a previously broadcast NodeAnnouncement signed while the
+    // node's wall clock was 30 seconds ahead of the current system clock (within the
+    // 60s gossip drift window, simulating an NTP step-back).
+    let future_ts = now_timestamp_as_millis_u64().saturating_add(30_000);
+    let prior_announcement = NodeAnnouncement::new_signed(
+        Default::default(),
+        FeatureVector::default(),
+        node.listening_addrs.clone(),
+        &node.private_key,
+        crate::fiber::network::get_chain_hash(),
+        future_ts,
+        0,
+        Default::default(),
+        env!("CARGO_PKG_VERSION").to_string(),
+    );
+    node.store.save_node_announcement(prior_announcement);
+    assert_eq!(
+        node.store
+            .get_latest_node_announcement_timestamp(&node.pubkey),
+        Some(future_ts)
+    );
+
+    // Clear the in-memory announcement cache (equivalent to a restart or feature update)
+    // and trigger a fresh NodeAnnouncement broadcast; its timestamp must advance strictly
+    // past `future_ts` rather than regressing to wall-clock `now`.
+    node.network_actor
+        .send_message(NetworkActorMessage::new_command(
+            PublicNetworkCommand::UpdateFeatures(FeatureVector::default()),
+        ))
+        .expect("network actor alive");
+
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
+    loop {
+        if let Some(latest_ts) = node
+            .store
+            .get_latest_node_announcement_timestamp(&node.pubkey)
+        {
+            if latest_ts > future_ts {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "NodeAnnouncement timestamp did not advance past future_ts ({future_ts}) after clock step-back"
+        );
+        tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+    }
+}

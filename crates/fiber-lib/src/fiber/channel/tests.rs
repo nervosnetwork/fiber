@@ -969,3 +969,82 @@ fn test_udt_reserve_exposure_with_long_shutdown_script() {
     );
     assert_eq!(exposure(99), 42 * CKB_SHANNONS);
 }
+
+#[test]
+fn test_channel_update_and_tlc_info_timestamps_stay_monotonic_after_clock_step_back() {
+    use crate::store::sample::StoreSample;
+
+    let mut state = ChannelActorState::samples(0).remove(0);
+    if state.public_channel_info.is_none() {
+        state.public_channel_info = Some(PublicChannelInfo::default());
+    }
+    if state.funding_tx.is_none() {
+        state.funding_tx = Some(Transaction::default());
+    }
+
+    // Simulate a previous ChannelUpdate and UpdateTlcInfo signed while the node's
+    // wall clock was 30 seconds ahead of the current system clock (within the 60s
+    // gossip drift window, so peers accepted it before an NTP step-back).
+    let future_ts = now_timestamp_as_millis_u64().saturating_add(30_000);
+    let mut prev_update = state
+        .get_unsigned_channel_update_message()
+        .expect("public channel can build channel update");
+    prev_update.timestamp = future_ts;
+    state.public_channel_state_mut().channel_update = Some(prev_update);
+    state.local_tlc_info.timestamp = future_ts;
+
+    // Generating a new ChannelUpdate after the clock steps back must advance past
+    // `future_ts` rather than regressing to the older wall-clock time.
+    let next_update = state
+        .get_unsigned_channel_update_message()
+        .expect("public channel can build channel update after step-back");
+    assert!(
+        next_update.timestamp > future_ts,
+        "ChannelUpdate timestamp must stay strictly monotonic after clock step-back: got {} <= {}",
+        next_update.timestamp,
+        future_ts
+    );
+
+    // Generating a new UpdateTlcInfo must likewise advance strictly past the prior
+    // ChannelUpdate / local_tlc_info timestamp, and a subsequent ChannelUpdate must
+    // advance strictly past that UpdateTlcInfo.
+    let tlc_info_msg = state.create_update_tlc_info_message();
+    assert_eq!(tlc_info_msg.timestamp, state.local_tlc_info.timestamp);
+    assert!(
+        tlc_info_msg.timestamp > future_ts,
+        "UpdateTlcInfo timestamp must stay strictly monotonic after clock step-back: got {} <= {}",
+        tlc_info_msg.timestamp,
+        future_ts
+    );
+
+    let after_tlc_update = state
+        .get_unsigned_channel_update_message()
+        .expect("public channel can build channel update after UpdateTlcInfo");
+    assert!(
+        after_tlc_update.timestamp > tlc_info_msg.timestamp,
+        "ChannelUpdate timestamp must advance past latest local_tlc_info.timestamp: got {} <= {}",
+        after_tlc_update.timestamp,
+        tlc_info_msg.timestamp
+    );
+
+    // If a previous timestamp was far beyond the 60s gossip drift window (e.g. host
+    // recovered from a 1-hour forward clock skew), we must fall back to current time
+    // instead of pinning un-gossipable future timestamps.
+    let far_future_ts = now_timestamp_as_millis_u64().saturating_add(3_600_000);
+    state
+        .public_channel_state_mut()
+        .channel_update
+        .as_mut()
+        .expect("channel update set")
+        .timestamp = far_future_ts;
+    state.local_tlc_info.timestamp = far_future_ts;
+    let recovered_update = state
+        .get_unsigned_channel_update_message()
+        .expect("public channel can build channel update after far-future recovery");
+    assert!(
+        recovered_update.timestamp < far_future_ts,
+        "ChannelUpdate timestamp must fall back to now when prev exceeds gossip drift window: got {} >= {}",
+        recovered_update.timestamp,
+        far_future_ts
+    );
+}

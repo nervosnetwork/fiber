@@ -8369,13 +8369,26 @@ where
                 debug!("Returning old node announcement message as it is still valid");
             }
             _ => {
+                let prev_timestamp = self
+                    .public
+                    .last_node_announcement_message
+                    .as_ref()
+                    .map(|message| message.timestamp)
+                    .into_iter()
+                    .chain(
+                        self.fiber
+                            .store
+                            .get_latest_node_announcement_timestamp(&self.fiber.get_public_key()),
+                    )
+                    .max();
+                let timestamp = crate::next_monotonic_timestamp_ms(prev_timestamp);
                 let announcement = NodeAnnouncement::new_signed(
                     self.public.node_name.unwrap_or_default(),
                     self.fiber.features.clone(),
                     self.public.announced_addrs.clone(),
                     &self.fiber.private_key,
                     get_chain_hash(),
-                    now,
+                    timestamp,
                     self.fiber.open_channel_auto_accept_min_ckb_funding_amount,
                     get_udt_whitelist(),
                     env!("CARGO_PKG_VERSION").to_string(),

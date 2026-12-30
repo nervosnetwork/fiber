@@ -89,6 +89,31 @@ pub fn now_timestamp_as_millis_u64() -> u64 {
         .as_millis() as u64
 }
 
+/// Returns a strictly monotonic Unix timestamp in milliseconds relative to `prev`
+/// within the gossip future-drift window (`MAX_BROADCAST_MESSAGE_TIMESTAMP_DRIFT_MILLIS`).
+///
+/// - If `prev` is ahead of `now` by less than the drift bound (e.g. a small NTP step-back
+///   after peers already accepted `prev`), advances to `prev + 1` so newly signed messages
+///   supersede `prev` instead of being discarded as stale.
+/// - If `prev` is at or beyond `now + MAX_BROADCAST_MESSAGE_TIMESTAMP_DRIFT_MILLIS` (e.g. the
+///   host recovered from a large forward clock skew where peers already rejected `prev`),
+///   falls back to `now` rather than emitting un-gossipable future timestamps.
+pub(crate) fn next_monotonic_timestamp_ms(prev: Option<u64>) -> u64 {
+    let now = now_timestamp_as_millis_u64();
+    match prev {
+        Some(prev)
+            if prev > 0
+                && prev.saturating_add(1)
+                    < now.saturating_add(
+                        fiber::gossip::MAX_BROADCAST_MESSAGE_TIMESTAMP_DRIFT_MILLIS,
+                    ) =>
+        {
+            now.max(prev.saturating_add(1))
+        }
+        _ => now,
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static MOCKED_TIME: std::cell::RefCell<Option<u64>> = const { std::cell::RefCell::new(None) };
