@@ -1,13 +1,14 @@
 # Install Scripts
 
-All installer-related scripts live in `tools/install/`.
+The one-line downloads below fetch the installer from `develop` and install a pinned FNN
+release. To select a different release, set `FNN_VERSION` without the leading `v`.
 
 ## Recommended Entrypoints
 
 ### Linux/MacOS
 
 ```bash
-curl -sSfL https://raw.githubusercontent.com/nervosnetwork/fiber/main/tools/install/install.sh | bash
+curl -sSfL https://raw.githubusercontent.com/nervosnetwork/fiber/develop/tools/install/install.sh | bash
 ```
 
 ### Unix guided installer
@@ -24,13 +25,13 @@ The guided installer requires you to enter a trusted endpoint. For a
 bootstrap or non-interactive mainnet installation, set it explicitly:
 
 ```bash
-curl -sSfL https://raw.githubusercontent.com/nervosnetwork/fiber/main/tools/install/install.sh | NETWORK=mainnet CKB_RPC_URL=https://your-trusted-mainnet-ckb-rpc.example bash
+curl -sSfL https://raw.githubusercontent.com/nervosnetwork/fiber/develop/tools/install/install.sh | NETWORK=mainnet CKB_RPC_URL=https://your-trusted-mainnet-ckb-rpc.example bash
 ```
 
 ### Windows
 
 ```powershell
-irm https://raw.githubusercontent.com/nervosnetwork/fiber/main/tools/install/install.ps1 | iex
+irm https://raw.githubusercontent.com/nervosnetwork/fiber/develop/tools/install/install.ps1 | iex
 ```
 
 ## Restarting After Installation
@@ -62,3 +63,8 @@ start-node.bat
 Node data is stored under the install directory. Restarting requires the same
 `FIBER_SECRET_KEY_PASSWORD` used when exporting or installing the key. If the
 password is wrong, startup can fail with an error such as `Secret key file error: decryption failed: aead::Error`.
+
+## Updating the default release
+
+After publishing a stable release, update `FNN_VERSION_DEFAULT` in `install.sh`
+and the fallback for `$FNN_VERSION` in `install.ps1` together.
