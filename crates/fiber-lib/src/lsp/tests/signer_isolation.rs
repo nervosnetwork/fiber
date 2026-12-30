@@ -1558,14 +1558,7 @@ async fn tenant_watchtower_writes_stay_in_the_tenant_namespace() {
 
     // Read-only tenant RPCs answer from the tenant's own namespace.
     let payments: ListPaymentsResult = owner
-        .request(
-            "list_payments",
-            rpc_params![ListPaymentsParams {
-                status: None,
-                limit: None,
-                after: None,
-            }],
-        )
+        .request("list_payments", rpc_params![ListPaymentsParams::default()])
         .await
         .expect("owner lists its own payments");
     assert!(payments.payments.is_empty());

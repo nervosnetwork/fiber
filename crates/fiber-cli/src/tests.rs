@@ -737,34 +737,51 @@ mod payment_cli_tests {
     fn test_list_payments_empty() {
         let matches = parse_args(ListPaymentsParams::augment_command, &["test"]);
         let params = ListPaymentsParams::from_arg_matches(&matches).unwrap();
-        assert!(params.status.is_none());
+        assert!(params.statuses.is_none());
+        assert!(params.created_at_start.is_none());
+        assert!(params.created_at_end.is_none());
+        assert!(params.order.is_none());
         assert!(params.limit.is_none());
         assert!(params.after.is_none());
+        assert!(params.tenant_id.is_none());
     }
 
     #[test]
-    fn test_list_payments_serde_enum_status() {
-        let matches = parse_args(
-            ListPaymentsParams::augment_command,
-            &["test", "--status", "Success"],
-        );
-        let params = ListPaymentsParams::from_arg_matches(&matches).unwrap();
-        assert_eq!(params.status, Some(PaymentStatus::Success));
-    }
-
-    #[test]
-    fn test_list_payments_with_limit_and_after() {
-        let hash_hex = "0x".to_string() + &"22".repeat(32);
+    fn test_list_payments_filters_order_and_cursor() {
+        let cursor_hex = format!("0x{}", "22".repeat(42));
         let matches = parse_args(
             ListPaymentsParams::augment_command,
             &[
-                "test", "--status", "Failed", "--limit", "50", "--after", &hash_hex,
+                "test",
+                "--statuses",
+                r#"["Success","Failed"]"#,
+                "--created-at-start",
+                "1000",
+                "--created-at-end",
+                "2000",
+                "--order",
+                "asc",
+                "--limit",
+                "50",
+                "--after",
+                &cursor_hex,
+                "--tenant-id",
+                "alice",
             ],
         );
         let params = ListPaymentsParams::from_arg_matches(&matches).unwrap();
-        assert_eq!(params.status, Some(PaymentStatus::Failed));
-        assert_eq!(params.limit, Some(50));
-        assert_eq!(params.after, Some(hash_hex.parse::<Hash256>().unwrap()));
+        assert_eq!(
+            serde_json::to_value(params).unwrap(),
+            serde_json::json!({
+                "statuses": ["Success", "Failed"],
+                "created_at_start": "0x3e8",
+                "created_at_end": "0x7d0",
+                "order": "asc",
+                "limit": "0x32",
+                "after": cursor_hex,
+                "tenant_id": "alice",
+            })
+        );
     }
 
     #[test]
@@ -945,7 +962,7 @@ mod invoice_cli_tests {
 
     #[test]
     fn test_list_invoices_filters_and_cursor() {
-        let hash = format!("0x{}", "ab".repeat(32));
+        let cursor_hex = format!("0x{}", "ab".repeat(50));
         let matches = parse_args(
             ListInvoicesParams::augment_command,
             &[
@@ -956,10 +973,12 @@ mod invoice_cli_tests {
                 "1000",
                 "--created-at-end",
                 "2000",
+                "--order",
+                "asc",
                 "--limit",
                 "50",
                 "--after",
-                &hash,
+                &cursor_hex,
                 "--tenant-id",
                 "alice",
             ],
@@ -971,8 +990,9 @@ mod invoice_cli_tests {
                 "statuses": ["Open", "Received"],
                 "created_at_start": "0x3e8",
                 "created_at_end": "0x7d0",
+                "order": "asc",
                 "limit": "0x32",
-                "after": hash,
+                "after": cursor_hex,
                 "tenant_id": "alice",
             })
         );
@@ -1670,7 +1690,7 @@ mod error_tests {
     fn test_invalid_serde_enum() {
         let matches = parse_args(
             fiber_json_types::payment::ListPaymentsParams::augment_command,
-            &["test", "--status", "NotAValidStatus"],
+            &["test", "--order", "NotAValidOrder"],
         );
         let result = fiber_json_types::payment::ListPaymentsParams::from_arg_matches(&matches);
         assert!(result.is_err());

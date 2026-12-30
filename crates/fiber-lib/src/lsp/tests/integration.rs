@@ -1961,11 +1961,7 @@ async fn biscuit_tenant_context_routes_standard_rpc_to_hosted_runtime() {
     let payments: fiber_json_types::ListPaymentsResult = tenant_client
         .request(
             "list_payments",
-            rpc_params![fiber_json_types::ListPaymentsParams {
-                status: None,
-                limit: None,
-                after: None,
-            }],
+            rpc_params![fiber_json_types::ListPaymentsParams::default()],
         )
         .await
         .expect("list tenant payments through the standard RPC");

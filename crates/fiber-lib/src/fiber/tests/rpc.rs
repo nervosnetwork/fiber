@@ -93,39 +93,48 @@ async fn test_list_invoices_filters_before_paging_and_matches_get_invoice() {
         node.store.insert_invoice(invoice, None).unwrap();
         node.store.update_invoice_status(&hash, status).unwrap();
     }
-    let mut params = json!({
-        "statuses": ["Open", "Received"],
-        "created_at_start": "0x64",
-        "created_at_end": "0xc8",
-        "limit": "0x1",
-    });
-    for tag in [2, 4] {
-        let page = node
+    // Default order is desc (newest first: tag 4 @ ts=200, then tag 2 @ ts=100).
+    for (order, expected_tags) in [(None, [4u8, 2]), (Some("asc"), [2u8, 4])] {
+        let mut params = json!({
+            "statuses": ["Open", "Received"],
+            "created_at_start": "0x64",
+            "created_at_end": "0xc8",
+            "limit": "0x1",
+        });
+        if let Some(order) = order {
+            params["order"] = json!(order);
+        }
+        for tag in expected_tags {
+            let page = node
+                .send_rpc_request_raw("list_invoices", &params)
+                .await
+                .unwrap();
+            let hash = Hash256::from([tag; 32]);
+            let expected = node
+                .send_rpc_request_raw(
+                    "get_invoice",
+                    InvoiceParams {
+                        payment_hash: hash.into(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(page["invoices"], json!([expected]));
+            assert!(
+                page["last_cursor"]
+                    .as_str()
+                    .is_some_and(|cursor| cursor.starts_with("0x")),
+                "expected opaque hex cursor, got {:?}",
+                page["last_cursor"]
+            );
+            params["after"] = page["last_cursor"].clone();
+        }
+        let end = node
             .send_rpc_request_raw("list_invoices", &params)
             .await
             .unwrap();
-        let hash = Hash256::from([tag; 32]);
-        let expected = node
-            .send_rpc_request_raw(
-                "get_invoice",
-                InvoiceParams {
-                    payment_hash: hash.into(),
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(page["invoices"], json!([expected]));
-        assert_eq!(
-            page["last_cursor"],
-            expected["invoice"]["data"]["payment_hash"]
-        );
-        params["after"] = page["last_cursor"].clone();
+        assert_eq!(end, json!({"invoices": [], "last_cursor": null}));
     }
-    let end = node
-        .send_rpc_request_raw("list_invoices", &params)
-        .await
-        .unwrap();
-    assert_eq!(end, json!({"invoices": [], "last_cursor": null}));
 }
 
 #[tokio::test]
@@ -147,13 +156,14 @@ async fn test_list_payments_filters_effective_status_with_cursor() {
     )
     .await;
     let target = gen_rand_fiber_public_key();
-    for tag in 1..=8 {
+    for tag in 1..=8u8 {
         let hash = Hash256::from([tag; 32]);
         let request = SendPaymentDataBuilder::new(target, 100, hash)
             .max_fee_amount(Some(1000))
             .build()
             .unwrap();
-        let session = PaymentSession::new_session(&node.store, request, 1);
+        let mut session = PaymentSession::new_session(&node.store, request, 1);
+        session.created_at = tag as u64 * 1_000;
         node.store.insert_payment_session(session.clone());
         if tag % 2 == 1 {
             let mut attempt = session.new_attempt(
@@ -170,9 +180,10 @@ async fn test_list_payments_filters_effective_status_with_cursor() {
             node.store.insert_attempt(attempt);
         }
     }
+    // Default order is desc (newest first: 8 down to 1).
     for (status, tags) in [
-        (JsonPaymentStatus::Created, [2, 4, 6, 8]),
-        (JsonPaymentStatus::Inflight, [1, 3, 5, 7]),
+        (JsonPaymentStatus::Created, [8, 6, 4, 2]),
+        (JsonPaymentStatus::Inflight, [7, 5, 3, 1]),
     ] {
         let mut after = None;
         for expected in tags.chunks(2) {
@@ -180,9 +191,10 @@ async fn test_list_payments_filters_effective_status_with_cursor() {
                 .send_rpc_request(
                     "list_payments",
                     ListPaymentsParams {
-                        status: Some(status),
+                        statuses: Some(vec![status]),
                         limit: Some(2),
                         after,
+                        ..Default::default()
                     },
                 )
                 .await
@@ -202,19 +214,17 @@ async fn test_list_payments_filters_effective_status_with_cursor() {
                 .payments
                 .iter()
                 .all(|payment| payment.status == status));
-            assert_eq!(
-                result.last_cursor,
-                result.payments.last().map(|payment| payment.payment_hash)
-            );
+            assert!(result.last_cursor.is_some());
             after = result.last_cursor;
         }
         let end: ListPaymentsResult = node
             .send_rpc_request(
                 "list_payments",
                 ListPaymentsParams {
-                    status: Some(status),
+                    statuses: Some(vec![status]),
                     limit: Some(2),
                     after,
+                    ..Default::default()
                 },
             )
             .await
@@ -222,6 +232,86 @@ async fn test_list_payments_filters_effective_status_with_cursor() {
         assert!(end.payments.is_empty());
         assert!(end.last_cursor.is_none());
     }
+
+    // Multi-status + created_at range + ascending order.
+    let asc_range: ListPaymentsResult = node
+        .send_rpc_request(
+            "list_payments",
+            ListPaymentsParams {
+                statuses: Some(vec![
+                    JsonPaymentStatus::Created,
+                    JsonPaymentStatus::Inflight,
+                ]),
+                created_at_start: Some(3_000),
+                created_at_end: Some(6_000),
+                order: Some(fiber_json_types::SortOrder::Asc),
+                limit: Some(10),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        asc_range
+            .payments
+            .iter()
+            .map(|p| Hash256::from(p.payment_hash))
+            .collect::<Vec<_>>(),
+        vec![
+            Hash256::from([3; 32]),
+            Hash256::from([4; 32]),
+            Hash256::from([5; 32]),
+            Hash256::from([6; 32]),
+        ]
+    );
+    assert!(asc_range.last_cursor.is_none());
+
+    // Passing a desc cursor to an asc query must be rejected.
+    let desc_page: ListPaymentsResult = node
+        .send_rpc_request(
+            "list_payments",
+            ListPaymentsParams {
+                limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let err = node
+        .send_rpc_request::<_, ListPaymentsResult>(
+            "list_payments",
+            ListPaymentsParams {
+                order: Some(fiber_json_types::SortOrder::Asc),
+                after: desc_page.last_cursor,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("sort order"), "{err}");
+
+    // Empty statuses, limit=0, and inverted time range must be rejected.
+    for bad_params in [
+        ListPaymentsParams {
+            statuses: Some(vec![]),
+            ..Default::default()
+        },
+        ListPaymentsParams {
+            limit: Some(0),
+            ..Default::default()
+        },
+        ListPaymentsParams {
+            created_at_start: Some(5_000),
+            created_at_end: Some(4_000),
+            ..Default::default()
+        },
+    ] {
+        assert!(node
+            .send_rpc_request::<_, ListPaymentsResult>("list_payments", bad_params)
+            .await
+            .is_err());
+    }
+
     assert_eq!(
         node.store
             .get_persisted_payment_status(Hash256::from([1; 32])),

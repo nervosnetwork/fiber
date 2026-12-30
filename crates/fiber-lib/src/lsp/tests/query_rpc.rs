@@ -190,6 +190,42 @@ async fn query_rpcs_resolve_tenant_scope_and_operator_lsp_permission() {
         assert!(err.to_string().contains(expected), "{err}");
     }
 
+    // `list_payments` enforces the exact same namespace scoping and tenant_id authorization.
+    let list_payments = async |client: &HttpClient, tenant_id: Option<&str>| {
+        client
+            .request::<fiber_json_types::ListPaymentsResult, _>(
+                "list_payments",
+                rpc_params![fiber_json_types::ListPaymentsParams {
+                    tenant_id: tenant_id.map(str::to_owned),
+                    ..Default::default()
+                }],
+            )
+            .await
+    };
+    for (client, target, expected) in [
+        (&tenant_a.client, None, tenant_a_payment_hash),
+        (&tenant_a.client, a, tenant_a_payment_hash),
+        (&tenant_b.client, None, tenant_b_payment_hash),
+        (&query_client, None, public_payment_hash),
+        (&lsp_query_client, b, tenant_b_payment_hash),
+    ] {
+        let page = list_payments(client, target).await.unwrap();
+        assert_eq!(page.payments.len(), 1);
+        assert_eq!(page.payments[0].payment_hash, expected.into());
+        assert_eq!(page.last_cursor, None);
+    }
+    for (client, target, expected) in [
+        (&tenant_a.client, b, "another tenant"),
+        (&query_client, a, "explicit tenant_id requires"),
+        (&lsp.client, a, "Unauthorized"), // read("lsp") without read("payments")
+        (&lsp_query_client, Some("missing"), "not registered"),
+    ] {
+        let err = list_payments(client, target)
+            .await
+            .expect_err("must deny payment listing");
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+
     // Tenant tokens default to their own namespace and may repeat their own id.
     for tenant_id in [None, Some(tenant_a.tenant_id.as_str())] {
         let invoice: GetInvoiceResult = tenant_a

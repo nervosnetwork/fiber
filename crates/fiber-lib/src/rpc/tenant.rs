@@ -297,7 +297,7 @@ pub(crate) async fn resolve_tenant_rpc_context(
     Ok(None)
 }
 
-/// Resolve a query target for `get_invoice`, `list_invoices`, and `get_payment`.
+/// Resolve a query target for `get_invoice`, `list_invoices`, `get_payment`, and `list_payments`.
 ///
 /// Tenant tokens default to their own namespace and may only name themselves.
 /// Operator requests without a target use the public namespace; selecting any

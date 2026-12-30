@@ -57,7 +57,7 @@ use fiber_types::schema::WATCHTOWER_TLC_SETTLED_PREFIX;
 use fiber_types::{
     AddTlcCommand, AppliedFlags, ChannelFeatures, CloseFlags, CommitmentNumbers, OutboundTlcStatus,
     RemoveTlcFulfill, RetryableTlcOperation, SettlementKey, SettlementTlc, TLCId, TlcErrPacket,
-    TlcErrorCode, TlcInfo, TlcStatus, WatchChannelKeys,
+    TlcErrorCode, TlcInfo, TlcStatus, UpstreamTlcKey, WatchChannelKeys,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use fiber_types::{Attempt, AttemptStatus, HashAlgorithm, PaymentHopData, RouterHop, SessionRoute};
@@ -66,6 +66,7 @@ use musig2::secp::MaybeScalar;
 use musig2::CompactSignature;
 use musig2::SecNonce;
 use std::collections::HashMap;
+use std::collections::HashSet;
 #[cfg(not(target_arch = "wasm32"))]
 use tentacle::secio::PeerId;
 
@@ -2772,7 +2773,10 @@ fn test_hosted_payment_execution_store_isolation() {
         "only the ordinary session and attempt may notify hash-addressed subscribers"
     );
     assert_eq!(
-        store.get_payment_sessions_with_limit(10, None, None).len(),
+        store
+            .scan_payment_sessions_by_created_at(10, 10, None, None, None, true, None)
+            .0
+            .len(),
         1
     );
     assert_eq!(
@@ -3299,8 +3303,10 @@ fn test_payment_status_queries_skip_attempts_for_mismatched_terminal_sessions() 
                 continue;
             }
             assert!(store.get_payment_sessions_with_status(status).is_empty());
+            let wanted = HashSet::from([status]);
             assert!(store
-                .get_payment_sessions_with_limit(1, None, Some(status))
+                .scan_payment_sessions_by_created_at(10, 1, None, None, None, true, Some(&wanted))
+                .0
                 .is_empty());
         }
     }
@@ -4325,6 +4331,7 @@ fn test_payment_list_skips_unneeded_channel_reads() {
                 .build()
                 .unwrap();
             let mut session = PaymentSession::new_session(&store, request, 1);
+            session.created_at = tag as u64 * 1_000;
             let mut attempt = session.new_attempt(
                 1,
                 channel.local_pubkey,
@@ -4360,18 +4367,47 @@ fn test_payment_list_skips_unneeded_channel_reads() {
         assert!(store
             .get_payment_sessions_with_status(PaymentStatus::Success)
             .is_empty());
+        let success_filter = HashSet::from([PaymentStatus::Success]);
         assert!(store
-            .get_payment_sessions_with_limit(10, None, Some(PaymentStatus::Success))
+            .scan_payment_sessions_by_created_at(
+                100,
+                10,
+                None,
+                None,
+                None,
+                false,
+                Some(&success_filter),
+            )
+            .0
             .is_empty());
         if !indexed {
             assert!(store
                 .get_payment_sessions_with_status(PaymentStatus::Inflight)
                 .is_empty());
+            let inflight_filter = HashSet::from([PaymentStatus::Inflight]);
             assert!(store
-                .get_payment_sessions_with_limit(10, None, Some(PaymentStatus::Inflight))
+                .scan_payment_sessions_by_created_at(
+                    100,
+                    10,
+                    None,
+                    None,
+                    None,
+                    false,
+                    Some(&inflight_filter),
+                )
+                .0
                 .is_empty());
-            for filter in [None, Some(PaymentStatus::Failed)] {
-                let page = store.get_payment_sessions_with_limit(3, Some([1; 32].into()), filter);
+            let failed_filter = HashSet::from([PaymentStatus::Failed]);
+            for filter in [None, Some(&failed_filter)] {
+                let (page, _, _) = store.scan_payment_sessions_by_created_at(
+                    100,
+                    3,
+                    None,
+                    None,
+                    Some((1_000, [1; 32].into())),
+                    false,
+                    filter,
+                );
                 assert_eq!(
                     page.iter().map(|s| s.payment_hash()).collect::<Vec<_>>(),
                     vec![[2; 32].into(), [3; 32].into(), [4; 32].into()]
@@ -4398,7 +4434,17 @@ fn test_payment_list_skips_unneeded_channel_reads() {
         store.insert_attempt(success);
         for page in [
             store.get_payment_sessions_with_status(PaymentStatus::Success),
-            store.get_payment_sessions_with_limit(1, None, Some(PaymentStatus::Success)),
+            store
+                .scan_payment_sessions_by_created_at(
+                    100,
+                    1,
+                    None,
+                    None,
+                    None,
+                    false,
+                    Some(&success_filter),
+                )
+                .0,
         ] {
             assert_eq!(page.len(), 1);
             assert_eq!(page[0].payment_hash(), originals[0].payment_hash);
@@ -4490,13 +4536,36 @@ async fn test_payment_list_index_gate_does_not_change_settlement_status() {
             PaymentStatus::Inflight
         };
         assert!(store.get_payment_sessions_with_status(excluded).is_empty());
+        let excluded_filter = HashSet::from([excluded]);
         assert!(store
-            .get_payment_sessions_with_limit(1, None, Some(excluded))
+            .scan_payment_sessions_by_created_at(
+                10,
+                1,
+                None,
+                None,
+                None,
+                true,
+                Some(&excluded_filter),
+            )
+            .0
             .is_empty());
+        let expected_filter = HashSet::from([expected]);
         for page in [
             store.get_payment_sessions_with_status(expected),
-            store.get_payment_sessions_with_limit(1, None, Some(expected)),
-            store.get_payment_sessions_with_limit(1, None, None),
+            store
+                .scan_payment_sessions_by_created_at(
+                    10,
+                    1,
+                    None,
+                    None,
+                    None,
+                    true,
+                    Some(&expected_filter),
+                )
+                .0,
+            store
+                .scan_payment_sessions_by_created_at(10, 1, None, None, None, true, None)
+                .0,
         ] {
             assert_eq!(page.len(), 1);
             let view = page.into_iter().next().unwrap();
@@ -4511,28 +4580,30 @@ async fn test_payment_list_index_gate_does_not_change_settlement_status() {
                 .list_payments(
                     &jsonrpsee::Extensions::new(),
                     crate::rpc::payment::ListPaymentsParams {
-                        status: filter.map(Into::into),
+                        statuses: filter.map(|s| vec![s.into()]),
                         limit: Some(1),
-                        after: None,
+                        ..Default::default()
                     },
                 )
                 .await
                 .unwrap();
             assert_eq!(response.payments.len(), 1);
             assert_eq!(response.payments[0].status, expected.into());
-            assert_eq!(response.last_cursor, Some(hash.into()));
+            assert!(response.last_cursor.is_some());
             let next = rpc
                 .list_payments(
                     &jsonrpsee::Extensions::new(),
                     crate::rpc::payment::ListPaymentsParams {
-                        status: filter.map(Into::into),
+                        statuses: filter.map(|s| vec![s.into()]),
                         limit: Some(1),
                         after: response.last_cursor,
+                        ..Default::default()
                     },
                 )
                 .await
                 .unwrap();
             assert!(next.payments.is_empty());
+            assert!(next.last_cursor.is_none());
         }
         let session = store.get_payment_session(hash).unwrap();
         assert_eq!(session.effective_status(&store), PaymentStatus::Inflight);
@@ -4581,9 +4652,19 @@ fn test_legacy_partial_mpp_proof_is_success_in_all_payment_queries() {
             .len(),
         1
     );
+    let success_filter = HashSet::from([PaymentStatus::Success]);
     assert_eq!(
         store
-            .get_payment_sessions_with_limit(1, None, Some(PaymentStatus::Success))
+            .scan_payment_sessions_by_created_at(
+                10,
+                1,
+                None,
+                None,
+                None,
+                true,
+                Some(&success_filter),
+            )
+            .0
             .len(),
         1
     );
@@ -4656,9 +4737,19 @@ fn test_review_settled_legacy_timeout_is_not_pending() {
         "a finalized legacy timeout cannot block explicit retries"
     );
     assert_eq!(session.effective_status(&store), PaymentStatus::Failed);
+    let failed_filter = HashSet::from([PaymentStatus::Failed]);
     assert_eq!(
         store
-            .get_payment_sessions_with_limit(1, None, Some(PaymentStatus::Failed))
+            .scan_payment_sessions_by_created_at(
+                10,
+                1,
+                None,
+                None,
+                None,
+                true,
+                Some(&failed_filter),
+            )
+            .0
             .len(),
         1
     );
@@ -4854,6 +4945,7 @@ fn test_payment_status_queries_filter_hydrated_attempts_before_pagination() {
             .build()
             .unwrap();
         let mut session = PaymentSession::new_session(&store, request, 1);
+        session.created_at = (index as u64 + 1) * 1_000;
         session.status = persisted;
         store.insert_payment_session(session.clone());
         let mut attempt = session.new_attempt(
@@ -4888,9 +4980,20 @@ fn test_payment_status_queries_filter_hydrated_attempts_before_pagination() {
             .filter(|(_, (_, _, effective))| *effective == status)
             .map(|(index, _)| Hash256::from([index as u8 + 1; 32]))
             .collect();
+        let status_filter = HashSet::from([status]);
         for sessions in [
             store.get_payment_sessions_with_status(status),
-            store.get_payment_sessions_with_limit(100, None, Some(status)),
+            store
+                .scan_payment_sessions_by_created_at(
+                    100,
+                    100,
+                    None,
+                    None,
+                    None,
+                    false,
+                    Some(&status_filter),
+                )
+                .0,
         ] {
             assert!(
                 sessions
@@ -4907,17 +5010,22 @@ fn test_payment_status_queries_filter_hydrated_attempts_before_pagination() {
             );
         }
     }
+    let inflight_filter = HashSet::from([PaymentStatus::Inflight]);
     for (limit, after, expected) in [
-        (2, 1, vec![6, 7]),
+        (2, 1u8, vec![6, 7]),
         (1, 3, vec![6]),
         (1, 7, vec![8]),
         (1, 8, vec![]),
         (0, 0, vec![]),
     ] {
-        let page = store.get_payment_sessions_with_limit(
+        let (page, _, _) = store.scan_payment_sessions_by_created_at(
+            100,
             limit,
-            Some([after; 32].into()),
-            Some(PaymentStatus::Inflight),
+            None,
+            None,
+            Some((after as u64 * 1_000, [after; 32].into())),
+            false,
+            Some(&inflight_filter),
         );
         assert_eq!(
             page.iter()
@@ -4929,7 +5037,15 @@ fn test_payment_status_queries_filter_hydrated_attempts_before_pagination() {
                 .collect::<Vec<_>>()
         );
     }
-    let unfiltered = store.get_payment_sessions_with_limit(3, Some([1; 32].into()), None);
+    let (unfiltered, _, _) = store.scan_payment_sessions_by_created_at(
+        100,
+        3,
+        None,
+        None,
+        Some((1_000, [1; 32].into())),
+        false,
+        None,
+    );
     assert_eq!(
         unfiltered
             .iter()
@@ -5886,4 +6002,250 @@ fn test_archive_v1_channel_before_open_store() {
         store.get_channel_actor_state(&id).is_none(),
         "archived channel must not be loaded after migration"
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn test_payment_session_created_at_index_replaces_old_entry_on_retry() {
+    use fiber_types::schema::{
+        payment_session_created_at_index_key, PAYMENT_SESSION_CREATED_AT_INDEX_PREFIX,
+    };
+    let (store, _dir) = generate_store();
+    let target = gen_rand_fiber_public_key();
+    let hash = Hash256::from([0x42; 32]);
+    let request = SendPaymentDataBuilder::new(target, 100, hash)
+        .max_fee_amount(Some(1000))
+        .build()
+        .unwrap();
+
+    // Initial attempt at t = 1_000 fails.
+    let mut initial = PaymentSession::new_session(&store, request.clone(), 1);
+    initial.created_at = 1_000;
+    initial.set_failed_status("first attempt failed");
+    store.insert_payment_session(initial);
+    assert!(store
+        .get(payment_session_created_at_index_key(1_000, &hash))
+        .is_some());
+
+    // Retried payment replaces the session with a newer created_at = 5_000.
+    let mut retried = PaymentSession::new_session(&store, request.clone(), 1);
+    retried.created_at = 5_000;
+    store.insert_payment_session(retried);
+
+    // Old index entry must be gone and only the new entry must remain.
+    assert!(store
+        .get(payment_session_created_at_index_key(1_000, &hash))
+        .is_none());
+    assert!(store
+        .get(payment_session_created_at_index_key(5_000, &hash))
+        .is_some());
+    assert_eq!(
+        store
+            .collect_by_prefix(&[PAYMENT_SESSION_CREATED_AT_INDEX_PREFIX])
+            .len(),
+        1
+    );
+
+    // Hosted relay sessions (`upstream_tlc_key.is_some()`) must not be indexed.
+    let mut hosted_request = request;
+    hosted_request.upstream_tlc_key = Some(UpstreamTlcKey {
+        incoming_channel_id: Hash256::from([0xaa; 32]),
+        incoming_tlc_id: 9,
+    });
+    let mut hosted = PaymentSession::new_session(&store, hosted_request, 1);
+    hosted.created_at = 9_000;
+    store.insert_payment_session(hosted);
+    assert_eq!(
+        store
+            .collect_by_prefix(&[PAYMENT_SESSION_CREATED_AT_INDEX_PREFIX])
+            .len(),
+        1
+    );
+    let (sessions, _, exhausted) =
+        store.scan_payment_sessions_by_created_at(10, 10, None, None, None, true, None);
+    assert!(exhausted);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].created_at, 5_000);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn test_created_at_indexes_backfill_on_migration_for_root_and_tenant() {
+    use fiber_store::migration::{LATEST_DB_VERSION, MIGRATION_VERSION_KEY};
+    use fiber_types::schema::{
+        INVOICE_CREATED_AT_INDEX_PREFIX, PAYMENT_SESSION_CREATED_AT_INDEX_PREFIX,
+    };
+
+    let path = TempDir::new("test-created-at-indexes-migration");
+    let target = gen_rand_fiber_public_key();
+    let inv_hashes = [Hash256::from([0x11; 32]), Hash256::from([0x12; 32])];
+    let pay_hashes = [Hash256::from([0x21; 32]), Hash256::from([0x22; 32])];
+
+    {
+        let root = open_store(path.as_ref()).expect("open root");
+        let tenant = root.namespaced(NodeNamespace::hosted_tenant("tenant-a"));
+        tenant.ensure_current_schema().expect("init tenant");
+
+        for (offset, store) in [(0u64, &root), (100u64, &tenant)] {
+            for (idx, hash) in inv_hashes.iter().enumerate() {
+                let mut inv = InvoiceBuilder::new(Currency::Fibd)
+                    .payment_hash(*hash)
+                    .build()
+                    .unwrap();
+                inv.data.timestamp = (offset + idx as u64 + 1) as u128 * 1_000;
+                store.insert_invoice(inv, None).unwrap();
+            }
+            for (idx, hash) in pay_hashes.iter().enumerate() {
+                let request = SendPaymentDataBuilder::new(target, 100, *hash)
+                    .max_fee_amount(Some(1000))
+                    .build()
+                    .unwrap();
+                let mut session = PaymentSession::new_session(store, request, 1);
+                session.created_at = (offset + idx as u64 + 1) * 1_000;
+                store.insert_payment_session(session);
+            }
+            // Also insert a hosted relay session that must remain excluded after backfill.
+            let mut hosted_req =
+                SendPaymentDataBuilder::new(target, 100, Hash256::from([0x99; 32]))
+                    .max_fee_amount(Some(1000))
+                    .build()
+                    .unwrap();
+            hosted_req.upstream_tlc_key = Some(UpstreamTlcKey {
+                incoming_channel_id: Hash256::from([0xee; 32]),
+                incoming_tlc_id: 1,
+            });
+            let mut hosted = PaymentSession::new_session(store, hosted_req, 1);
+            hosted.created_at = 999_000;
+            store.insert_payment_session(hosted);
+
+            // Simulate a pre-index v0.11.0-rc3 store by deleting both index prefixes
+            // and rewinding the logical store version.
+            for prefix in [
+                INVOICE_CREATED_AT_INDEX_PREFIX,
+                PAYMENT_SESSION_CREATED_AT_INDEX_PREFIX,
+            ] {
+                for (key, _) in store.prefix_iterator(vec![prefix]) {
+                    store.delete(key);
+                }
+            }
+            store.put(MIGRATION_VERSION_KEY, b"20261202000001");
+            assert!(store
+                .get_invoices_by_created_at(10, None, None, None, true)
+                .unwrap()
+                .is_empty());
+            assert!(store
+                .scan_payment_sessions_by_created_at(10, 10, None, None, None, true, None)
+                .0
+                .is_empty());
+        }
+    }
+
+    // Reopening migrates root; ensure_current_schema migrates tenant.
+    let root = open_store(path.as_ref()).expect("migrate root");
+    assert_eq!(
+        root.get(MIGRATION_VERSION_KEY).unwrap(),
+        LATEST_DB_VERSION.as_bytes()
+    );
+    let tenant = root.namespaced(NodeNamespace::hosted_tenant("tenant-a"));
+    tenant.ensure_current_schema().expect("migrate tenant");
+    assert_eq!(
+        tenant.get(MIGRATION_VERSION_KEY).unwrap(),
+        LATEST_DB_VERSION.as_bytes()
+    );
+
+    for store in [&root, &tenant] {
+        let invs_desc = store
+            .get_invoices_by_created_at(10, None, None, None, true)
+            .unwrap();
+        assert_eq!(
+            invs_desc
+                .iter()
+                .map(|(inv, _)| *inv.payment_hash())
+                .collect::<Vec<_>>(),
+            vec![inv_hashes[1], inv_hashes[0]]
+        );
+        let (pays_desc, _, exhausted) =
+            store.scan_payment_sessions_by_created_at(10, 10, None, None, None, true, None);
+        assert!(exhausted);
+        assert_eq!(
+            pays_desc
+                .iter()
+                .map(|s| s.payment_hash())
+                .collect::<Vec<_>>(),
+            vec![pay_hashes[1], pay_hashes[0]]
+        );
+    }
+    drop(tenant);
+    drop(root);
+    crate::store::check_validate(path.as_ref()).expect("migrated store validates cleanly");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn test_list_payments_resumes_after_empty_max_scan_page() {
+    use crate::rpc::utils::encode_payment_list_cursor;
+    use fiber_json_types::{ListPaymentsParams, PaymentStatus as JsonPaymentStatus, SortOrder};
+
+    let (store, _dir) = generate_store();
+    let node = NetworkNode::new().await;
+    let rpc =
+        crate::rpc::payment::PaymentRpcServerImpl::new(node.network_actor.clone(), store.clone());
+    let target = gen_rand_fiber_public_key();
+    let hash_from_u32 = |n: u32| {
+        let mut bytes = [0u8; 32];
+        bytes[..4].copy_from_slice(&n.to_be_bytes());
+        Hash256::from(bytes)
+    };
+    for n in 1..=1_001u32 {
+        let hash = hash_from_u32(n);
+        let request = SendPaymentDataBuilder::new(target, 100, hash)
+            .max_fee_amount(Some(1000))
+            .build()
+            .unwrap();
+        let mut session = PaymentSession::new_session(&store, request, 1);
+        session.created_at = n as u64 * 10;
+        if n == 1 {
+            session.set_success_status();
+        }
+        store.insert_payment_session(session);
+    }
+
+    // Default desc order scans 1_001..=2 (1_000 entries), returns empty page with cursor at n = 2.
+    let first = rpc
+        .list_payments(
+            &jsonrpsee::Extensions::new(),
+            ListPaymentsParams {
+                statuses: Some(vec![JsonPaymentStatus::Success]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(first.payments.is_empty());
+    assert_eq!(
+        first.last_cursor,
+        Some(encode_payment_list_cursor(
+            SortOrder::Desc,
+            20,
+            hash_from_u32(2)
+        ))
+    );
+
+    let second = rpc
+        .list_payments(
+            &jsonrpsee::Extensions::new(),
+            ListPaymentsParams {
+                statuses: Some(vec![JsonPaymentStatus::Success]),
+                after: first.last_cursor,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.payments.len(), 1);
+    assert_eq!(
+        Hash256::from(second.payments[0].payment_hash),
+        hash_from_u32(1)
+    );
+    assert_eq!(second.last_cursor, None);
 }

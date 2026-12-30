@@ -125,6 +125,7 @@ You may refer to the e2e test cases in the `tests/bruno/e2e` directory for examp
     * [Type `SessionRouteNode`](#type-sessionroutenode)
     * [Type `SettlementData`](#type-settlementdata)
     * [Type `SettlementTlc`](#type-settlementtlc)
+    * [Type `SortOrder`](#type-sortorder)
     * [Type `TLCId`](#type-tlcid)
     * [Type `TenantChannelOpeningContext`](#type-tenantchannelopeningcontext)
     * [Type `TlcStatus`](#type-tlcstatus)
@@ -860,19 +861,21 @@ Retrieves an invoice.
 
 Lists locally issued invoices, including hold invoices without a live TLC.
  To recover pending invoices, use `{"statuses":["Open","Received"],"limit":"0x32"}`.
- Results are ordered by payment hash, not creation time. Each call examines
- at most 1,000 invoices. Keep the same filters and pass `last_cursor` as
- `after` until the cursor is null, even when a page has no matches. The
- cursor is not a creation watermark: start a fresh scan to find new invoices.
- Reduce `limit` if large invoices exceed the RPC response size limit.
+ Results are ordered by creation time (`desc` newest first by default, or `asc` oldest
+ first), breaking timestamp ties by payment hash. Time-range bounds (`created_at_start`
+ and `created_at_end`) seek directly in the creation-time index. Each call examines at
+ most 1,000 invoices. Keep the same filters and `order` and pass `last_cursor` as `after`
+ until the cursor is null, even when a page has no matches. Reduce `limit` if large
+ invoices exceed the RPC response size limit.
 
 ##### Params
 
 * `statuses` - <em>Option<Vec<[CkbInvoiceStatus](#type-ckbinvoicestatus)>></em>, Match any of these statuses. Omit to include all statuses. Must not be empty.
 * `created_at_start` - <em>`Option<u128>`</em>, Inclusive lower bound on invoice creation time, in Unix milliseconds.
 * `created_at_end` - <em>`Option<u128>`</em>, Inclusive upper bound on invoice creation time, in Unix milliseconds.
+* `order` - <em>Option<[SortOrder](#type-sortorder)></em>, Sort order by creation time (`desc` newest first, `asc` oldest first). Defaults to `desc`.
 * `limit` - <em>`Option<u64>`</em>, Maximum number of matches to return. Defaults to 15, capped at 500. Must be positive.
-* `after` - <em>Option<[Hash256](#type-hash256)></em>, Resume strictly after this payment hash. Use the previous page's `last_cursor`.
+* `after` - <em>`Option<JsonBytes>`</em>, Opaque pagination cursor from the previous page's `last_cursor`. Must match `order`.
 * `tenant_id` - <em>`Option<String>`</em>, Hosted tenant to query. Tenant tokens can only select themselves. With
  authentication enabled, operators need both `read("lsp")` and `read("invoices")`
  to select a tenant. Omit to query the caller's own invoices.
@@ -880,8 +883,9 @@ Lists locally issued invoices, including hold invoices without a live TLC.
 ##### Returns
 
 * `invoices` - <em>Vec<[GetInvoiceResult](#type-getinvoiceresult)></em>, Matching invoices, in the same format as [get_invoice](#invoice-get_invoice).
-* `last_cursor` - <em>Option<[Hash256](#type-hash256)></em>, Last payment hash examined, or null when the scan is complete. Continue
- while this is non-null, even if filtering produced an empty page.
+* `last_cursor` - <em>`Option<JsonBytes>`</em>, Opaque cursor for the last invoice examined, or null when the scan is complete.
+ Continue with the same filters and `order` while this is non-null, even if
+ filtering produced an empty page.
 
 ---
 
@@ -1313,18 +1317,30 @@ Sends a payment to a peer with specified router.
 <a id="payment-list_payments"></a>
 #### Method `list_payments`
 
-Lists all payments, optionally filtered by status.
+Lists payments ordered by creation time (`desc` newest first by default, or `asc`
+ oldest first), breaking timestamp ties by payment hash. Time-range bounds
+ (`created_at_start` and `created_at_end`) seek directly in the creation-time index.
+ Each call examines at most 1,000 payments. Keep the same filters and `order` and
+ pass `last_cursor` as `after` until the cursor is null, even when a page has no matches.
 
 ##### Params
 
-* `status` - <em>Option<[PaymentStatus](#type-paymentstatus)></em>, Filter payments by status. If not set, all payments are returned.
-* `limit` - <em>`Option<u64>`</em>, The maximum number of payments to return. Default is 15.
-* `after` - <em>Option<[Hash256](#type-hash256)></em>, The payment hash to start returning payments after (exclusive cursor for pagination).
+* `statuses` - <em>Option<Vec<[PaymentStatus](#type-paymentstatus)>></em>, Match any of these statuses. Omit to include all statuses. Must not be empty.
+* `created_at_start` - <em>`Option<u64>`</em>, Inclusive lower bound on payment creation time, in Unix milliseconds.
+* `created_at_end` - <em>`Option<u64>`</em>, Inclusive upper bound on payment creation time, in Unix milliseconds.
+* `order` - <em>Option<[SortOrder](#type-sortorder)></em>, Sort order by creation time (`desc` newest first, `asc` oldest first). Defaults to `desc`.
+* `limit` - <em>`Option<u64>`</em>, Maximum number of matches to return. Defaults to 15, capped at 500. Must be positive.
+* `after` - <em>`Option<JsonBytes>`</em>, Opaque pagination cursor from the previous page's `last_cursor`. Must match `order`.
+* `tenant_id` - <em>`Option<String>`</em>, Hosted tenant to query. Tenant tokens can only select themselves. With
+ authentication enabled, operators need both `read("lsp")` and `read("payments")`
+ to select a tenant. Omit to query the caller's own payments.
 
 ##### Returns
 
-* `payments` - <em>Vec<[GetPaymentCommandResult](#type-getpaymentcommandresult)></em>, The list of payments.
-* `last_cursor` - <em>Option<[Hash256](#type-hash256)></em>, The last cursor for pagination. Use this as `after` in the next request to get more results.
+* `payments` - <em>Vec<[GetPaymentCommandResult](#type-getpaymentcommandresult)></em>, Matching payments, in the same format as [get_payment](#payment-get_payment).
+* `last_cursor` - <em>`Option<JsonBytes>`</em>, Opaque cursor for the last payment examined, or null when the scan is complete.
+ Continue with the same filters and `order` while this is non-null, even if
+ filtering produced an empty page.
 
 ---
 
@@ -2507,6 +2523,18 @@ Data needed to authorize and execute a Time-Locked Contract (TLC) settlement tra
 * `local_key_pubkey` - <em>Option<[Pubkey](#type-pubkey)></em>, The signer-owned TLC public key.
 * `local_key_commitment_number` - <em>`Option<u64>`</em>, Commitment point index used to derive an external TLC key.
 * `remote_key` - <em>[Pubkey](#type-pubkey)</em>, The remote party's public key used to verify the TLC (hex without 0x prefix)
+---
+
+<a id="#type-sortorder"></a>
+### Type `SortOrder`
+
+Sort order for paginated listing RPCs.
+
+
+#### Enum with values of
+
+* `desc` - Newest records first (descending creation time, then descending payment hash).
+* `asc` - Oldest records first (ascending creation time, then ascending payment hash).
 ---
 
 <a id="#type-tlcid"></a>

@@ -5,7 +5,9 @@ use crate::fiber::{
     channel::ChannelActorStateStore, payment::SendPaymentCommand, FiberActorCommand,
     FiberActorMessage, FiberActorRef, NetworkActorMessage,
 };
-use crate::rpc::utils::{rpc_error, RpcResultExt};
+use crate::rpc::utils::{
+    decode_payment_list_cursor, encode_payment_list_cursor, rpc_error, RpcResultExt,
+};
 use crate::rpc_scope::{BackendResolver, RpcBackendStore, ScopedBackend};
 use crate::{handle_actor_call, log_and_error};
 #[cfg(debug_assertions)]
@@ -13,6 +15,7 @@ use fiber_json_types::SessionRoute as JsonSessionRoute;
 use fiber_json_types::{
     PaymentCustomRecords as JsonPaymentCustomRecords, RouterHop as JsonRouterHop,
 };
+use std::collections::HashSet;
 
 #[cfg(not(target_arch = "wasm32"))]
 use jsonrpsee::proc_macros::rpc;
@@ -25,7 +28,7 @@ use ractor::{call, ActorRef};
 pub use fiber_json_types::{
     BuildPaymentRouterResult, BuildRouterParams, GetPaymentCommandParams, GetPaymentCommandResult,
     HopHint, ListPaymentsParams, ListPaymentsResult, PaymentCustomRecords,
-    SendPaymentCommandParams, SendPaymentWithRouterParams,
+    SendPaymentCommandParams, SendPaymentWithRouterParams, SortOrder,
 };
 
 /// RPC module for channel management.
@@ -72,7 +75,11 @@ trait PaymentRpc {
         params: SendPaymentWithRouterParams,
     ) -> Result<GetPaymentCommandResult, ErrorObjectOwned>;
 
-    /// Lists all payments, optionally filtered by status.
+    /// Lists payments ordered by creation time (`desc` newest first by default, or `asc`
+    /// oldest first), breaking timestamp ties by payment hash. Time-range bounds
+    /// (`created_at_start` and `created_at_end`) seek directly in the creation-time index.
+    /// Each call examines at most 1,000 payments. Keep the same filters and `order` and
+    /// pass `last_cursor` as `after` until the cursor is null, even when a page has no matches.
     #[method(name = "list_payments", with_extensions)]
     async fn list_payments(
         &self,
@@ -207,16 +214,20 @@ where
             .await
     }
 
-    /// Lists all payments, optionally filtered by status.
+    /// Lists payments ordered by creation time, optionally filtered by statuses and time range.
     async fn list_payments(
         &self,
         extensions: &Extensions,
         params: ListPaymentsParams,
     ) -> Result<ListPaymentsResult, ErrorObjectOwned> {
-        self.backend_for(extensions)
-            .await?
-            .list_payments(params)
-            .await
+        let backend = self
+            .backend_for_query(extensions, params.tenant_id.as_deref())
+            .await?;
+        let params = ListPaymentsParams {
+            tenant_id: None,
+            ..params
+        };
+        backend.list_payments(params).await
     }
 }
 
@@ -411,36 +422,80 @@ where
         &self,
         params: ListPaymentsParams,
     ) -> Result<ListPaymentsResult, ErrorObjectOwned> {
-        const MAX_LIST_PAYMENTS_LIMIT: u64 = 500;
-        let default_limit: u64 = 15;
-        let limit = std::cmp::min(
-            params.limit.unwrap_or(default_limit),
-            MAX_LIST_PAYMENTS_LIMIT,
-        ) as usize;
+        const BATCH_SIZE: usize = 100;
+        const MAX_SCAN: usize = 1_000;
+        if params.tenant_id.is_some() {
+            return Err(rpc_error(
+                "tenant_id is only supported by the native list_payments RPC",
+            ));
+        }
+        let limit = params.limit.unwrap_or(15).min(500) as usize;
+        if limit == 0 {
+            return Err(rpc_error("limit must be positive"));
+        }
+        if let (Some(start), Some(end)) = (params.created_at_start, params.created_at_end) {
+            if start > end {
+                return Err(rpc_error("created_at_start must not exceed created_at_end"));
+            }
+        }
+        let statuses = params.statuses.map(|values| {
+            values
+                .into_iter()
+                .map(fiber_types::PaymentStatus::from)
+                .collect::<HashSet<_>>()
+        });
+        if statuses.as_ref().is_some_and(HashSet::is_empty) {
+            return Err(rpc_error("statuses must not be empty"));
+        }
+        let order = params.order.unwrap_or_default();
+        let descending = order == SortOrder::Desc;
+        let mut after = params
+            .after
+            .as_ref()
+            .map(|cursor| decode_payment_list_cursor(cursor, order))
+            .transpose()?;
 
-        let after = params.after.map(fiber_types::Hash256::from);
-        let status = params.status.map(fiber_types::PaymentStatus::from);
-
-        let sessions = self
-            .store
-            .get_payment_sessions_with_limit(limit, after, status);
-
-        let payments: Vec<GetPaymentCommandResult> = sessions
-            .into_iter()
-            .map(|session| {
+        let filtered = statuses.is_some();
+        let mut payments = Vec::with_capacity(limit);
+        for _ in 0..MAX_SCAN / BATCH_SIZE {
+            let remaining = limit - payments.len();
+            let scan_limit = if filtered {
+                BATCH_SIZE
+            } else {
+                BATCH_SIZE.min(remaining)
+            };
+            let (batch, last_scanned, exhausted) = self.store.scan_payment_sessions_by_created_at(
+                scan_limit,
+                remaining,
+                params.created_at_start,
+                params.created_at_end,
+                after,
+                descending,
+                statuses.as_ref(),
+            );
+            if let Some(cursor) = last_scanned {
+                after = Some(cursor);
+            }
+            for session in batch {
                 let status = session.status;
                 let response = crate::fiber::network::SendPaymentResponse::from_session_with_status(
                     session, status,
                 );
-                send_payment_response_to_json(&response)
-            })
-            .collect();
-
-        let last_cursor = payments.last().map(|p| p.payment_hash);
+                payments.push(send_payment_response_to_json(&response));
+            }
+            if payments.len() == limit {
+                break;
+            }
+            if exhausted {
+                after = None;
+                break;
+            }
+        }
 
         Ok(ListPaymentsResult {
             payments,
-            last_cursor,
+            last_cursor: after
+                .map(|(created_at, hash)| encode_payment_list_cursor(order, created_at, hash)),
         })
     }
 }

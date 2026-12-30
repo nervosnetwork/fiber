@@ -176,21 +176,49 @@ impl InvoiceStore for MockStore {
         self.invoices.borrow().get(id).cloned()
     }
 
-    fn get_invoices_with_limit(
+    fn get_invoices_by_created_at(
         &self,
         limit: usize,
-        after: Option<Hash256>,
+        created_at_start: Option<u128>,
+        created_at_end: Option<u128>,
+        after: Option<(u128, Hash256)>,
+        descending: bool,
     ) -> Result<Vec<(CkbInvoice, CkbInvoiceStatus)>, InvoiceError> {
         let invoices = self.invoices.borrow();
-        let mut hashes: Vec<_> = invoices
-            .keys()
-            .filter(|hash| after.as_ref().is_none_or(|a| *hash > a))
+        let start = created_at_start.unwrap_or(0);
+        let end = created_at_end.unwrap_or(u128::MAX);
+        let mut entries: Vec<_> = invoices
+            .iter()
+            .filter_map(|(hash, invoice)| {
+                let ts = invoice.data.timestamp;
+                if !(start..=end).contains(&ts) {
+                    return None;
+                }
+                let key = (ts, *hash);
+                if let Some(cursor) = after {
+                    let keep = if descending {
+                        key < cursor
+                    } else {
+                        key > cursor
+                    };
+                    if !keep {
+                        return None;
+                    }
+                }
+                Some((key, invoice.clone(), self.invoice_statuses.borrow()[hash]))
+            })
             .collect();
-        hashes.sort_unstable();
-        Ok(hashes
+        entries.sort_unstable_by(|a, b| {
+            if descending {
+                b.0.cmp(&a.0)
+            } else {
+                a.0.cmp(&b.0)
+            }
+        });
+        Ok(entries
             .into_iter()
             .take(limit)
-            .map(|hash| (invoices[hash].clone(), self.invoice_statuses.borrow()[hash]))
+            .map(|(_, invoice, status)| (invoice, status))
             .collect())
     }
 

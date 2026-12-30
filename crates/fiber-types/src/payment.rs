@@ -96,7 +96,7 @@ impl PaymentSessionKey {
 ///
 /// **MPP Behavior**: A single claimed attempt establishes payment success.
 /// Remaining attempts continue until their existing TLCs finish.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub enum PaymentStatus {
     /// Initial status. A payment session is created, but no HTLC has been dispatched.
     Created,

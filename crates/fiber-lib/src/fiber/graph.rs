@@ -3177,17 +3177,28 @@ pub trait NetworkGraphStateStore {
     fn reconcile_attempts_channel_index(&self) -> HashSet<PaymentSessionKey>;
     /// Returns list views with their resolved status; unindexed legacy failures do not probe channels.
     fn get_payment_sessions_with_status(&self, status: PaymentStatus) -> Vec<PaymentSession>;
-    /// Get payment list views with resolved status and pagination support.
-    /// `limit`: maximum number of results to return.
-    /// `after`: if provided, start after this payment_hash (exclusive cursor).
-    /// `status`: optional status filter.
-    /// Returns (sessions, has_more) where has_more indicates if there are more results.
-    fn get_payment_sessions_with_limit(
+    /// Scan at most `scan_limit` indexed public payment sessions within
+    /// `[created_at_start, created_at_end]` in creation-time order, returning at
+    /// most `match_limit` resolved sessions matching `statuses` (if provided).
+    ///
+    /// When `descending` is `true`, entries are ordered by `(created_at DESC, payment_hash DESC)`;
+    /// otherwise by `(created_at ASC, payment_hash ASC)`.
+    /// When `after` is provided, scanning starts strictly after `(created_at, payment_hash)`.
+    ///
+    /// Returns `(matched_sessions, last_scanned_cursor, exhausted)` where
+    /// `last_scanned_cursor` is the last index entry examined in this batch and
+    /// `exhausted` is `true` only when the index range has no remaining entries.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_payment_sessions_by_created_at(
         &self,
-        limit: usize,
-        after: Option<Hash256>,
-        status: Option<PaymentStatus>,
-    ) -> Vec<PaymentSession>;
+        scan_limit: usize,
+        match_limit: usize,
+        created_at_start: Option<u64>,
+        created_at_end: Option<u64>,
+        after: Option<(u64, Hash256)>,
+        descending: bool,
+        statuses: Option<&HashSet<PaymentStatus>>,
+    ) -> (Vec<PaymentSession>, Option<(u64, Hash256)>, bool);
     fn insert_payment_session(&self, session: PaymentSession);
     /// Publish the current effective result without rewriting the session record.
     fn publish_payment_result(&self, payment_hash: impl Into<PaymentSessionKey>);

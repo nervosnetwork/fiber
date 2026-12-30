@@ -1,8 +1,109 @@
+use ckb_jsonrpc_types::JsonBytes;
+use fiber_json_types::SortOrder;
+use fiber_types::Hash256;
 use jsonrpsee::types::error::CALL_EXECUTION_FAILED_CODE;
 use jsonrpsee::types::ErrorObjectOwned;
 use serde::Serialize;
 use serde_json::Value;
 use std::fmt::Display;
+
+const LIST_CURSOR_VERSION: u8 = 1;
+const LIST_CURSOR_ORDER_DESC: u8 = 0;
+const LIST_CURSOR_ORDER_ASC: u8 = 1;
+const INVOICE_LIST_CURSOR_LEN: usize = 1 + 1 + 16 + 32;
+const PAYMENT_LIST_CURSOR_LEN: usize = 1 + 1 + 8 + 32;
+
+fn sort_order_tag(order: SortOrder) -> u8 {
+    match order {
+        SortOrder::Desc => LIST_CURSOR_ORDER_DESC,
+        SortOrder::Asc => LIST_CURSOR_ORDER_ASC,
+    }
+}
+
+fn validate_cursor_header(
+    bytes: &[u8],
+    expected_len: usize,
+    expected_order: SortOrder,
+) -> Result<(), ErrorObjectOwned> {
+    if bytes.len() != expected_len {
+        return Err(rpc_error("invalid after cursor: unexpected byte length"));
+    }
+    if bytes[0] != LIST_CURSOR_VERSION {
+        return Err(rpc_error(
+            "invalid after cursor: unsupported cursor version",
+        ));
+    }
+    if bytes[1] != sort_order_tag(expected_order) {
+        return Err(rpc_error(
+            "invalid after cursor: sort order does not match requested order",
+        ));
+    }
+    Ok(())
+}
+
+/// Encode an opaque `list_invoices` pagination cursor.
+pub(crate) fn encode_invoice_list_cursor(
+    order: SortOrder,
+    created_at: u128,
+    payment_hash: Hash256,
+) -> JsonBytes {
+    let mut bytes = Vec::with_capacity(INVOICE_LIST_CURSOR_LEN);
+    bytes.push(LIST_CURSOR_VERSION);
+    bytes.push(sort_order_tag(order));
+    bytes.extend_from_slice(&created_at.to_be_bytes());
+    bytes.extend_from_slice(payment_hash.as_ref());
+    JsonBytes::from_vec(bytes)
+}
+
+/// Decode and validate an opaque `list_invoices` pagination cursor.
+pub(crate) fn decode_invoice_list_cursor(
+    cursor: &JsonBytes,
+    expected_order: SortOrder,
+) -> Result<(u128, Hash256), ErrorObjectOwned> {
+    let bytes = cursor.as_bytes();
+    validate_cursor_header(bytes, INVOICE_LIST_CURSOR_LEN, expected_order)?;
+    let created_at = u128::from_be_bytes(
+        bytes[2..18]
+            .try_into()
+            .expect("invoice cursor timestamp is 16 bytes"),
+    );
+    let payment_hash: [u8; 32] = bytes[18..50]
+        .try_into()
+        .expect("invoice cursor payment hash is 32 bytes");
+    Ok((created_at, Hash256::from(payment_hash)))
+}
+
+/// Encode an opaque `list_payments` pagination cursor.
+pub(crate) fn encode_payment_list_cursor(
+    order: SortOrder,
+    created_at: u64,
+    payment_hash: Hash256,
+) -> JsonBytes {
+    let mut bytes = Vec::with_capacity(PAYMENT_LIST_CURSOR_LEN);
+    bytes.push(LIST_CURSOR_VERSION);
+    bytes.push(sort_order_tag(order));
+    bytes.extend_from_slice(&created_at.to_be_bytes());
+    bytes.extend_from_slice(payment_hash.as_ref());
+    JsonBytes::from_vec(bytes)
+}
+
+/// Decode and validate an opaque `list_payments` pagination cursor.
+pub(crate) fn decode_payment_list_cursor(
+    cursor: &JsonBytes,
+    expected_order: SortOrder,
+) -> Result<(u64, Hash256), ErrorObjectOwned> {
+    let bytes = cursor.as_bytes();
+    validate_cursor_header(bytes, PAYMENT_LIST_CURSOR_LEN, expected_order)?;
+    let created_at = u64::from_be_bytes(
+        bytes[2..10]
+            .try_into()
+            .expect("payment cursor timestamp is 8 bytes"),
+    );
+    let payment_hash: [u8; 32] = bytes[10..42]
+        .try_into()
+        .expect("payment cursor payment hash is 32 bytes");
+    Ok((created_at, Hash256::from(payment_hash)))
+}
 
 pub const RPC_LOG_PARAMS_ENV: &str = "FIBER_RPC_LOG_PARAMS";
 

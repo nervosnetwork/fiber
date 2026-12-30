@@ -6,12 +6,20 @@ use fiber_types::Hash256;
 
 pub trait InvoiceStore {
     fn get_invoice(&self, id: &Hash256) -> Option<CkbInvoice>;
-    /// Read at most `limit` invoices and their stored statuses in ascending
-    /// payment hash order, excluding `after`. Does not apply time-based expiry.
-    fn get_invoices_with_limit(
+    /// Read at most `limit` invoices and their stored statuses from the creation-time
+    /// index within `[created_at_start, created_at_end]`.
+    ///
+    /// When `descending` is `true`, entries are ordered by `(created_at DESC, payment_hash DESC)`;
+    /// otherwise by `(created_at ASC, payment_hash ASC)`.
+    /// When `after` is provided, iteration starts strictly after `(created_at, payment_hash)`.
+    /// Does not apply time-based expiry.
+    fn get_invoices_by_created_at(
         &self,
         limit: usize,
-        after: Option<Hash256>,
+        created_at_start: Option<u128>,
+        created_at_end: Option<u128>,
+        after: Option<(u128, Hash256)>,
+        descending: bool,
     ) -> Result<Vec<(CkbInvoice, CkbInvoiceStatus)>, InvoiceError>;
     fn insert_invoice(
         &self,

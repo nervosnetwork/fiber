@@ -9,7 +9,9 @@ use crate::fiber::{FiberActorCommand, FiberActorMessage, FiberActorRef, NetworkA
 use crate::invoice::{
     CkbInvoice as InternalCkbInvoice, CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore,
 };
-use crate::rpc::utils::{rpc_error, RpcResultExt};
+use crate::rpc::utils::{
+    decode_invoice_list_cursor, encode_invoice_list_cursor, rpc_error, RpcResultExt,
+};
 use crate::{gen_rand_sha256_hash, handle_actor_call, log_and_error, FiberConfig};
 use fiber_types::{FeatureVector, Privkey};
 
@@ -31,7 +33,7 @@ mod tests;
 pub use fiber_json_types::{
     Attribute, CkbInvoice, GetInvoiceParams, GetInvoiceResult, InvoiceData, InvoiceParams,
     InvoiceResult, ListInvoicesParams, ListInvoicesResult, NewInvoiceParams, ParseInvoiceParams,
-    ParseInvoiceResult, SettleInvoiceParams, SettleInvoiceResult,
+    ParseInvoiceResult, SettleInvoiceParams, SettleInvoiceResult, SortOrder,
 };
 
 /// RPC module for invoice management.
@@ -61,11 +63,12 @@ trait InvoiceRpc {
 
     /// Lists locally issued invoices, including hold invoices without a live TLC.
     /// To recover pending invoices, use `{"statuses":["Open","Received"],"limit":"0x32"}`.
-    /// Results are ordered by payment hash, not creation time. Each call examines
-    /// at most 1,000 invoices. Keep the same filters and pass `last_cursor` as
-    /// `after` until the cursor is null, even when a page has no matches. The
-    /// cursor is not a creation watermark: start a fresh scan to find new invoices.
-    /// Reduce `limit` if large invoices exceed the RPC response size limit.
+    /// Results are ordered by creation time (`desc` newest first by default, or `asc` oldest
+    /// first), breaking timestamp ties by payment hash. Time-range bounds (`created_at_start`
+    /// and `created_at_end`) seek directly in the creation-time index. Each call examines at
+    /// most 1,000 invoices. Keep the same filters and `order` and pass `last_cursor` as `after`
+    /// until the cursor is null, even when a page has no matches. Reduce `limit` if large
+    /// invoices exceed the RPC response size limit.
     #[method(name = "list_invoices", with_extensions)]
     async fn list_invoices(
         &self,
@@ -608,7 +611,7 @@ where
         Ok(invoice_result(invoice, status))
     }
 
-    /// Scan a bounded range of the existing payment-hash index, without reading preimages.
+    /// Scan a bounded range of the creation-time index, without reading preimages.
     pub fn list_invoices(
         &self,
         params: ListInvoicesParams,
@@ -619,10 +622,10 @@ where
         if limit == 0 {
             return Err(rpc_error("limit must be positive"));
         }
-        let start = params.created_at_start.unwrap_or_default();
-        let end = params.created_at_end.unwrap_or(u128::MAX);
-        if start > end {
-            return Err(rpc_error("created_at_start must not exceed created_at_end"));
+        if let (Some(start), Some(end)) = (params.created_at_start, params.created_at_end) {
+            if start > end {
+                return Err(rpc_error("created_at_start must not exceed created_at_end"));
+            }
         }
         let statuses = params
             .statuses
@@ -630,11 +633,15 @@ where
         if statuses.as_ref().is_some_and(HashSet::is_empty) {
             return Err(rpc_error("statuses must not be empty"));
         }
+        let order = params.order.unwrap_or_default();
+        let descending = order == SortOrder::Desc;
+        let mut after = params
+            .after
+            .as_ref()
+            .map(|cursor| decode_invoice_list_cursor(cursor, order))
+            .transpose()?;
 
-        let filtered = statuses.is_some()
-            || params.created_at_start.is_some()
-            || params.created_at_end.is_some();
-        let mut after = params.after.map(Into::into);
+        let filtered = statuses.is_some();
         let mut invoices = Vec::with_capacity(limit);
         'scan: for _ in 0..MAX_SCAN / BATCH_SIZE {
             let batch_size = if filtered {
@@ -644,16 +651,19 @@ where
             };
             let batch = self
                 .store
-                .get_invoices_with_limit(batch_size, after)
+                .get_invoices_by_created_at(
+                    batch_size,
+                    params.created_at_start,
+                    params.created_at_end,
+                    after,
+                    descending,
+                )
                 .rpc_err()?;
             let exhausted = batch.len() < batch_size;
             for (invoice, stored_status) in batch {
                 // Sparse filters can exhaust the scan budget without a match. Advance
                 // past rejected rows too, so the next request always makes progress.
-                after = Some(*invoice.payment_hash());
-                if !(start..=end).contains(&invoice.data.timestamp) {
-                    continue;
-                }
+                after = Some((invoice.data.timestamp, *invoice.payment_hash()));
                 let status = effective_invoice_status(&invoice, stored_status);
                 if statuses
                     .as_ref()
@@ -673,7 +683,8 @@ where
         }
         Ok(ListInvoicesResult {
             invoices,
-            last_cursor: after.map(Into::into),
+            last_cursor: after
+                .map(|(created_at, hash)| encode_invoice_list_cursor(order, created_at, hash)),
         })
     }
 
