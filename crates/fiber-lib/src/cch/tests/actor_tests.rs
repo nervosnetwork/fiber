@@ -5953,3 +5953,145 @@ async fn test_receive_btc_capacity_exceeded_does_not_call_fiber_preflight() {
         "capacity-exceeded receive_btc request must not invoke Fiber preflight"
     );
 }
+
+#[tokio::test]
+async fn test_payment_changed_ignores_mismatched_payment_source() {
+    let config = receive_btc_recovery_test_config();
+    let store = MockCchOrderStore::new();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("time")
+        .as_secs();
+
+    // 1. SendBTC order: incoming Fiber invoice -> expects PaymentSource::Lightning.
+    let (send_preimage, send_hash) = create_valid_preimage_pair(231);
+    let send_fiber_invoice =
+        create_receive_btc_fiber_invoice(send_hash, 100_000, "send_btc source guard");
+    let send_ln_invoice = create_test_lightning_invoice_with_payment_hash(send_hash);
+    store
+        .insert_cch_order(CchOrder {
+            created_at: now,
+            expiry_delta_seconds: 3600,
+            wrapped_btc_type_script: ckb_jsonrpc_types::Script::default(),
+            outgoing_pay_req: send_ln_invoice.to_string(),
+            incoming_invoice: CchInvoice::Fiber(send_fiber_invoice),
+            payment_hash: send_hash,
+            payment_preimage: None,
+            amount_sats: 100_100,
+            fee_sats: 100,
+            status: CchOrderStatus::OutgoingInFlight,
+            failure_reason: None,
+        })
+        .expect("insert send_btc order");
+
+    // 2. ReceiveBTC order: incoming Lightning invoice -> expects PaymentSource::Fiber.
+    let (recv_preimage, recv_hash) = create_valid_preimage_pair(232);
+    let recv_fiber_invoice =
+        create_receive_btc_fiber_invoice(recv_hash, 100_000, "receive_btc source guard");
+    let recv_ln_invoice = create_test_lightning_invoice_with_payment_hash(recv_hash);
+    store
+        .insert_cch_order(CchOrder {
+            created_at: now,
+            expiry_delta_seconds: 3600,
+            wrapped_btc_type_script: ckb_jsonrpc_types::Script::default(),
+            outgoing_pay_req: recv_fiber_invoice.to_string(),
+            incoming_invoice: CchInvoice::Lightning(recv_ln_invoice),
+            payment_hash: recv_hash,
+            payment_preimage: None,
+            amount_sats: 100_100,
+            fee_sats: 100,
+            status: CchOrderStatus::OutgoingInFlight,
+            failure_reason: None,
+        })
+        .expect("insert receive_btc order");
+
+    let lnd = Arc::new(MockLndInvoiceClient::default());
+    let harness = setup_test_harness_with_config_store_and_lnd(config, store, Some(lnd)).await;
+
+    // Send mismatched PaymentChanged events (both Success and Failed) for each order.
+    for (payment_hash, wrong_source, preimage) in [
+        (send_hash, PaymentSource::Fiber, send_preimage),
+        (recv_hash, PaymentSource::Lightning, recv_preimage),
+    ] {
+        harness
+            .actor
+            .send_message(CchMessage::TrackingEvent(
+                CchTrackingEvent::PaymentChanged {
+                    payment_hash,
+                    source: wrong_source,
+                    payment_preimage: Some(preimage),
+                    status: PaymentStatus::Success,
+                    failure_reason: None,
+                },
+            ))
+            .expect("send mismatched success payment event");
+        harness
+            .actor
+            .send_message(CchMessage::TrackingEvent(
+                CchTrackingEvent::PaymentChanged {
+                    payment_hash,
+                    source: wrong_source,
+                    payment_preimage: None,
+                    status: PaymentStatus::Failed,
+                    failure_reason: Some("wrong backend failed".to_string()),
+                },
+            ))
+            .expect("send mismatched failed payment event");
+    }
+
+    // Barrier RPCs confirm mismatched events did not transition either order.
+    let send_order = call!(harness.actor, CchMessage::GetCchOrder, send_hash)
+        .expect("actor call")
+        .expect("send_btc order exists");
+    assert_eq!(
+        send_order.status,
+        CchOrderStatus::OutgoingInFlight,
+        "SendBTC order must ignore PaymentSource::Fiber PaymentChanged events"
+    );
+    assert_eq!(send_order.payment_preimage, None);
+
+    let recv_order = call!(harness.actor, CchMessage::GetCchOrder, recv_hash)
+        .expect("actor call")
+        .expect("receive_btc order exists");
+    assert_eq!(
+        recv_order.status,
+        CchOrderStatus::OutgoingInFlight,
+        "ReceiveBTC order must ignore PaymentSource::Lightning PaymentChanged events"
+    );
+    assert_eq!(recv_order.payment_preimage, None);
+
+    // Matching PaymentChanged sources still transition both orders normally.
+    harness
+        .actor
+        .send_message(CchMessage::TrackingEvent(
+            CchTrackingEvent::PaymentChanged {
+                payment_hash: send_hash,
+                source: PaymentSource::Lightning,
+                payment_preimage: Some(send_preimage),
+                status: PaymentStatus::Success,
+                failure_reason: None,
+            },
+        ))
+        .expect("send matching send_btc payment event");
+    harness
+        .actor
+        .send_message(CchMessage::TrackingEvent(
+            CchTrackingEvent::PaymentChanged {
+                payment_hash: recv_hash,
+                source: PaymentSource::Fiber,
+                payment_preimage: Some(recv_preimage),
+                status: PaymentStatus::Success,
+                failure_reason: None,
+            },
+        ))
+        .expect("send matching receive_btc payment event");
+
+    let send_after = harness
+        .wait_for_order_status(send_hash, CchOrderStatus::OutgoingSuccess, 2_000)
+        .await;
+    assert_eq!(send_after.payment_preimage, Some(send_preimage));
+    let recv_after = harness
+        .wait_for_order_status(recv_hash, CchOrderStatus::OutgoingSuccess, 2_000)
+        .await;
+    assert_eq!(recv_after.payment_preimage, Some(recv_preimage));
+}

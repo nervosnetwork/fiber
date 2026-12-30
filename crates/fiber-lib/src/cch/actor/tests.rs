@@ -1,7 +1,8 @@
 use super::*;
 use crate::tests::TestMessage;
 
-use super::{is_lnd_invoice_not_found, DeferredInvoiceStatus, LND_NO_INVOICES_CREATED_ERROR};
+use super::{is_lnd_invoice_not_found, DeferredInvoiceStatus};
+use crate::cch::trackers::LND_NO_INVOICES_CREATED_ERROR;
 use crate::invoice::CkbInvoiceStatus;
 
 #[test]

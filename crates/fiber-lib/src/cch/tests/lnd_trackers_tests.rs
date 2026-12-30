@@ -647,9 +647,14 @@ async fn test_restore_invoice_tracking_preserves_accepted_through_track_invoice(
 #[derive(Default)]
 struct MockLndInvoicesClient {
     lookup_responses: Mutex<HashMap<Hash256, std::result::Result<lnrpc::Invoice, tonic::Status>>>,
+    lookup_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl MockLndInvoicesClient {
+    fn lookup_calls(&self) -> usize {
+        self.lookup_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn set_invoice_state(&self, payment_hash: Hash256, state: lnrpc::invoice::InvoiceState) {
         self.lookup_responses.lock().unwrap().insert(
             payment_hash,
@@ -671,6 +676,8 @@ impl MockLndInvoicesClient {
         &self,
         request: invoicesrpc::LookupInvoiceMsg,
     ) -> std::result::Result<lnrpc::Invoice, tonic::Status> {
+        self.lookup_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let Some(invoicesrpc::lookup_invoice_msg::InvoiceRef::PaymentHash(hash_bytes)) =
             request.invoice_ref
         else {
@@ -743,7 +750,7 @@ async fn test_restored_accepted_invoice_is_protected_from_stale_unpaid_eviction(
     for value in 0..MAX_TRACKED_INVOICES {
         let hash = test_payment_hash(value as u8);
         client.set_invoice_state(hash, lnrpc::invoice::InvoiceState::Canceled);
-        state.restore_invoice_tracking(hash, true);
+        state.restore_invoice_tracking_for_test(hash, true);
     }
 
     let now_secs = now_timestamp_as_millis_u64() / 1000;
@@ -765,9 +772,9 @@ async fn test_restored_accepted_invoice_is_protected_from_stale_unpaid_eviction(
     let mut mixed_state = LndTrackerState::new_for_test(mixed_args).await;
     let unpaid_hash = test_payment_hash(0);
     mixed_client.set_invoice_state(unpaid_hash, lnrpc::invoice::InvoiceState::Canceled);
-    mixed_state.restore_invoice_tracking(unpaid_hash, false);
+    mixed_state.restore_invoice_tracking_for_test(unpaid_hash, false);
     for value in 1..MAX_TRACKED_INVOICES {
-        mixed_state.restore_invoice_tracking(test_payment_hash(value as u8), true);
+        mixed_state.restore_invoice_tracking_for_test(test_payment_hash(value as u8), true);
     }
 
     let before_ttl = now_secs + UNPAID_TRACKER_RESERVATION_TTL_SECS - 1;
@@ -815,9 +822,9 @@ async fn test_evict_stale_unpaid_invoice_reconciles_with_lnd_before_eviction() {
 
     // 1. Open, Accepted, and Settled invoices must NOT be evicted.
     //    Accepted and Settled must be marked accepted.
-    state.restore_invoice_tracking(open_hash, false);
-    state.restore_invoice_tracking(accepted_hash, false);
-    state.restore_invoice_tracking(settled_hash, false);
+    state.restore_invoice_tracking_for_test(open_hash, false);
+    state.restore_invoice_tracking_for_test(accepted_hash, false);
+    state.restore_invoice_tracking_for_test(settled_hash, false);
     assert!(!evict_with_mock(&mut state, after_ttl, &client).await);
     assert!(state.has_invoice_tracker(&open_hash));
     assert!(!state.is_invoice_accepted(&open_hash));
@@ -827,7 +834,7 @@ async fn test_evict_stale_unpaid_invoice_reconciles_with_lnd_before_eviction() {
     assert!(state.is_invoice_accepted(&settled_hash));
 
     // 2. Transient LND RPC error must fail closed (do NOT evict).
-    state.restore_invoice_tracking(rpc_err_hash, false);
+    state.restore_invoice_tracking_for_test(rpc_err_hash, false);
     assert!(!evict_with_mock(&mut state, after_ttl, &client).await);
     assert!(state.has_invoice_tracker(&rpc_err_hash));
 
@@ -840,7 +847,7 @@ async fn test_evict_stale_unpaid_invoice_reconciles_with_lnd_before_eviction() {
             .expect("spawn canceled collector");
     canceled_collector.subscribe_to_port(&canceled_port);
     let mut canceled_state = LndTrackerState::new_for_test(canceled_args).await;
-    canceled_state.restore_invoice_tracking(canceled_hash, false);
+    canceled_state.restore_invoice_tracking_for_test(canceled_hash, false);
     assert!(evict_with_mock(&mut canceled_state, after_ttl, &client).await);
     assert!(!canceled_state.has_invoice_tracker(&canceled_hash));
     tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
@@ -867,7 +874,7 @@ async fn test_evict_stale_unpaid_invoice_reconciles_with_lnd_before_eviction() {
             .expect("spawn unissued collector");
     unissued_collector.subscribe_to_port(&unissued_port);
     let mut unissued_state = LndTrackerState::new_for_test(unissued_args).await;
-    unissued_state.restore_invoice_tracking(unissued_hash, false);
+    unissued_state.restore_invoice_tracking_for_test(unissued_hash, false);
     assert!(evict_with_mock(&mut unissued_state, after_ttl, &client).await);
     assert!(!unissued_state.has_invoice_tracker(&unissued_hash));
     tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
@@ -940,7 +947,7 @@ async fn test_stale_reconcile_pass_clamps_lookup_timeout_to_remaining_budget() {
     let mut state = LndTrackerState::new_for_test(args).await;
 
     for value in 0..3u8 {
-        state.restore_invoice_tracking(test_payment_hash(value), false);
+        state.restore_invoice_tracking_for_test(test_payment_hash(value), false);
     }
 
     let now_secs = now_timestamp_as_millis_u64() / 1000;
@@ -1012,7 +1019,7 @@ async fn test_stale_reconcile_does_not_block_other_actor_messages() {
 
     let mut state = LndTrackerState::new_for_test(args).await;
     for value in 0..MAX_TRACKED_INVOICES {
-        state.restore_invoice_tracking(test_payment_hash(value as u8), false);
+        state.restore_invoice_tracking_for_test(test_payment_hash(value as u8), false);
     }
     state.backdate_invoice_reservations(0);
 
@@ -1085,7 +1092,7 @@ async fn test_evicted_then_reentered_active_invoice_ignores_stale_completion() {
     client.set_invoice_state(payment_hash, lnrpc::invoice::InvoiceState::Canceled);
 
     // 1. Reserve and activate the invoice tracker -> obtains old_tracker_id & old_token.
-    state.restore_invoice_tracking(payment_hash, false);
+    state.restore_invoice_tracking_for_test(payment_hash, false);
     LndTrackerActor
         .handle(
             dummy_actor.clone(),
@@ -1107,7 +1114,7 @@ async fn test_evicted_then_reentered_active_invoice_ignores_stale_completion() {
     assert!(!state.has_invoice_tracker(&payment_hash));
 
     // 3. Re-reserve and re-activate the same payment_hash with a new tracker_id.
-    state.restore_invoice_tracking(payment_hash, false);
+    state.restore_invoice_tracking_for_test(payment_hash, false);
     LndTrackerActor
         .handle(
             dummy_actor.clone(),
@@ -1158,6 +1165,104 @@ async fn test_evicted_then_reentered_active_invoice_ignores_stale_completion() {
         .await
         .expect("handle current completion");
     assert!(!state.has_invoice_tracker(&payment_hash));
+
+    token.cancel();
+}
+
+#[tokio::test]
+async fn test_live_invoice_creator_reservation_protected_until_track_invoice() {
+    let client = MockLndInvoicesClient::default();
+    let (args, _port) = create_test_args_with_port();
+    let token = args.token.clone();
+    let mut state = LndTrackerState::new_for_test(args).await;
+    let (dummy_actor, _dummy_handle) = create_test_actor().await;
+
+    let payment_hash = test_payment_hash(77);
+    client.set_lookup_error(
+        payment_hash,
+        tonic::Status::not_found("unable to locate invoice"),
+    );
+
+    // 1. Reserve via ReserveInvoiceTracking (adds payment_hash to live_invoice_creators).
+    let (tx, rx) = ractor::concurrency::oneshot();
+    let reply_port = ractor::RpcReplyPort::from(tx);
+    LndTrackerActor
+        .handle(
+            dummy_actor.clone(),
+            LndTrackerMessage::ReserveInvoiceTracking(payment_hash, reply_port),
+            &mut state,
+        )
+        .await
+        .expect("reserve invoice tracking");
+    assert_eq!(
+        rx.await.expect("receive reservation result"),
+        InvoiceTrackingReservationResult::Reserved
+    );
+    assert!(state.has_invoice_tracker(&payment_hash));
+
+    // 2. Even after UNPAID_TRACKER_RESERVATION_TTL_SECS and LND reporting NotFound,
+    // stale candidate selection must skip live_invoice_creators without issuing an LND lookup.
+    let now_secs = now_timestamp_as_millis_u64() / 1000;
+    let after_ttl = now_secs + UNPAID_TRACKER_RESERVATION_TTL_SECS + 1;
+    assert!(
+        !evict_with_mock(&mut state, after_ttl, &client).await,
+        "live invoice creator reservation must not be evicted before TrackInvoice"
+    );
+    assert_eq!(client.lookup_calls(), 0);
+    assert!(state.has_invoice_tracker(&payment_hash));
+
+    // 3. Even if a stale reconciliation result arrives carrying NotFound while the creator is
+    // still live, apply_stale_reconcile_result must skip eviction.
+    assert!(
+        !state.apply_stale_reconcile_not_found_for_test(payment_hash),
+        "apply_stale_reconcile_result must not evict an entry in live_invoice_creators"
+    );
+    assert!(state.has_invoice_tracker(&payment_hash));
+
+    // 4. Once TrackInvoice runs (clearing live_invoice_creators), the reservation becomes
+    // eligible for stale reconciliation and is reclaimed when LND confirms NotFound.
+    LndTrackerActor
+        .handle(
+            dummy_actor,
+            LndTrackerMessage::TrackInvoice(payment_hash),
+            &mut state,
+        )
+        .await
+        .expect("track invoice");
+    assert!(
+        evict_with_mock(&mut state, after_ttl, &client).await,
+        "reservation must become reclaimable after TrackInvoice clears live_invoice_creators"
+    );
+    assert_eq!(client.lookup_calls(), 1);
+    assert!(!state.has_invoice_tracker(&payment_hash));
+
+    token.cancel();
+}
+
+#[tokio::test]
+async fn test_reserve_invoice_tracking_closed_reply_port_does_not_leak_slot() {
+    let (args, _port) = create_test_args_with_port();
+    let token = args.token.clone();
+    let mut state = LndTrackerState::new_for_test(args).await;
+    let (dummy_actor, _dummy_handle) = create_test_actor().await;
+
+    let payment_hash = test_payment_hash(88);
+    let (tx, rx) = ractor::concurrency::oneshot();
+    drop(rx);
+    let reply_port = ractor::RpcReplyPort::from(tx);
+
+    LndTrackerActor
+        .handle(
+            dummy_actor,
+            LndTrackerMessage::ReserveInvoiceTracking(payment_hash, reply_port),
+            &mut state,
+        )
+        .await
+        .expect("handle closed reply port");
+    assert!(
+        !state.has_invoice_tracker(&payment_hash),
+        "closed ReserveInvoiceTracking caller must not leak an invoice tracker slot"
+    );
 
     token.cancel();
 }

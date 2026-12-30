@@ -22,8 +22,6 @@ use crate::cch::actions::{ActionDispatcher, CchOrderAction};
 use crate::cch::cch_fiber_agent::{CchFiberAgentActor, CchFiberAgentHttpBackend, CchFiberAgentRef};
 use crate::cch::order::CchOrderStateMachine;
 use crate::cch::scheduler::{CchOrderSchedulerActor, SchedulerArgs, SchedulerMessage};
-#[cfg(test)]
-use crate::cch::trackers::LND_NO_INVOICES_CREATED_ERROR;
 use crate::cch::trackers::{
     is_lnd_invoice_not_found, CchTrackingEvent, InvoiceSource, InvoiceTrackingReservationResult,
     LndConnectionInfo, LndTrackerActor, LndTrackerArgs, LndTrackerMessage, PaymentSource,
