@@ -524,7 +524,7 @@ impl JitSession {
         open_channel: &OpenChannelV2,
         another_open_in_progress: bool,
         min_funding_floor: u128,
-        has_active_jit_invoice: bool,
+        has_active_jit_invoice: impl FnOnce() -> bool,
     ) -> JitInboundOpen {
         if self.config.lsp_pubkey != Some(peer) || self.registered_lsp != Some(peer) {
             if open_channel.is_jit_reserve_carve_out() {
@@ -577,7 +577,7 @@ impl JitSession {
         if open_channel.funding_amount > max_amount {
             return JitInboundOpen::Abort("JIT channel funding exceeds receiver maximum");
         }
-        if !has_active_jit_invoice {
+        if !has_active_jit_invoice() {
             return JitInboundOpen::Abort("JIT receiver has no active unpaid JIT invoice");
         }
         JitInboundOpen::Accept

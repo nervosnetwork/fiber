@@ -159,33 +159,33 @@ fn classify_open_aborts_public_udt_and_uncapped_opens() {
     assert!(session.accept_lsp(peer, &register(0)));
     let private = inbound_open(50, ChannelFlags::empty(), false);
     assert!(matches!(
-        session.classify_open(peer, &private, false, 1, true),
+        session.classify_open(peer, &private, false, 1, || true),
         JitInboundOpen::Accept
     ));
 
     let public = inbound_open(50, ChannelFlags::PUBLIC, false);
     assert!(matches!(
-        session.classify_open(peer, &public, false, 1, true),
+        session.classify_open(peer, &public, false, 1, || true),
         JitInboundOpen::Abort(_)
     ));
     let udt = inbound_open(50, ChannelFlags::empty(), true);
     assert!(matches!(
-        session.classify_open(peer, &udt, false, 1, true),
+        session.classify_open(peer, &udt, false, 1, || true),
         JitInboundOpen::Abort(_)
     ));
     let one_way = inbound_open(50, ChannelFlags::ONE_WAY, false);
     assert!(matches!(
-        session.classify_open(peer, &one_way, false, 1, true),
+        session.classify_open(peer, &one_way, false, 1, || true),
         JitInboundOpen::Abort(_)
     ));
     let external = inbound_open(50, ChannelFlags::EXTERNAL_FUNDING, false);
     assert!(matches!(
-        session.classify_open(peer, &external, false, 1, true),
+        session.classify_open(peer, &external, false, 1, || true),
         JitInboundOpen::Abort(_)
     ));
     let zero = inbound_open(0, ChannelFlags::empty(), false);
     assert!(matches!(
-        session.classify_open(peer, &zero, false, 1, true),
+        session.classify_open(peer, &zero, false, 1, || true),
         JitInboundOpen::Abort(_)
     ));
 
@@ -206,7 +206,7 @@ fn classify_open_aborts_public_udt_and_uncapped_opens() {
         }
     ));
     assert!(matches!(
-        uncapped.classify_open(peer, &private, false, 1, true),
+        uncapped.classify_open(peer, &private, false, 1, || true),
         JitInboundOpen::Pass
     ));
 
@@ -311,7 +311,7 @@ fn classify_open_accepts_only_the_registered_udt() {
 
     let matching = inbound_open(50, ChannelFlags::empty(), true);
     assert!(matches!(
-        session.classify_open(peer, &matching, false, 1, true),
+        session.classify_open(peer, &matching, false, 1, || true),
         JitInboundOpen::Accept
     ));
     assert!(matches!(
@@ -320,14 +320,14 @@ fn classify_open_accepts_only_the_registered_udt() {
             &inbound_open(50, ChannelFlags::empty(), false),
             false,
             1,
-            true
+            || true,
         ),
         JitInboundOpen::Abort(_)
     ));
     let mut other_script = inbound_open(50, ChannelFlags::empty(), true);
     other_script.funding_udt_type_script = Some(Script::new_builder().args([1u8].pack()).build());
     assert!(matches!(
-        session.classify_open(peer, &other_script, false, 1, true),
+        session.classify_open(peer, &other_script, false, 1, || true),
         JitInboundOpen::Abort(_)
     ));
     assert!(matches!(
@@ -336,7 +336,7 @@ fn classify_open_accepts_only_the_registered_udt() {
             &inbound_open(50, ChannelFlags::PUBLIC, true),
             false,
             1,
-            true
+            || true,
         ),
         JitInboundOpen::Abort(_)
     ));
@@ -346,7 +346,7 @@ fn classify_open_accepts_only_the_registered_udt() {
             &inbound_open(50, ChannelFlags::ONE_WAY, true),
             false,
             1,
-            true
+            || true,
         ),
         JitInboundOpen::Abort(_)
     ));
@@ -356,7 +356,7 @@ fn classify_open_accepts_only_the_registered_udt() {
             &inbound_open(50, ChannelFlags::EXTERNAL_FUNDING, true),
             false,
             1,
-            true
+            || true,
         ),
         JitInboundOpen::Abort(_)
     ));
@@ -366,7 +366,7 @@ fn classify_open_accepts_only_the_registered_udt() {
             &inbound_open(101, ChannelFlags::empty(), true),
             false,
             1,
-            true
+            || true,
         ),
         JitInboundOpen::Abort(_)
     ));
@@ -376,7 +376,7 @@ fn classify_open_accepts_only_the_registered_udt() {
             &inbound_open(0, ChannelFlags::empty(), true),
             false,
             1,
-            true
+            || true,
         ),
         JitInboundOpen::Abort(_)
     ));
@@ -569,13 +569,13 @@ fn classify_open_aborts_unregistered_peer_forging_reserve_carve_out() {
 
     let no_jit = JitSession::new(JitChannelConfig::default());
     assert!(matches!(
-        no_jit.classify_open(attacker, &forged, false, 1, true),
+        no_jit.classify_open(attacker, &forged, false, 1, || true),
         JitInboundOpen::Abort(_)
     ));
 
     let with_other_lsp = capped_session(other_lsp);
     assert!(matches!(
-        with_other_lsp.classify_open(attacker, &forged, false, 1, true),
+        with_other_lsp.classify_open(attacker, &forged, false, 1, || true),
         JitInboundOpen::Abort(_)
     ));
 }
@@ -657,30 +657,30 @@ fn classify_open_enforces_tlc_floors_and_active_invoice() {
     let mut zero_tlc_num = inbound_open(50, ChannelFlags::empty(), false);
     zero_tlc_num.max_tlc_number_in_flight = 0;
     assert!(matches!(
-        session.classify_open(peer, &zero_tlc_num, false, 10, true),
+        session.classify_open(peer, &zero_tlc_num, false, 10, || true),
         JitInboundOpen::Abort(_)
     ));
 
     let mut zero_tlc_val = inbound_open(50, ChannelFlags::empty(), false);
     zero_tlc_val.max_tlc_value_in_flight = 0;
     assert!(matches!(
-        session.classify_open(peer, &zero_tlc_val, false, 10, true),
+        session.classify_open(peer, &zero_tlc_val, false, 10, || true),
         JitInboundOpen::Abort(_)
     ));
 
     let below_floor = inbound_open(9, ChannelFlags::empty(), false);
     assert!(matches!(
-        session.classify_open(peer, &below_floor, false, 10, true),
+        session.classify_open(peer, &below_floor, false, 10, || true),
         JitInboundOpen::Abort(_)
     ));
 
     let valid = inbound_open(50, ChannelFlags::empty(), false);
     assert!(matches!(
-        session.classify_open(peer, &valid, false, 10, false),
+        session.classify_open(peer, &valid, false, 10, || false),
         JitInboundOpen::Abort(_)
     ));
     assert!(matches!(
-        session.classify_open(peer, &valid, false, 10, true),
+        session.classify_open(peer, &valid, false, 10, || true),
         JitInboundOpen::Accept
     ));
 }
@@ -901,31 +901,31 @@ fn multi_asset_session_tracks_ckb_and_multiple_udts_independently() {
     // classify_open accepts registered assets within their own max_amount and aborts unconfigured UDT C.
     let ckb_open = inbound_open(5_000, ChannelFlags::empty(), false);
     assert!(matches!(
-        session.classify_open(peer, &ckb_open, false, 1, true),
+        session.classify_open(peer, &ckb_open, false, 1, || true),
         JitInboundOpen::Accept
     ));
     let mut udt_a_open = inbound_open(1_000, ChannelFlags::empty(), true);
     udt_a_open.funding_udt_type_script = Some(udt_a.clone());
     assert!(matches!(
-        session.classify_open(peer, &udt_a_open, false, 1, true),
+        session.classify_open(peer, &udt_a_open, false, 1, || true),
         JitInboundOpen::Accept
     ));
     let mut udt_a_too_big = udt_a_open.clone();
     udt_a_too_big.funding_amount = 1_001;
     assert!(matches!(
-        session.classify_open(peer, &udt_a_too_big, false, 1, true),
+        session.classify_open(peer, &udt_a_too_big, false, 1, || true),
         JitInboundOpen::Abort(_)
     ));
     let mut udt_b_open = inbound_open(1_500, ChannelFlags::empty(), true);
     udt_b_open.funding_udt_type_script = Some(udt_b.clone());
     assert!(matches!(
-        session.classify_open(peer, &udt_b_open, false, 1, true),
+        session.classify_open(peer, &udt_b_open, false, 1, || true),
         JitInboundOpen::Accept
     ));
     let mut udt_c_open = inbound_open(100, ChannelFlags::empty(), true);
     udt_c_open.funding_udt_type_script = Some(udt_c.clone());
     assert!(matches!(
-        session.classify_open(peer, &udt_c_open, false, 1, true),
+        session.classify_open(peer, &udt_c_open, false, 1, || true),
         JitInboundOpen::Abort(_)
     ));
 
@@ -997,4 +997,47 @@ fn multi_asset_session_tracks_ckb_and_multiple_udts_independently() {
     assert!(session.lsp_open_fee(&None).is_none());
     assert!(session.lsp_open_fee(&Some(udt_a)).is_none());
     assert!(session.lsp_open_fee(&Some(udt_b)).is_none());
+}
+
+#[test]
+fn classify_open_skips_invoice_lookup_for_ineligible_opens() {
+    let lsp = gen_rand_fiber_public_key();
+    let other_peer = gen_rand_fiber_public_key();
+    let mut session = capped_session(lsp);
+    session.record_outbound_register(None, false, false);
+    assert!(session.accept_lsp(lsp, &register(0)));
+
+    let valid = inbound_open(50, ChannelFlags::empty(), false);
+    let panic_lookup = || -> bool {
+        panic!("active JIT invoice lookup must not run for ineligible OpenChannelV2");
+    };
+
+    // Unregistered peer.
+    assert!(matches!(
+        session.classify_open(other_peer, &valid, false, 1, panic_lookup),
+        JitInboundOpen::Pass
+    ));
+    // Unregistered asset (UDT).
+    let udt = inbound_open(50, ChannelFlags::empty(), true);
+    assert!(matches!(
+        session.classify_open(lsp, &udt, false, 1, panic_lookup),
+        JitInboundOpen::Abort(_)
+    ));
+    // Disallowed flags.
+    let public = inbound_open(50, ChannelFlags::PUBLIC, false);
+    assert!(matches!(
+        session.classify_open(lsp, &public, false, 1, panic_lookup),
+        JitInboundOpen::Abort(_)
+    ));
+    // Concurrent open in progress.
+    assert!(matches!(
+        session.classify_open(lsp, &valid, true, 1, panic_lookup),
+        JitInboundOpen::Abort(_)
+    ));
+    // Amount below minimum floor.
+    let small = inbound_open(5, ChannelFlags::empty(), false);
+    assert!(matches!(
+        session.classify_open(lsp, &small, false, 10, panic_lookup),
+        JitInboundOpen::Abort(_)
+    ));
 }

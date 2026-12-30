@@ -12,7 +12,9 @@ pub(crate) use limits::{
 #[cfg(test)]
 pub(crate) use funding_tx::map_tx_builder_error;
 pub(crate) use funding_tx::{
-    is_secp_sighash_placeholder_witness, FundingContext, LiveCellsExclusionMap,
+    funding_tx_witnesses_complete, funding_tx_witnesses_complete_with_lock_groups,
+    is_secp_sighash_placeholder_witness, lock_group_leading_witness_indices,
+    validate_post_broadcast_funding_witnesses, FundingContext, LiveCellsExclusionMap,
 };
 #[cfg(test)]
 pub(crate) use funding_tx::{

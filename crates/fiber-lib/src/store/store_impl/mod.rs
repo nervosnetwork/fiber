@@ -76,6 +76,46 @@ pub struct Store {
     watchtower_quota_counts: Arc<parking_lot::Mutex<WatchtowerQuotaCounts>>,
     #[cfg(feature = "watchtower")]
     onchain_tlc_settlement_write_lock: Arc<parking_lot::Mutex<()>>,
+    active_jit_invoices: Arc<parking_lot::Mutex<HashMap<Option<NodeNamespace>, ActiveJitInvoices>>>,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveJitInvoiceEntry {
+    lsp_pubkey: Pubkey,
+    udt_type_script: Option<ckb_types::packed::Script>,
+    amount: u128,
+    expires_at_ms: Option<u128>,
+    has_preimage: bool,
+}
+
+impl ActiveJitInvoiceEntry {
+    fn from_invoice(invoice: &CkbInvoice, has_preimage: bool) -> Option<Self> {
+        if invoice.allow_mpp() || invoice.is_expired() {
+            return None;
+        }
+        let lsp_pubkey = Pubkey::from(*invoice.trampoline_route_hint()?);
+        let amount = invoice.amount()?;
+        let expires_at_ms = invoice
+            .expiry_time()
+            .and_then(|expiry| invoice.data.timestamp.checked_add(expiry.as_millis()));
+        Some(Self {
+            lsp_pubkey,
+            udt_type_script: invoice.udt_type_script().cloned(),
+            amount,
+            expires_at_ms,
+            has_preimage,
+        })
+    }
+
+    fn is_expired_at(&self, now_ms: u128) -> bool {
+        self.expires_at_ms.is_some_and(|expiry| expiry < now_ms)
+    }
+}
+
+#[derive(Default)]
+struct ActiveJitInvoices {
+    initialized: bool,
+    entries: HashMap<Hash256, ActiveJitInvoiceEntry>,
 }
 
 #[cfg(feature = "watchtower")]
@@ -192,6 +232,7 @@ impl Store {
             watchtower_quota_counts: self.watchtower_quota_counts.clone(),
             #[cfg(feature = "watchtower")]
             onchain_tlc_settlement_write_lock: self.onchain_tlc_settlement_write_lock.clone(),
+            active_jit_invoices: self.active_jit_invoices.clone(),
         }
     }
 
@@ -781,6 +822,7 @@ pub(crate) fn open_store_with_migrations<P: AsRef<Path>>(
         ),
         #[cfg(feature = "watchtower")]
         onchain_tlc_settlement_write_lock: Arc::new(parking_lot::Mutex::new(())),
+        active_jit_invoices: Arc::new(parking_lot::Mutex::new(HashMap::new())),
     })
 }
 
@@ -833,6 +875,7 @@ pub fn check_validate<P: AsRef<Path>>(path: P) -> Result<(), String> {
         ),
         #[cfg(feature = "watchtower")]
         onchain_tlc_settlement_write_lock: Arc::new(parking_lot::Mutex::new(())),
+        active_jit_invoices: Arc::new(parking_lot::Mutex::new(HashMap::new())),
     };
     let mut errors = HashSet::new();
 
@@ -2258,6 +2301,7 @@ impl InvoiceStore for Store {
             return Err(InvoiceError::DuplicatedInvoice(payment_hash.to_string()));
         }
 
+        let active_jit_entry = ActiveJitInvoiceEntry::from_invoice(&invoice, preimage.is_some());
         let mut batch = self.batch();
         let kv = KeyValue::CkbInvoice(payment_hash, invoice);
         batch.put(kv.key(), kv.value());
@@ -2272,6 +2316,14 @@ impl InvoiceStore for Store {
             );
         }
         batch.commit();
+        if let Some(entry) = active_jit_entry {
+            let mut guard = self.active_jit_invoices.lock();
+            if let Some(bucket) = guard.get_mut(&self.namespace) {
+                if bucket.initialized {
+                    bucket.entries.insert(payment_hash, entry);
+                }
+            }
+        }
         self.notify(StoreChange::PutCkbInvoiceStatus {
             payment_hash,
             invoice_status: CkbInvoiceStatus::Open,
@@ -2290,11 +2342,30 @@ impl InvoiceStore for Store {
         id: &Hash256,
         status: crate::invoice::CkbInvoiceStatus,
     ) -> Result<(), InvoiceError> {
-        self.get_invoice(id).ok_or(InvoiceError::InvoiceNotFound)?;
+        let invoice = self.get_invoice(id).ok_or(InvoiceError::InvoiceNotFound)?;
         let mut batch = self.batch();
         let kv = KeyValue::CkbInvoiceStatus(*id, status);
         batch.put(kv.key(), kv.value());
         batch.commit();
+        {
+            let mut guard = self.active_jit_invoices.lock();
+            if let Some(bucket) = guard.get_mut(&self.namespace) {
+                if bucket.initialized {
+                    if status == CkbInvoiceStatus::Open {
+                        if let Some(entry) = ActiveJitInvoiceEntry::from_invoice(
+                            &invoice,
+                            self.has_invoice_preimage(id),
+                        ) {
+                            bucket.entries.insert(*id, entry);
+                        } else {
+                            bucket.entries.remove(id);
+                        }
+                    } else {
+                        bucket.entries.remove(id);
+                    }
+                }
+            }
+        }
         self.notify(StoreChange::PutCkbInvoiceStatus {
             payment_hash: *id,
             invoice_status: status,
@@ -2318,24 +2389,43 @@ impl InvoiceStore for Store {
         lsp_pubkey: &Pubkey,
         udt_type_script: &Option<ckb_types::packed::Script>,
         min_invoice_amount: u128,
+        require_preimage: bool,
     ) -> bool {
-        self.prefix_iterator(vec![CKB_INVOICE_PREFIX])
-            .filter_map(|(key, value)| {
-                (key.first() == Some(&CKB_INVOICE_PREFIX))
-                    .then(|| deserialize_from::<CkbInvoice>(value.as_ref(), "CkbInvoice"))
-            })
-            .any(|invoice| {
-                self.get_invoice_status(invoice.payment_hash()) == Some(CkbInvoiceStatus::Open)
-                    && !invoice.is_expired()
-                    && !invoice.allow_mpp()
-                    && self.has_invoice_preimage(invoice.payment_hash())
-                    && invoice.trampoline_route_hint().copied().map(Pubkey::from)
-                        == Some(*lsp_pubkey)
-                    && invoice.udt_type_script() == udt_type_script.as_ref()
-                    && invoice
-                        .amount()
-                        .is_some_and(|amt| amt >= min_invoice_amount.max(1))
-            })
+        let now_ms = crate::time::UNIX_EPOCH
+            .elapsed()
+            .expect("Duration since unix epoch")
+            .as_millis();
+        let mut guard = self.active_jit_invoices.lock();
+        let bucket = guard.entry(self.namespace.clone()).or_default();
+        if !bucket.initialized {
+            for (key, value) in self.prefix_iterator(vec![CKB_INVOICE_PREFIX]) {
+                if key.first() != Some(&CKB_INVOICE_PREFIX) {
+                    continue;
+                }
+                let invoice = deserialize_from::<CkbInvoice>(value.as_ref(), "CkbInvoice");
+                let payment_hash = *invoice.payment_hash();
+                if self.get_invoice_status(&payment_hash) != Some(CkbInvoiceStatus::Open) {
+                    continue;
+                }
+                if let Some(entry) = ActiveJitInvoiceEntry::from_invoice(
+                    &invoice,
+                    self.has_invoice_preimage(&payment_hash),
+                ) {
+                    bucket.entries.insert(payment_hash, entry);
+                }
+            }
+            bucket.initialized = true;
+        }
+        bucket
+            .entries
+            .retain(|_, entry| !entry.is_expired_at(now_ms));
+        let floor = min_invoice_amount.max(1);
+        bucket.entries.values().any(|entry| {
+            entry.lsp_pubkey == *lsp_pubkey
+                && &entry.udt_type_script == udt_type_script
+                && entry.amount >= floor
+                && (!require_preimage || entry.has_preimage)
+        })
     }
 }
 

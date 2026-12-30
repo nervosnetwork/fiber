@@ -44,7 +44,9 @@ use crate::utils::payment::is_invoice_fulfilled_with_jit_credit;
 use crate::{
     ckb::{
         contracts::{get_cell_deps, get_script_by_contract, Contract},
-        is_secp_sighash_placeholder_witness, validate_peer_funding_tx_complexity, FundingRequest,
+        funding_tx_witnesses_complete, is_secp_sighash_placeholder_witness,
+        validate_peer_funding_tx_complexity, validate_post_broadcast_funding_witnesses,
+        FundingRequest,
     },
     fiber::{
         config::{DEFAULT_MIN_SHUTDOWN_FEE, MAX_PAYMENT_TLC_EXPIRY_LIMIT, MIN_TLC_EXPIRY_DELTA},
@@ -1007,33 +1009,20 @@ where
                                 state.state
                             )));
                         };
-                        let expected_witnesses_len = funding_tx.raw().inputs().len();
-                        if tx_signatures.witnesses.len() != expected_witnesses_len {
-                            return Err(ProcessingChannelError::InvalidParameter(format!(
-                                "Invalid TxSignatures witness count: expected {}, got {}",
-                                expected_witnesses_len,
-                                tx_signatures.witnesses.len()
-                            )));
-                        }
-                        if tx_signatures
-                            .witnesses
-                            .iter()
-                            .any(|w| w.is_empty() || is_secp_sighash_placeholder_witness(w))
-                        {
-                            return Err(ProcessingChannelError::InvalidParameter(
-                                "Post-broadcast TxSignatures must not contain empty or placeholder witnesses".to_string(),
-                            ));
+                        if let Err(err) = validate_post_broadcast_funding_witnesses(
+                            &funding_tx,
+                            &tx_signatures.witnesses,
+                            None,
+                        ) {
+                            return Err(ProcessingChannelError::InvalidParameter(err));
                         }
                         let existing_witnesses: Vec<Vec<u8>> = funding_tx
                             .witnesses()
                             .into_iter()
                             .map(|w| w.unpack())
                             .collect();
-                        let existing_complete = expected_witnesses_len > 0
-                            && existing_witnesses.len() == expected_witnesses_len
-                            && !existing_witnesses
-                                .iter()
-                                .any(|w| w.is_empty() || is_secp_sighash_placeholder_witness(w));
+                        let existing_complete = !funding_tx.raw().inputs().is_empty()
+                            && funding_tx_witnesses_complete(&funding_tx);
                         if existing_complete {
                             if existing_witnesses == tx_signatures.witnesses {
                                 return Ok(());
@@ -1370,14 +1359,7 @@ where
 
             FiberChannelMessage::TxAbort(tx_abort) => {
                 let has_complete_funding_witnesses = state.funding_tx.as_ref().is_some_and(|tx| {
-                    let input_count = tx.raw().inputs().len();
-                    let witnesses: Vec<Vec<u8>> =
-                        tx.witnesses().into_iter().map(|w| w.unpack()).collect();
-                    input_count > 0
-                        && witnesses.len() == input_count
-                        && !witnesses
-                            .iter()
-                            .any(|w| w.is_empty() || is_secp_sighash_placeholder_witness(w))
+                    !tx.raw().inputs().is_empty() && funding_tx_witnesses_complete(tx)
                 });
                 let pre_broadcast_abortable = state.is_acceptor
                     && state.awaiting_funding_confirmation
@@ -3594,6 +3576,7 @@ where
                     return Ok(());
                 }
                 state.update_state(ChannelState::Closed(CloseFlags::ABANDONED));
+                self.persist_channel_state(state);
                 let _ = reply.send(Ok(true));
                 myself.stop(Some(format!("ChannelStopped: {:?}", StopReason::Abandon)));
                 Ok(())

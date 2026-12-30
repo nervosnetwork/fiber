@@ -1275,4 +1275,34 @@ mod retry_hold_tlc_sets_tests {
         );
         actor_ref.stop(None);
     }
+
+    /// Catches sharing the JIT rejection probe budget with ordinary Trampoline forwards.
+    #[test]
+    fn jit_rejection_probe_budget_isolated_from_trampoline_forwards() {
+        let peer = crate::gen_rand_fiber_public_key();
+        let now_ms = 100_000u64;
+        let mut trampoline_bucket: HashMap<Pubkey, VecDeque<u64>> = HashMap::new();
+        let mut jit_bucket: HashMap<Pubkey, VecDeque<u64>> = HashMap::new();
+
+        for _ in 0..20 {
+            FiberActorState::<crate::store::Store, crate::ckb::tests::test_utils::MockCkbChainClient>::record_probe_bucket_failure(
+                &mut jit_bucket,
+                peer,
+                now_ms,
+            );
+        }
+
+        assert!(FiberActorState::<
+            crate::store::Store,
+            crate::ckb::tests::test_utils::MockCkbChainClient,
+        >::probe_bucket_rate_limited(
+            &mut jit_bucket, &peer, now_ms,
+        ));
+        assert!(!FiberActorState::<
+            crate::store::Store,
+            crate::ckb::tests::test_utils::MockCkbChainClient,
+        >::probe_bucket_rate_limited(
+            &mut trampoline_bucket, &peer, now_ms,
+        ));
+    }
 }

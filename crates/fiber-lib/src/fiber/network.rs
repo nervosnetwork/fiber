@@ -88,7 +88,8 @@ use crate::ckb::contracts::{
     check_udt_script, get_udt_info, get_udt_whitelist, is_udt_type_auto_accept,
 };
 use crate::ckb::{
-    is_secp_sighash_placeholder_witness, CkbChainMessage, FundingError, FundingRequest, FundingTx,
+    funding_tx_witnesses_complete, funding_tx_witnesses_complete_with_lock_groups,
+    lock_group_leading_witness_indices, CkbChainMessage, FundingError, FundingRequest, FundingTx,
     GetShutdownTxResponse,
 };
 use crate::fiber::channel::{
@@ -2247,6 +2248,7 @@ where
             jit_retry_delay_ms: Default::default(),
             jit_retry_armed: Default::default(),
             trampoline_probe_failures: Default::default(),
+            jit_rejection_probe_failures: Default::default(),
         }
     }
 
@@ -7123,20 +7125,28 @@ where
                     && state.jit.service_enabled()
                     && registered_for_asset
                     && !has_asset_channel
-                    && (state.jit.config().open_fee_required()
-                        || (!receiver_pays_open_fee
-                            && available_fee_amount < state.jit.config().open_fee_amount()))
                 {
-                    state.record_trampoline_probe_failure(upstream_peer, now_ms);
-                    error!(
-                        "Trampoline forwarding fee {} does not cover JIT open fee {}",
-                        available_fee_amount,
-                        state.jit.config().open_fee_amount()
-                    );
-                    return Err(TlcErr::new_node_fail(
-                        TlcErrorCode::FeeInsufficient,
-                        state.get_public_key(),
-                    ));
+                    if state.jit_rejection_probe_rate_limited(&upstream_peer, now_ms) {
+                        return Err(TlcErr::new_node_fail(
+                            TlcErrorCode::TemporaryNodeFailure,
+                            state.get_public_key(),
+                        ));
+                    }
+                    if state.jit.config().open_fee_required()
+                        || (!receiver_pays_open_fee
+                            && available_fee_amount < state.jit.config().open_fee_amount())
+                    {
+                        state.record_jit_rejection_probe_failure_for_peer(upstream_peer, now_ms);
+                        error!(
+                            "Trampoline forwarding fee {} does not cover JIT open fee {}",
+                            available_fee_amount,
+                            state.jit.config().open_fee_amount()
+                        );
+                        return Err(TlcErr::new_node_fail(
+                            TlcErrorCode::FeeInsufficient,
+                            state.get_public_key(),
+                        ));
+                    }
                 }
                 if available_fee_amount != build_max_fee_amount {
                     state.record_trampoline_probe_failure(upstream_peer, now_ms);
@@ -8835,6 +8845,14 @@ pub struct FiberActorState<S, C> {
     jit_retry_delay_ms: HashMap<Hash256, u64>,
     jit_retry_armed: HashSet<Hash256>,
     trampoline_probe_failures: HashMap<Pubkey, VecDeque<u64>>,
+    jit_rejection_probe_failures: HashMap<Pubkey, VecDeque<u64>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreBroadcastAbandonOutcome {
+    Abandoned,
+    Forbidden,
+    Unknown,
 }
 
 #[derive(Debug, Clone)]
@@ -11302,10 +11320,10 @@ where
                         credit.awaiting_funding_confirmation && credit.reserve_credit_remaining == 0
                     })
             {
-                let complete_funding_tx = channel_actor_state
-                    .funding_tx
-                    .clone()
-                    .filter(Self::funding_tx_witnesses_complete);
+                let complete_funding_tx = match channel_actor_state.funding_tx.clone() {
+                    Some(tx) if self.is_funding_tx_witnesses_complete(&tx).await => Some(tx),
+                    _ => None,
+                };
                 if let Some(funding_tx) = complete_funding_tx {
                     self.on_funding_transaction_pending(channel_id, funding_tx, outpoint)
                         .await;
@@ -13897,10 +13915,14 @@ where
             .expect(ASSUME_NETWORK_ACTOR_ALIVE);
         debug_event!(self.network, "ChannelAutoAcceptFailed");
     }
-    fn trampoline_probe_rate_limited(&mut self, upstream_peer: &Pubkey, now_ms: u64) -> bool {
+    fn probe_bucket_rate_limited(
+        map: &mut HashMap<Pubkey, VecDeque<u64>>,
+        upstream_peer: &Pubkey,
+        now_ms: u64,
+    ) -> bool {
         const TRAMPOLINE_PROBE_WINDOW_MS: u64 = 60_000;
         const MAX_TRAMPOLINE_PROBE_FAILURES: usize = 20;
-        let Some(entries) = self.trampoline_probe_failures.get_mut(upstream_peer) else {
+        let Some(entries) = map.get_mut(upstream_peer) else {
             return false;
         };
         while entries
@@ -13910,19 +13932,21 @@ where
             entries.pop_front();
         }
         if entries.is_empty() {
-            self.trampoline_probe_failures.remove(upstream_peer);
+            map.remove(upstream_peer);
             return false;
         }
         entries.len() >= MAX_TRAMPOLINE_PROBE_FAILURES
     }
 
-    fn record_trampoline_probe_failure(&mut self, upstream_peer: Pubkey, now_ms: u64) {
+    fn record_probe_bucket_failure(
+        map: &mut HashMap<Pubkey, VecDeque<u64>>,
+        upstream_peer: Pubkey,
+        now_ms: u64,
+    ) {
         const TRAMPOLINE_PROBE_WINDOW_MS: u64 = 60_000;
         const MAX_TRACKED_PROBE_PEERS: usize = 2_048;
-        if !self.trampoline_probe_failures.contains_key(&upstream_peer)
-            && self.trampoline_probe_failures.len() >= MAX_TRACKED_PROBE_PEERS
-        {
-            self.trampoline_probe_failures.retain(|_, entries| {
+        if !map.contains_key(&upstream_peer) && map.len() >= MAX_TRACKED_PROBE_PEERS {
+            map.retain(|_, entries| {
                 while entries
                     .front()
                     .is_some_and(|&ts| now_ms.saturating_sub(ts) > TRAMPOLINE_PROBE_WINDOW_MS)
@@ -13931,16 +13955,13 @@ where
                 }
                 !entries.is_empty()
             });
-            if self.trampoline_probe_failures.len() >= MAX_TRACKED_PROBE_PEERS {
-                if let Some(evict) = self.trampoline_probe_failures.keys().next().copied() {
-                    self.trampoline_probe_failures.remove(&evict);
+            if map.len() >= MAX_TRACKED_PROBE_PEERS {
+                if let Some(evict) = map.keys().next().copied() {
+                    map.remove(&evict);
                 }
             }
         }
-        let entries = self
-            .trampoline_probe_failures
-            .entry(upstream_peer)
-            .or_default();
+        let entries = map.entry(upstream_peer).or_default();
         while entries
             .front()
             .is_some_and(|&ts| now_ms.saturating_sub(ts) > TRAMPOLINE_PROBE_WINDOW_MS)
@@ -13948,6 +13969,34 @@ where
             entries.pop_front();
         }
         entries.push_back(now_ms);
+    }
+
+    fn trampoline_probe_rate_limited(&mut self, upstream_peer: &Pubkey, now_ms: u64) -> bool {
+        Self::probe_bucket_rate_limited(&mut self.trampoline_probe_failures, upstream_peer, now_ms)
+    }
+
+    fn record_trampoline_probe_failure(&mut self, upstream_peer: Pubkey, now_ms: u64) {
+        Self::record_probe_bucket_failure(
+            &mut self.trampoline_probe_failures,
+            upstream_peer,
+            now_ms,
+        );
+    }
+
+    fn jit_rejection_probe_rate_limited(&mut self, upstream_peer: &Pubkey, now_ms: u64) -> bool {
+        Self::probe_bucket_rate_limited(
+            &mut self.jit_rejection_probe_failures,
+            upstream_peer,
+            now_ms,
+        )
+    }
+
+    fn record_jit_rejection_probe_failure_for_peer(&mut self, upstream_peer: Pubkey, now_ms: u64) {
+        Self::record_probe_bucket_failure(
+            &mut self.jit_rejection_probe_failures,
+            upstream_peer,
+            now_ms,
+        );
     }
 
     async fn retry_jit_waiting_payments(
@@ -14763,6 +14812,31 @@ where
             return None;
         }
 
+        let now_ms = now_timestamp_as_millis_u64();
+        let upstream_peers: Vec<Pubkey> = session
+            .request
+            .trampoline_context
+            .as_ref()
+            .map(|context| {
+                context
+                    .previous_tlcs
+                    .iter()
+                    .filter_map(|prev| {
+                        self.peer_channel_index
+                            .get_peer_by_channel_id(&prev.prev_channel_id)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if upstream_peers
+            .iter()
+            .any(|peer| self.jit_rejection_probe_rate_limited(peer, now_ms))
+        {
+            self.fail_jit_payment(payment_hash, "JIT probe rate limit exceeded")
+                .await;
+            return None;
+        }
+
         let peer_ready = self.jit.service_enabled()
             && self.jit.serves_asset(&target, &asset)
             && self.is_peer_available(&target)
@@ -15562,50 +15636,57 @@ where
                 > 0;
         let is_ckb = open_channel.funding_udt_type_script.is_none();
         let min_funding_floor = if is_ckb { self.tlc_min_value.max(1) } else { 1 };
-        let mut expected_credit = 0u128;
-        if is_ckb {
-            if open_channel.is_jit_reserve_carve_out() {
-                if let Ok(cap) = reserved_capacity(&self.default_shutdown_script, &None) {
-                    expected_credit = expected_credit.saturating_add(u128::from(cap.as_u64()));
-                }
-            }
-            if self.jit.lsp_receiver_pays_open_fee(&None) {
-                expected_credit =
-                    expected_credit.saturating_add(self.jit.lsp_open_fee(&None).unwrap_or(0));
-            }
-        }
-        let max_existing_ready_remote_balance = self
-            .peer_channel_index
-            .get_channels(&peer_pubkey)
-            .into_iter()
-            .flatten()
-            .filter_map(|channel_id| {
-                let ch = self.store.get_channel_actor_state(&channel_id)?;
-                if ch.state == ChannelState::ChannelReady
-                    && ch.funding_udt_type_script == open_channel.funding_udt_type_script
-                    && ch.remote_tlc_info.as_ref().is_some_and(|info| info.enabled)
-                {
-                    Some(ch.get_remote_balance())
-                } else {
-                    None
-                }
-            })
-            .max()
-            .unwrap_or(0);
-        let min_invoice_amount = expected_credit
-            .saturating_add(1)
-            .max(max_existing_ready_remote_balance.saturating_add(1));
-        let has_active_jit_invoice = self.store.has_active_jit_invoice(
-            &peer_pubkey,
-            &open_channel.funding_udt_type_script,
-            min_invoice_amount,
-        );
         self.jit.classify_open(
             peer_pubkey,
             open_channel,
             another_open_in_progress,
             min_funding_floor,
-            has_active_jit_invoice,
+            || {
+                let mut expected_credit = 0u128;
+                if is_ckb {
+                    if open_channel.is_jit_reserve_carve_out() {
+                        if let Ok(cap) = reserved_capacity(&self.default_shutdown_script, &None) {
+                            expected_credit =
+                                expected_credit.saturating_add(u128::from(cap.as_u64()));
+                        }
+                    }
+                    if self.jit.lsp_receiver_pays_open_fee(&None) {
+                        expected_credit = expected_credit
+                            .saturating_add(self.jit.lsp_open_fee(&None).unwrap_or(0));
+                    }
+                }
+                let max_existing_ready_remote_balance = self
+                    .peer_channel_index
+                    .get_channels(&peer_pubkey)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|channel_id| {
+                        let ch = self.store.get_channel_actor_state(&channel_id)?;
+                        if ch.state == ChannelState::ChannelReady
+                            && ch.funding_udt_type_script == open_channel.funding_udt_type_script
+                            && ch.remote_tlc_info.as_ref().is_some_and(|info| info.enabled)
+                        {
+                            Some(ch.get_remote_balance())
+                        } else {
+                            None
+                        }
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let min_invoice_amount = expected_credit
+                    .saturating_add(1)
+                    .max(max_existing_ready_remote_balance.saturating_add(1));
+                let require_preimage = is_ckb
+                    && (open_channel.is_jit_reserve_carve_out()
+                        || (self.jit.lsp_receiver_pays_open_fee(&None)
+                            && self.jit.lsp_open_fee(&None).unwrap_or(0) > 0));
+                self.store.has_active_jit_invoice(
+                    &peer_pubkey,
+                    &open_channel.funding_udt_type_script,
+                    min_invoice_amount,
+                    require_preimage,
+                )
+            },
         )
     }
 
@@ -15715,20 +15796,29 @@ where
         }
     }
 
-    fn funding_tx_witnesses_complete(funding_tx: &Transaction) -> bool {
-        let input_count = funding_tx.raw().inputs().len();
-        if input_count == 0 {
-            return true;
+    async fn resolve_funding_tx_lock_group_indices(
+        &self,
+        funding_tx: &Transaction,
+    ) -> Option<Vec<usize>> {
+        let mut lock_scripts = Vec::with_capacity(funding_tx.raw().inputs().len());
+        for input in funding_tx.raw().inputs() {
+            let out_point = input.previous_output();
+            let prev_tx = self
+                .chain_client
+                .get_transaction(out_point.tx_hash().unpack())
+                .await
+                .ok()?
+                .transaction?;
+            let index: u32 = out_point.index().unpack();
+            let output = prev_tx.outputs().get(index as usize)?;
+            lock_scripts.push(output.lock());
         }
-        let wits: Vec<Vec<u8>> = funding_tx
-            .witnesses()
-            .into_iter()
-            .map(|w| w.unpack())
-            .collect();
-        wits.len() == input_count
-            && !wits
-                .iter()
-                .any(|w| w.is_empty() || is_secp_sighash_placeholder_witness(w))
+        Some(lock_group_leading_witness_indices(&lock_scripts))
+    }
+
+    async fn is_funding_tx_witnesses_complete(&self, funding_tx: &Transaction) -> bool {
+        let required = self.resolve_funding_tx_lock_group_indices(funding_tx).await;
+        funding_tx_witnesses_complete_with_lock_groups(funding_tx, required.as_deref())
     }
 
     fn record_jit_rejection_probe_failure(&mut self, session: &PaymentSession) {
@@ -15745,7 +15835,7 @@ where
             })
             .collect();
         for peer in peers {
-            self.record_trampoline_probe_failure(peer, now_ms);
+            self.record_jit_rejection_probe_failure_for_peer(peer, now_ms);
         }
     }
 
@@ -15834,7 +15924,7 @@ where
             return;
         };
         // Complete deferred local funding signing now that preimage authorization is durable.
-        let needs_signing = !Self::funding_tx_witnesses_complete(&funding_tx);
+        let needs_signing = !self.is_funding_tx_witnesses_complete(&funding_tx).await;
         if needs_signing {
             let mut signed_res = match call_t!(
                 self.chain_actor,
@@ -15970,7 +16060,10 @@ where
         ));
     }
 
-    async fn abandon_pre_broadcast_jit_channel(&mut self, channel_id: Hash256) -> bool {
+    async fn abandon_pre_broadcast_jit_channel(
+        &mut self,
+        channel_id: Hash256,
+    ) -> PreBroadcastAbandonOutcome {
         if self
             .store
             .get_pre_broadcast_jit(&channel_id)
@@ -15980,7 +16073,7 @@ where
                 channel_id = ?channel_id,
                 "Refusing to abandon pre-broadcast JIT channel after broadcast authorization"
             );
-            return false;
+            return PreBroadcastAbandonOutcome::Forbidden;
         }
         if let Some(channel_actor_state) = self.store.get_channel_actor_state(&channel_id) {
             if channel_actor_state.funding_tx_confirmed_at.is_some() {
@@ -15988,7 +16081,7 @@ where
                     channel_id = ?channel_id,
                     "Refusing to abandon pre-broadcast JIT channel whose funding tx is already confirmed"
                 );
-                return false;
+                return PreBroadcastAbandonOutcome::Forbidden;
             }
         }
         if let Some(channel) = self.channels.get(&channel_id).cloned() {
@@ -15997,14 +16090,15 @@ where
                 |reply| ChannelActorMessage::Command(ChannelCommand::AbandonPreBroadcastJit(reply)),
                 PEER_CHANNEL_RESPONSE_TIMEOUT
             ) {
-                Ok(Ok(abandoned)) => abandoned,
+                Ok(Ok(true)) => PreBroadcastAbandonOutcome::Abandoned,
+                Ok(Ok(false)) => PreBroadcastAbandonOutcome::Forbidden,
                 Ok(Err(err)) => {
                     warn!(
                         channel_id = ?channel_id,
                         %err,
-                        "AbandonPreBroadcastJit returned error; checking persisted authorization"
+                        "AbandonPreBroadcastJit returned error; checking durable authorization evidence"
                     );
-                    !self
+                    if self
                         .store
                         .get_pre_broadcast_jit(&channel_id)
                         .is_some_and(|r| {
@@ -16012,14 +16106,23 @@ where
                                 || r.broadcast_started
                                 || self.pre_broadcast_has_valid_preimage(r.payment_hash, channel_id)
                         })
+                        || self
+                            .store
+                            .get_channel_actor_state(&channel_id)
+                            .is_some_and(|ch| ch.funding_tx_confirmed_at.is_some())
+                    {
+                        PreBroadcastAbandonOutcome::Forbidden
+                    } else {
+                        PreBroadcastAbandonOutcome::Unknown
+                    }
                 }
                 Err(err) => {
                     warn!(
                         channel_id = ?channel_id,
                         %err,
-                        "Failed to reach channel actor for AbandonPreBroadcastJit; checking persisted authorization"
+                        "Failed to reach channel actor for AbandonPreBroadcastJit; checking durable authorization evidence"
                     );
-                    !self
+                    if self
                         .store
                         .get_pre_broadcast_jit(&channel_id)
                         .is_some_and(|r| {
@@ -16027,9 +16130,25 @@ where
                                 || r.broadcast_started
                                 || self.pre_broadcast_has_valid_preimage(r.payment_hash, channel_id)
                         })
+                        || self
+                            .store
+                            .get_channel_actor_state(&channel_id)
+                            .is_some_and(|ch| ch.funding_tx_confirmed_at.is_some())
+                    {
+                        PreBroadcastAbandonOutcome::Forbidden
+                    } else {
+                        PreBroadcastAbandonOutcome::Unknown
+                    }
                 }
             }
         } else if let Some(channel_actor_state) = self.store.get_channel_actor_state(&channel_id) {
+            if self
+                .store
+                .get_pre_broadcast_jit(&channel_id)
+                .is_some_and(|r| self.pre_broadcast_has_valid_preimage(r.payment_hash, channel_id))
+            {
+                return PreBroadcastAbandonOutcome::Forbidden;
+            }
             if let Some(funding_tx) = channel_actor_state.funding_tx.as_ref() {
                 let _ = self
                     .chain_actor
@@ -16045,9 +16164,9 @@ where
                 .send_message(FiberActorMessage::new_notification(
                     NetworkServiceEvent::ChannelAbandon(channel_id),
                 ));
-            true
+            PreBroadcastAbandonOutcome::Abandoned
         } else {
-            true
+            PreBroadcastAbandonOutcome::Abandoned
         }
     }
 
@@ -16067,20 +16186,41 @@ where
             .jit
             .pre_broadcast_ip_bucket(&record.channel_id)
             .unwrap_or_else(|| IpBucket::from_opt(self.p2p_peer_ips.get(&record.peer).copied()));
-        if !self
+        match self
             .abandon_pre_broadcast_jit_channel(record.channel_id)
             .await
         {
-            let mut updated = self
-                .store
-                .get_pre_broadcast_jit(&record.channel_id)
-                .unwrap_or_else(|| record.clone());
-            if !updated.broadcast_authorized {
-                updated.broadcast_authorized = true;
-                self.store.insert_pre_broadcast_jit(updated.clone());
+            PreBroadcastAbandonOutcome::Abandoned => {}
+            PreBroadcastAbandonOutcome::Forbidden => {
+                let mut updated = self
+                    .store
+                    .get_pre_broadcast_jit(&record.channel_id)
+                    .unwrap_or_else(|| record.clone());
+                let has_durable_auth = updated.broadcast_authorized
+                    || updated.broadcast_started
+                    || self
+                        .pre_broadcast_has_valid_preimage(updated.payment_hash, updated.channel_id);
+                if has_durable_auth {
+                    if !updated.broadcast_authorized {
+                        updated.broadcast_authorized = true;
+                        self.store.insert_pre_broadcast_jit(updated.clone());
+                    }
+                    self.broadcast_pre_broadcast_jit_record(&updated).await;
+                } else {
+                    warn!(
+                        channel_id = ?record.channel_id,
+                        "AbandonPreBroadcastJit was refused without durable broadcast authorization evidence; retaining recovery record"
+                    );
+                }
+                return false;
             }
-            self.broadcast_pre_broadcast_jit_record(&updated).await;
-            return false;
+            PreBroadcastAbandonOutcome::Unknown => {
+                warn!(
+                    channel_id = ?record.channel_id,
+                    "AbandonPreBroadcastJit outcome is unknown; retaining recovery record without deleting or authorizing broadcast"
+                );
+                return false;
+            }
         }
         let abort = FiberMessageWithTarget::new(
             record.peer,
@@ -16222,7 +16362,7 @@ where
             let Some(ref funding_tx) = channel.funding_tx else {
                 continue;
             };
-            if !Self::funding_tx_witnesses_complete(funding_tx) {
+            if !funding_tx_witnesses_complete(funding_tx) {
                 let _ = self.network.send_message(FiberActorMessage::new_command(
                     FiberActorCommand::BroadcastPreBroadcastJit(record.channel_id),
                 ));

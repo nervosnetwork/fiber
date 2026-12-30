@@ -31,14 +31,16 @@ pub trait InvoiceStore {
         false
     }
 
-    /// Whether there is an active (open, unexpired, non-MPP, non-hold) JIT invoice naming
+    /// Whether there is an active (open, unexpired, non-MPP) JIT invoice naming
     /// `lsp_pubkey` as its trampoline route hint for `udt_type_script` with amount at least
-    /// `min_invoice_amount`.
+    /// `min_invoice_amount`. When `require_preimage` is `true`, hold invoices without a
+    /// preimage supplied at creation time are excluded.
     fn has_active_jit_invoice(
         &self,
         _lsp_pubkey: &Pubkey,
         _udt_type_script: &Option<ckb_types::packed::Script>,
         _min_invoice_amount: u128,
+        _require_preimage: bool,
     ) -> bool {
         false
     }

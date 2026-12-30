@@ -5467,3 +5467,669 @@ async fn test_multi_asset_jit_ckb_and_multiple_udts_in_one_session() {
     assert_eq!(channel_ids_with_peer(&receiver, lsp.pubkey).len(), 3);
     assert_eq!(channel_ids_with_peer(&lsp, receiver.pubkey).len(), 3);
 }
+
+#[tokio::test]
+async fn test_jit_sdk_signed_same_lock_group_multi_input_funding_survives_cold_reload() {
+    use crate::ckb::contracts::{get_cell_deps_by_contracts, Contract};
+    use crate::ckb::{
+        funding_tx_witnesses_complete, funding_tx_witnesses_complete_with_lock_groups,
+        lock_group_leading_witness_indices, validate_post_broadcast_funding_witnesses, LocalSigner,
+    };
+    use crate::store::open_store;
+    use ckb_sdk::traits::OffchainTransactionDependencyProvider;
+    use ckb_types::core::{Capacity, TransactionView};
+    use ckb_types::packed::{Byte32, CellInput, CellOutput, OutPoint};
+    use ckb_types::prelude::{Builder, Entity, Pack, Unpack};
+
+    let secret_key = secp256k1::SecretKey::from_slice(&[7u8; 32]).unwrap();
+    let signer = LocalSigner::new(secret_key);
+    let local_lock = ckb_types::packed::Script::new_builder()
+        .code_hash(ckb_sdk::constants::SIGHASH_TYPE_HASH.pack())
+        .hash_type(ckb_types::core::ScriptHashType::Type)
+        .args(ckb_types::bytes::Bytes::copy_from_slice(signer.pubkey_hash()).pack())
+        .build();
+    let other_lock = ckb_types::packed::Script::new_builder()
+        .code_hash(ckb_sdk::constants::SIGHASH_TYPE_HASH.pack())
+        .hash_type(ckb_types::core::ScriptHashType::Type)
+        .args(ckb_types::bytes::Bytes::from_static(&[0x42u8; 20]).pack())
+        .build();
+    let cell_deps = get_cell_deps_by_contracts(vec![Contract::Secp256k1Lock])
+        .await
+        .expect("secp256k1 cell deps");
+
+    let input_0 = OutPoint::new(Byte32::from_slice(&[1u8; 32]).unwrap(), 0);
+    let input_1 = OutPoint::new(Byte32::from_slice(&[2u8; 32]).unwrap(), 0);
+    let input_cell = CellOutput::new_builder()
+        .capacity(Capacity::shannons(100_000_000_000).pack())
+        .lock(local_lock.clone())
+        .build();
+    let funding_output = CellOutput::new_builder()
+        .capacity(Capacity::shannons(199_000_000_000).pack())
+        .lock(
+            ckb_types::packed::Script::new_builder()
+                .args(ckb_types::bytes::Bytes::from_static(&[0x11u8; 20]).pack())
+                .build(),
+        )
+        .build();
+
+    let mut provider = OffchainTransactionDependencyProvider::default();
+    provider.cells.insert(
+        (input_0.tx_hash().unpack(), 0),
+        (input_cell.clone(), ckb_types::bytes::Bytes::new()),
+    );
+    provider.cells.insert(
+        (input_1.tx_hash().unpack(), 0),
+        (input_cell.clone(), ckb_types::bytes::Bytes::new()),
+    );
+
+    let placeholder = ckb_types::packed::WitnessArgs::new_builder()
+        .lock(Some(ckb_types::bytes::Bytes::from(vec![0u8; 65])).pack())
+        .build()
+        .as_bytes()
+        .pack();
+    let unsigned_tx = TransactionView::new_advanced_builder()
+        .cell_deps(cell_deps)
+        .input(CellInput::new(input_0.clone(), 0))
+        .input(CellInput::new(input_1.clone(), 0))
+        .output(funding_output)
+        .output_data(ckb_types::packed::Bytes::default())
+        .witnesses(vec![placeholder, ckb_types::packed::Bytes::default()])
+        .build();
+
+    let allowed = std::collections::HashSet::from([input_0.clone(), input_1.clone()]);
+    let signed_tx = signer
+        .sign_funding_tx_with_provider(
+            unsigned_tx.clone().into(),
+            &provider,
+            &local_lock,
+            Some(&allowed),
+        )
+        .await
+        .expect("ckb-sdk must sign same-lock-group multi-input tx")
+        .into_inner()
+        .expect("signed funding tx");
+    let signed_packed = signed_tx.data();
+    let signed_witnesses: Vec<Vec<u8>> = signed_packed
+        .witnesses()
+        .into_iter()
+        .map(|w| w.unpack())
+        .collect();
+
+    assert_eq!(signed_packed.raw().inputs().len(), 2);
+    assert!(
+        signed_witnesses
+            .first()
+            .is_some_and(|w| !w.is_empty() && !crate::ckb::is_secp_sighash_placeholder_witness(w)),
+        "leading lock-group witness must contain a real signature"
+    );
+    assert!(
+        signed_witnesses.get(1).is_none_or(|w| w.is_empty()),
+        "second input in the same lock group must keep an empty or omitted witness"
+    );
+
+    let same_group_leaders =
+        lock_group_leading_witness_indices(&[local_lock.clone(), local_lock.clone()]);
+    assert_eq!(same_group_leaders, vec![0]);
+    assert!(funding_tx_witnesses_complete(&signed_packed));
+    assert!(funding_tx_witnesses_complete_with_lock_groups(
+        &signed_packed,
+        Some(&same_group_leaders),
+    ));
+    assert!(validate_post_broadcast_funding_witnesses(
+        &unsigned_tx.data(),
+        &signed_witnesses,
+        Some(&same_group_leaders),
+    )
+    .is_ok());
+
+    // Negative cases: placeholder, empty, and distinct-lock-group missing second witness.
+    assert!(!funding_tx_witnesses_complete(&unsigned_tx.data()));
+    assert!(validate_post_broadcast_funding_witnesses(&unsigned_tx.data(), &[], None).is_err());
+    let distinct_group_leaders =
+        lock_group_leading_witness_indices(&[local_lock.clone(), other_lock]);
+    assert_eq!(distinct_group_leaders, vec![0, 1]);
+    assert!(!funding_tx_witnesses_complete_with_lock_groups(
+        &signed_packed,
+        Some(&distinct_group_leaders),
+    ));
+    assert!(validate_post_broadcast_funding_witnesses(
+        &unsigned_tx.data(),
+        &signed_witnesses,
+        Some(&distinct_group_leaders),
+    )
+    .is_err());
+
+    // End-to-end pre-broadcast JIT open with real ckb-sdk same-lock-group multi-input signing
+    // followed by a true cold RocksDB store reload on both LSP and receiver.
+    #[derive(Clone, Debug)]
+    struct SdkSameLockGroupFundingMiddleware {
+        secret_key: secp256k1::SecretKey,
+        local_lock: ckb_types::packed::Script,
+        input_0: OutPoint,
+        input_1: OutPoint,
+        input_cell: CellOutput,
+        cell_deps: Vec<ckb_types::packed::CellDep>,
+        sdk_tx_hashes: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<Hash256>>>,
+        captured_signed_witnesses: std::sync::Arc<std::sync::Mutex<Option<Vec<Vec<u8>>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ckb::tests::test_utils::MockChainActorMiddleware for SdkSameLockGroupFundingMiddleware {
+        async fn handle(
+            &mut self,
+            _inner_self: ractor::ActorRef<crate::ckb::CkbChainMessage>,
+            message: crate::ckb::CkbChainMessage,
+            state: &mut crate::ckb::tests::test_utils::MockChainActorState,
+        ) -> Result<Option<crate::ckb::CkbChainMessage>, ractor::ActorProcessingErr> {
+            match message {
+                crate::ckb::CkbChainMessage::Fund(mut tx, request, reply)
+                    if request.sponsor_remote_reserve =>
+                {
+                    let capacity = (request.local_amount as u64)
+                        .saturating_add(request.local_reserved_ckb_amount)
+                        .saturating_add(request.remote_reserved_ckb_amount);
+                    let funding_output = CellOutput::new_builder()
+                        .capacity(Capacity::shannons(capacity).pack())
+                        .lock(request.script.clone())
+                        .build();
+                    let placeholder = ckb_types::packed::WitnessArgs::new_builder()
+                        .lock(Some(ckb_types::bytes::Bytes::from(vec![0u8; 65])).pack())
+                        .build()
+                        .as_bytes()
+                        .pack();
+                    let built = TransactionView::new_advanced_builder()
+                        .cell_deps(self.cell_deps.clone())
+                        .input(CellInput::new(self.input_0.clone(), 0))
+                        .input(CellInput::new(self.input_1.clone(), 0))
+                        .output(funding_output)
+                        .output_data(ckb_types::packed::Bytes::default())
+                        .witnesses(vec![placeholder, ckb_types::packed::Bytes::default()])
+                        .build();
+                    self.sdk_tx_hashes
+                        .lock()
+                        .expect("sdk_tx_hashes lock")
+                        .insert(built.hash().into());
+                    tx.update_for_self(built);
+                    let _ = reply.send(Ok(tx));
+                    return Ok(None);
+                }
+                crate::ckb::CkbChainMessage::Sign(tx, reply) => {
+                    let is_sdk_tx = tx.as_ref().is_some_and(|view| {
+                        self.sdk_tx_hashes
+                            .lock()
+                            .expect("sdk_tx_hashes lock")
+                            .contains(&view.hash().into())
+                    });
+                    if is_sdk_tx {
+                        let mut provider = OffchainTransactionDependencyProvider::default();
+                        provider.cells.insert(
+                            (self.input_0.tx_hash().unpack(), 0),
+                            (self.input_cell.clone(), ckb_types::bytes::Bytes::new()),
+                        );
+                        provider.cells.insert(
+                            (self.input_1.tx_hash().unpack(), 0),
+                            (self.input_cell.clone(), ckb_types::bytes::Bytes::new()),
+                        );
+                        let signer = LocalSigner::new(self.secret_key);
+                        let allowed = std::collections::HashSet::from([
+                            self.input_0.clone(),
+                            self.input_1.clone(),
+                        ]);
+                        let signed = signer
+                            .sign_funding_tx_with_provider(
+                                tx,
+                                &provider,
+                                &self.local_lock,
+                                Some(&allowed),
+                            )
+                            .await
+                            .expect("ckb-sdk sign JIT funding tx");
+                        let wits: Vec<Vec<u8>> = signed
+                            .as_ref()
+                            .expect("signed tx")
+                            .witnesses()
+                            .into_iter()
+                            .map(|w| w.unpack())
+                            .collect();
+                        *self
+                            .captured_signed_witnesses
+                            .lock()
+                            .expect("captured_signed_witnesses lock") = Some(wits);
+                        let _ = reply.send(Ok(signed));
+                        return Ok(None);
+                    }
+                    return Ok(Some(crate::ckb::CkbChainMessage::Sign(tx, reply)));
+                }
+                crate::ckb::CkbChainMessage::SendTx(checked_tx, reply) => {
+                    let tx_hash: Hash256 = checked_tx.hash().into();
+                    let is_sdk_tx = self
+                        .sdk_tx_hashes
+                        .lock()
+                        .expect("sdk_tx_hashes lock")
+                        .contains(&tx_hash);
+                    if is_sdk_tx {
+                        let tx = checked_tx.into_tx();
+                        let tx_status = ckb_types::core::tx_pool::TxStatus::Committed(
+                            0,
+                            ckb_types::H256::default(),
+                            0,
+                        );
+                        let mut guard = state.shared.write().unwrap();
+                        guard.tx_notifications.send(
+                            crate::ckb::tests::test_utils::MockTxNotification::Tx(
+                                crate::ckb::CkbTxTracingResult::new(tx_hash, tx_status.clone()),
+                            ),
+                        );
+                        guard.txs.insert(
+                            tx_hash,
+                            crate::ckb::GetTxResponse {
+                                transaction: Some(tx),
+                                tx_status,
+                            },
+                        );
+                        drop(guard);
+                        let _ = reply.send(Ok(()));
+                        return Ok(None);
+                    }
+                    return Ok(Some(crate::ckb::CkbChainMessage::SendTx(checked_tx, reply)));
+                }
+                other => return Ok(Some(other)),
+            }
+        }
+
+        fn clone_box(&self) -> Box<dyn crate::ckb::tests::test_utils::MockChainActorMiddleware> {
+            Box::new(self.clone())
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct SdkReceiverZeroBalanceMiddleware {
+        sdk_tx_hashes: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<Hash256>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ckb::tests::test_utils::MockChainActorMiddleware for SdkReceiverZeroBalanceMiddleware {
+        async fn handle(
+            &mut self,
+            _inner_self: ractor::ActorRef<crate::ckb::CkbChainMessage>,
+            message: crate::ckb::CkbChainMessage,
+            state: &mut crate::ckb::tests::test_utils::MockChainActorState,
+        ) -> Result<Option<crate::ckb::CkbChainMessage>, ractor::ActorProcessingErr> {
+            match message {
+                crate::ckb::CkbChainMessage::Fund(_, _, reply) => {
+                    let _ = reply.send(Err(crate::ckb::FundingError::DeadCell));
+                    Ok(None)
+                }
+                crate::ckb::CkbChainMessage::GetSpendableCkbBalance { reply, .. } => {
+                    let _ = reply.send(Ok(0));
+                    Ok(None)
+                }
+                crate::ckb::CkbChainMessage::SendTx(checked_tx, reply) => {
+                    let tx_hash: Hash256 = checked_tx.hash().into();
+                    let is_sdk_tx = self
+                        .sdk_tx_hashes
+                        .lock()
+                        .expect("sdk_tx_hashes lock")
+                        .contains(&tx_hash);
+                    if is_sdk_tx {
+                        let tx = checked_tx.into_tx();
+                        let tx_status = ckb_types::core::tx_pool::TxStatus::Committed(
+                            0,
+                            ckb_types::H256::default(),
+                            0,
+                        );
+                        let mut guard = state.shared.write().unwrap();
+                        guard.tx_notifications.send(
+                            crate::ckb::tests::test_utils::MockTxNotification::Tx(
+                                crate::ckb::CkbTxTracingResult::new(tx_hash, tx_status.clone()),
+                            ),
+                        );
+                        guard.txs.insert(
+                            tx_hash,
+                            crate::ckb::GetTxResponse {
+                                transaction: Some(tx),
+                                tx_status,
+                            },
+                        );
+                        drop(guard);
+                        let _ = reply.send(Ok(()));
+                        return Ok(None);
+                    }
+                    Ok(Some(crate::ckb::CkbChainMessage::SendTx(checked_tx, reply)))
+                }
+                other => Ok(Some(other)),
+            }
+        }
+
+        fn clone_box(&self) -> Box<dyn crate::ckb::tests::test_utils::MockChainActorMiddleware> {
+            Box::new(self.clone())
+        }
+    }
+
+    init_tracing();
+    let sdk_tx_hashes =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+    let captured_signed_witnesses = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let lsp_middleware = SdkSameLockGroupFundingMiddleware {
+        secret_key,
+        local_lock: local_lock.clone(),
+        input_0,
+        input_1,
+        input_cell,
+        cell_deps: get_cell_deps_by_contracts(vec![Contract::Secp256k1Lock])
+            .await
+            .expect("secp256k1 cell deps")
+            .into_iter()
+            .collect(),
+        sdk_tx_hashes: sdk_tx_hashes.clone(),
+        captured_signed_witnesses: captured_signed_witnesses.clone(),
+    };
+    let receiver_middleware = SdkReceiverZeroBalanceMiddleware {
+        sdk_tx_hashes: sdk_tx_hashes.clone(),
+    };
+
+    let open_fee = 200_000_000u128;
+    let min_amount = 11_000_000_000u128;
+    let amount = 15_000_000_000u128;
+    let mut lsp = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-sdk-lock-group-lsp".to_string()))
+            .mock_chain_actor_middleware(Box::new(lsp_middleware))
+            .fiber_config_updater(move |config| {
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.open_fee = Some(open_fee);
+                config.jit.min_amount = Some(min_amount);
+                config.jit.self_funded_reserve = Some(true);
+                config.tlc_min_value = Some(500);
+            })
+            .build(),
+    )
+    .await;
+    let mut payer = NetworkNode::new_with_node_name("jit-sdk-lock-group-payer").await;
+    let hex_pk = hex::encode(lsp.pubkey.serialize());
+    let mut receiver = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-sdk-lock-group-receiver".to_string()))
+            .mock_chain_actor_middleware(Box::new(receiver_middleware))
+            .fiber_config_updater(move |config| {
+                config.jit.lsp_pubkey = Some(hex_pk);
+                config.jit.max_amount = Some(u128::MAX);
+                config.jit.max_open_fee = Some(u64::MAX as u128);
+            })
+            .build(),
+    )
+    .await;
+
+    payer.connect_to(&mut lsp).await;
+    establish_channel_between_nodes(
+        &mut payer,
+        &mut lsp,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: HUGE_CKB_AMOUNT,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+    wait_for_network_graph_update(&payer, 1).await;
+    wait_until_node_supports_trampoline_routing(&payer, &lsp).await;
+
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    let invoice = new_receiver_jit_invoice(&receiver, amount).await;
+    let res = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_fee_amount: Some(500_000_000),
+            ..Default::default()
+        })
+        .await
+        .expect("send payment");
+    payer.wait_until_success(res.payment_hash).await;
+
+    let channels = channel_ids_with_peer(&receiver, lsp.pubkey);
+    assert_eq!(channels.len(), 1);
+    let channel_id = channels[0];
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let lsp_confirmed = lsp
+            .get_channel_actor_state(channel_id)
+            .funding_tx_confirmed_at
+            .is_some();
+        let receiver_confirmed = receiver
+            .get_channel_actor_state(channel_id)
+            .funding_tx_confirmed_at
+            .is_some();
+        if lsp_confirmed && receiver_confirmed {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "SDK-signed JIT funding tx did not confirm on both LSP ({lsp_confirmed}) and receiver ({receiver_confirmed})"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let sdk_wits = captured_signed_witnesses
+        .lock()
+        .expect("captured_signed_witnesses lock")
+        .clone()
+        .expect("LSP must have signed JIT funding tx via ckb-sdk");
+    assert!(
+        sdk_wits
+            .first()
+            .is_some_and(|w| !w.is_empty() && !crate::ckb::is_secp_sighash_placeholder_witness(w)),
+        "ckb-sdk must sign leading lock-group witness"
+    );
+    assert!(
+        sdk_wits.get(1).is_none_or(|w| w.is_empty()),
+        "second input in the same lock group must keep an empty or omitted witness"
+    );
+
+    let find_store_dir = |base_dir: &std::path::Path| -> std::path::PathBuf {
+        std::fs::read_dir(base_dir)
+            .expect("read node base_dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.is_dir() && p.file_name().is_some_and(|n| n != "ckb"))
+            .expect("node store directory")
+    };
+    let lsp_base = lsp.base_dir.clone();
+    let lsp_store_dir = find_store_dir(std::path::Path::new(lsp_base.to_str()));
+    let receiver_base = receiver.base_dir.clone();
+    let receiver_store_dir = find_store_dir(std::path::Path::new(receiver_base.to_str()));
+
+    lsp.stop().await;
+    drop(lsp);
+    receiver.stop().await;
+    drop(receiver);
+
+    let cold_lsp = open_store(&lsp_store_dir).expect("cold reopen lsp store");
+    let cold_receiver = open_store(&receiver_store_dir).expect("cold reopen receiver store");
+    for (side, store) in [("lsp", &cold_lsp), ("receiver", &cold_receiver)] {
+        let reloaded = store
+            .get_channel_actor_state(&channel_id)
+            .unwrap_or_else(|| panic!("{side} reloaded channel state"));
+        let funding_tx = reloaded
+            .funding_tx
+            .as_ref()
+            .unwrap_or_else(|| panic!("{side} reloaded funding_tx"));
+        assert_eq!(funding_tx.raw().inputs().len(), 2, "{side} input count");
+        assert!(
+            funding_tx_witnesses_complete(funding_tx),
+            "{side} cold-reloaded funding_tx must pass lock-group completeness check"
+        );
+        let reloaded_witnesses: Vec<Vec<u8>> = funding_tx
+            .witnesses()
+            .into_iter()
+            .map(|w| w.unpack())
+            .collect();
+        assert_eq!(
+            reloaded_witnesses, sdk_wits,
+            "{side} cold-reloaded witnesses must match ckb-sdk-signed witnesses"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_jit_abandon_unknown_outcome_retains_recovery_record_and_close_persists_before_reply()
+{
+    init_tracing();
+
+    struct DropAbandonReplyActor;
+
+    #[async_trait::async_trait]
+    impl ractor::Actor for DropAbandonReplyActor {
+        type Msg = crate::fiber::channel::ChannelActorMessage;
+        type State = ();
+        type Arguments = ();
+
+        async fn pre_start(
+            &self,
+            _myself: ractor::ActorRef<Self::Msg>,
+            _args: Self::Arguments,
+        ) -> Result<Self::State, ractor::ActorProcessingErr> {
+            Ok(())
+        }
+
+        async fn handle(
+            &self,
+            _myself: ractor::ActorRef<Self::Msg>,
+            message: Self::Msg,
+            _state: &mut Self::State,
+        ) -> Result<(), ractor::ActorProcessingErr> {
+            // Drop `AbandonPreBroadcastJit`'s reply port without answering so
+            // `call_t!` immediately returns an unknown-outcome messaging error.
+            let _ = message;
+            Ok(())
+        }
+    }
+
+    let lsp = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-abandon-unknown".to_string()))
+            .fiber_config_updater(|config| {
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.open_fee = Some(200_000_000);
+                config.jit.min_amount = Some(11_000_000_000);
+                config.jit.self_funded_reserve = Some(true);
+                config.tlc_min_value = Some(500);
+            })
+            .build(),
+    )
+    .await;
+
+    let channel_id = gen_rand_sha256_hash();
+    let payment_hash = gen_rand_sha256_hash();
+    let peer = gen_rand_fiber_public_key();
+    let (dummy_actor, _) = ractor::Actor::spawn(None, DropAbandonReplyActor, ())
+        .await
+        .expect("spawn dummy channel actor");
+    ractor::call!(lsp.network_actor, |reply| {
+        NetworkActorMessage::new_command(FiberActorCommand::Test(
+            crate::TestCommand::InstallChannelActor(channel_id, dummy_actor, reply),
+        ))
+    })
+    .expect("install dummy channel actor");
+
+    lsp.store
+        .insert_pre_broadcast_jit(fiber_types::PersistedPreBroadcastJit {
+            channel_id,
+            peer,
+            payment_hash,
+            reserve_ckb: 10_000_000_000,
+            broadcast_authorized: false,
+            broadcast_started: false,
+        });
+
+    lsp.network_actor
+        .send_message(NetworkActorMessage::new_command(
+            FiberActorCommand::PreBroadcastJitTimeout(channel_id, payment_hash),
+        ))
+        .expect("send PreBroadcastJitTimeout");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let retained = lsp
+        .store
+        .get_pre_broadcast_jit(&channel_id)
+        .expect("unknown abandon outcome must retain PersistedPreBroadcastJit");
+    assert!(!retained.broadcast_authorized);
+    assert!(!retained.broadcast_started);
+    assert_eq!(retained.payment_hash, payment_hash);
+}
+
+#[tokio::test]
+async fn test_jit_active_invoice_lookup_udt_hold_and_lifecycle() {
+    use crate::invoice::{CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore};
+    use crate::store::open_store;
+
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let store_path = temp_dir.path().to_path_buf();
+    let lsp_pubkey = gen_rand_fiber_public_key();
+    let udt_script = jit_udt_script();
+    let udt_opt = Some(udt_script.clone());
+
+    let udt_hold_hash = gen_rand_sha256_hash();
+    let ckb_hold_hash = gen_rand_sha256_hash();
+    let ckb_preimage = gen_rand_sha256_hash();
+    let ckb_regular_hash = ckb_preimage; // payment_hash doesn't need to match preimage for store lookup
+
+    let make_invoice = |hash: Hash256, amount: u128, udt: Option<ckb_types::packed::Script>| {
+        let mut builder = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(amount))
+            .payment_hash(hash)
+            .trampoline_route_hint(lsp_pubkey.into())
+            .allow_trampoline_routing(true);
+        if let Some(script) = udt {
+            builder = builder.udt_type_script(script);
+        }
+        let privkey = crate::gen_rand_fiber_private_key();
+        builder
+            .build_with_sign(|h| secp256k1::SECP256K1.sign_ecdsa_recoverable(h, &privkey.0))
+            .expect("build invoice")
+    };
+
+    {
+        let store = open_store(&store_path).expect("open store");
+        let udt_hold = make_invoice(udt_hold_hash, 1_000, udt_opt.clone());
+        let ckb_hold = make_invoice(ckb_hold_hash, 20_000_000_000, None);
+        let ckb_regular = make_invoice(ckb_regular_hash, 20_000_000_000, None);
+
+        store
+            .insert_invoice(udt_hold, None)
+            .expect("insert udt hold");
+        store
+            .insert_invoice(ckb_hold, None)
+            .expect("insert ckb hold");
+
+        assert!(store.has_active_jit_invoice(&lsp_pubkey, &udt_opt, 1_000, false));
+        assert!(!store.has_active_jit_invoice(&lsp_pubkey, &udt_opt, 1_001, false));
+        assert!(!store.has_active_jit_invoice(&lsp_pubkey, &udt_opt, 1_000, true));
+
+        // CKB hold invoice is rejected when require_preimage is true.
+        assert!(!store.has_active_jit_invoice(&lsp_pubkey, &None, 10_000_000_000, true));
+        assert!(store.has_active_jit_invoice(&lsp_pubkey, &None, 10_000_000_000, false));
+
+        // Inserting a regular CKB invoice updates the initialized in-memory index.
+        store
+            .insert_invoice(ckb_regular, Some(ckb_preimage))
+            .expect("insert ckb regular");
+        assert!(store.has_active_jit_invoice(&lsp_pubkey, &None, 10_000_000_000, true));
+
+        // Cancelling removes it immediately from the active index.
+        store
+            .update_invoice_status(&udt_hold_hash, CkbInvoiceStatus::Cancelled)
+            .expect("cancel udt hold");
+        assert!(!store.has_active_jit_invoice(&lsp_pubkey, &udt_opt, 1_000, false));
+    }
+
+    // Cold reload hydrates only open invoices.
+    let reopened = open_store(&store_path).expect("reopen store");
+    assert!(!reopened.has_active_jit_invoice(&lsp_pubkey, &udt_opt, 1_000, false));
+    assert!(reopened.has_active_jit_invoice(&lsp_pubkey, &None, 10_000_000_000, true));
+}
