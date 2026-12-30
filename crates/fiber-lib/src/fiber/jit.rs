@@ -269,11 +269,9 @@ impl JitSession {
     ) -> Option<JitChannelRegister> {
         let max_amount = self.config.receiver_max_amount(asset)?;
         let mut flags = 0;
-        if asset.is_none() {
+        if asset.is_none() && self_funded_reserve {
+            flags |= JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE;
             flags |= JIT_REGISTER_FLAG_RECEIVER_PAYS_OPEN_FEE;
-            if self_funded_reserve {
-                flags |= JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE;
-            }
         }
         Some(JitChannelRegister {
             funding_udt_type_script: asset.clone(),

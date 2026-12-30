@@ -188,6 +188,7 @@ impl InternalResult {
         true
     }
 
+    #[cfg(test)]
     pub fn record_payment_fail_at_hop(
         &mut self,
         nodes: &[SessionRouteNode],

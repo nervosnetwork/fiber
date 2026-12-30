@@ -4491,11 +4491,11 @@ async fn test_jit_self_funded_reserve_falls_back_to_unsponsored_when_receiver_ha
     wait_jit_registration(&mut receiver, &mut lsp).await;
 
     let invoice = new_receiver_jit_invoice(&receiver, amount).await;
-    assert_eq!(invoice.jit_open_fee(), None);
+    assert_eq!(invoice.jit_open_fee(), Some(open_fee));
     let res = payer
         .send_payment(SendPaymentCommand {
             invoice: Some(invoice.to_string()),
-            max_fee_amount: Some(20_000_000),
+            max_fee_amount: Some(open_fee + 20_000_000),
             ..Default::default()
         })
         .await
@@ -4507,8 +4507,8 @@ async fn test_jit_self_funded_reserve_falls_back_to_unsponsored_when_receiver_ha
     let channel_id = channels[0];
     assert_eq!(
         receiver.get_local_balance_from_channel(channel_id),
-        amount - open_fee,
-        "funded receiver must fund its own reserve and pay open_fee via carve-out"
+        amount,
+        "funded receiver must fund its own reserve and fall back to payer-paid open_fee"
     );
     assert!(lsp.store.iter_pre_broadcast_jits().is_empty());
 }
@@ -6132,4 +6132,393 @@ async fn test_jit_active_invoice_lookup_udt_hold_and_lifecycle() {
     let reopened = open_store(&store_path).expect("reopen store");
     assert!(!reopened.has_active_jit_invoice(&lsp_pubkey, &udt_opt, 1_000, false));
     assert!(reopened.has_active_jit_invoice(&lsp_pubkey, &None, 10_000_000_000, true));
+}
+
+#[tokio::test]
+async fn test_jit_pre_broadcast_rejects_pre_confirmation_shutdown() {
+    init_tracing();
+
+    let lsp = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-preconf-shutdown-lsp".to_string()))
+            .fiber_config_updater(|config| {
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.open_fee = Some(200_000_000);
+                config.jit.min_amount = Some(11_000_000_000);
+                config.jit.self_funded_reserve = Some(true);
+                config.tlc_min_value = Some(500);
+            })
+            .build(),
+    )
+    .await;
+    let remote_pubkey = gen_rand_fiber_public_key();
+    let payment_hash = gen_rand_sha256_hash();
+
+    let mut pb_state =
+        <crate::fiber::channel::ChannelActorState as crate::store::sample::StoreSample>::samples(1)
+            .into_iter()
+            .next()
+            .expect("sample channel state");
+    pb_state.state = ChannelState::ChannelReady;
+    pb_state.awaiting_funding_confirmation = true;
+    pb_state.funding_tx_broadcast = false;
+    pb_state.funding_tx_confirmed_at = None;
+    pb_state.connectivity_state = fiber_types::ChannelConnectivityState::Online;
+    pb_state.pre_broadcast_jit_payment_hash = Some(payment_hash);
+    pb_state.pre_broadcast_jit_authorized = false;
+    // Ensure session nonce owner matches local funding key so `handle_peer_message` reaches
+    // `receive_shutdown_v2` rather than failing early on the sample nonce metadata.
+    pb_state.session.own.owner = pb_state.local_channel_public_keys.funding_pubkey;
+    pb_state.session.own.purpose = fiber_types::NoncePurposeV2::Commitment;
+    lsp.store
+        .insert_channel_actor_state_for_test(pb_state.clone());
+
+    let actor = crate::fiber::channel::ChannelActor::new(
+        lsp.pubkey,
+        remote_pubkey,
+        lsp.network_actor.clone(),
+        lsp.store.clone(),
+        None,
+    );
+
+    let coop_err = actor
+        .handle_shutdown_command(
+            &mut pb_state,
+            crate::fiber::channel::ShutdownCommand {
+                close_script: None,
+                fee_rate: None,
+                force: false,
+            },
+        )
+        .await
+        .expect_err("cooperative shutdown must fail while awaiting funding confirmation");
+    assert!(
+        coop_err.to_string().contains("funding confirmation"),
+        "unexpected cooperative shutdown error: {coop_err}"
+    );
+
+    let force_err = actor
+        .handle_shutdown_command(
+            &mut pb_state,
+            crate::fiber::channel::ShutdownCommand {
+                close_script: None,
+                fee_rate: None,
+                force: true,
+            },
+        )
+        .await
+        .expect_err("force shutdown must fail before funding tx broadcast");
+    assert!(
+        force_err
+            .to_string()
+            .contains("before its funding transaction is broadcast"),
+        "unexpected force shutdown error: {force_err}"
+    );
+
+    // Verify peer-initiated ShutdownV2 is also rejected while awaiting_funding_confirmation.
+    let recv_actor = crate::fiber::channel::ChannelActor::new(
+        lsp.pubkey,
+        remote_pubkey,
+        lsp.network_actor.clone(),
+        lsp.store.clone(),
+        None,
+    );
+    struct SinkActor;
+    #[async_trait::async_trait]
+    impl ractor::Actor for SinkActor {
+        type Msg = crate::fiber::channel::ChannelActorMessage;
+        type State = ();
+        type Arguments = ();
+        async fn pre_start(
+            &self,
+            _: ractor::ActorRef<Self::Msg>,
+            _: (),
+        ) -> Result<(), ractor::ActorProcessingErr> {
+            Ok(())
+        }
+        async fn handle(
+            &self,
+            _: ractor::ActorRef<Self::Msg>,
+            _: Self::Msg,
+            _: &mut (),
+        ) -> Result<(), ractor::ActorProcessingErr> {
+            Ok(())
+        }
+    }
+    let (sink_ref, _) = ractor::Actor::spawn(None, SinkActor, ())
+        .await
+        .expect("spawn sink");
+    let shutdown_msg =
+        crate::fiber::types::FiberChannelMessage::ShutdownV2(crate::fiber::types::ShutdownV2 {
+            channel_id: pb_state.id,
+            close_script: pb_state.get_local_shutdown_script(),
+            fee_rate: pb_state.commitment_fee_rate,
+            closing_nonce: musig2::SecNonce::build(crate::gen_rand_fiber_private_key().as_ref())
+                .build()
+                .public_nonce(),
+        });
+    let peer_err = recv_actor
+        .handle_peer_message(&sink_ref, &mut pb_state, shutdown_msg)
+        .await
+        .expect_err("peer ShutdownV2 must fail while awaiting funding confirmation");
+    assert!(
+        peer_err.to_string().contains("Invalid V2 shutdown state"),
+        "unexpected peer ShutdownV2 error: {peer_err}"
+    );
+}
+
+#[test]
+fn test_jit_receiver_pays_open_fee_without_self_funded_reserve_does_not_waive_open_fee() {
+    let lsp = gen_rand_fiber_public_key();
+    let session = crate::fiber::jit::JitSession::new(crate::fiber::config::JitChannelConfig {
+        lsp_pubkey: Some(lsp),
+        max_amount: Some(u128::MAX),
+        max_open_fee: Some(u128::MAX),
+        ..crate::fiber::config::JitChannelConfig::default()
+    });
+    let reg_without_reserve = session
+        .outbound_register(&None, false)
+        .expect("ckb outbound register");
+    assert_eq!(
+        reg_without_reserve.flags & crate::fiber::types::JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE,
+        0
+    );
+    assert_eq!(
+        reg_without_reserve.flags & crate::fiber::types::JIT_REGISTER_FLAG_RECEIVER_PAYS_OPEN_FEE,
+        0,
+        "RECEIVER_PAYS_OPEN_FEE must never be set without SELF_FUNDED_RESERVE"
+    );
+
+    let reg_with_reserve = session
+        .outbound_register(&None, true)
+        .expect("ckb outbound register with reserve");
+    assert_ne!(
+        reg_with_reserve.flags & crate::fiber::types::JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE,
+        0
+    );
+    assert_ne!(
+        reg_with_reserve.flags & crate::fiber::types::JIT_REGISTER_FLAG_RECEIVER_PAYS_OPEN_FEE,
+        0
+    );
+}
+
+#[tokio::test]
+async fn test_jit_second_invoice_after_zero_cushion_enforces_jit_rules_and_inflight_tlc_open() {
+    init_tracing();
+
+    let open_fee = 200_000_000u128;
+    let min_amount = 1_000_000_000u128;
+    let amount = 5_000_000_000u128;
+    let mut lsp = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-zero-cushion-lsp".to_string()))
+            .fiber_config_updater(move |config| {
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.open_fee = Some(open_fee);
+                config.jit.min_amount = Some(min_amount);
+                config.jit.inbound_cushion = Some(0);
+                config.tlc_min_value = Some(500);
+            })
+            .build(),
+    )
+    .await;
+    let mut payer = NetworkNode::new_with_node_name("jit-zero-cushion-payer").await;
+    let mut receiver = start_jit_receiver(lsp.pubkey).await;
+
+    payer.connect_to(&mut lsp).await;
+    establish_channel_between_nodes(
+        &mut payer,
+        &mut lsp,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: HUGE_CKB_AMOUNT,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+    wait_for_network_graph_update(&payer, 1).await;
+    wait_until_node_supports_trampoline_routing(&payer, &lsp).await;
+
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    let first_invoice = new_receiver_jit_invoice(&receiver, amount).await;
+    assert_eq!(first_invoice.jit_open_fee(), Some(open_fee));
+    let res = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(first_invoice.to_string()),
+            max_fee_amount: Some(open_fee + 20_000_000),
+            ..Default::default()
+        })
+        .await
+        .expect("send first payment");
+    payer.wait_until_success(res.payment_hash).await;
+
+    // With inbound_cushion == 0, the channel now has zero usable inbound liquidity,
+    // so the second invoice must still enforce JIT rules and quote open_fee.
+    let second_invoice = new_receiver_jit_invoice(&receiver, amount).await;
+    assert_eq!(
+        second_invoice.jit_open_fee(),
+        Some(open_fee),
+        "zero-cushion channel must not suppress JIT open fee on next invoice"
+    );
+
+    let rpc = InvoiceRpcServerImpl::new(
+        receiver.store.clone(),
+        Some(receiver.network_actor.clone()),
+        Some(receiver.fiber_config.clone()),
+    );
+    let below_min = rpc
+        .public_handler()
+        .new_invoice(NewInvoiceParams {
+            amount: min_amount - 1,
+            description: Some("below-min".to_string()),
+            currency: fiber_json_types::Currency::Fibd,
+            payment_preimage: Some(gen_rand_sha256_hash().into()),
+            payment_hash: None,
+            expiry: None,
+            fallback_address: None,
+            final_expiry_delta: None,
+            udt_type_script: None,
+            hash_algorithm: None,
+            allow_mpp: None,
+            allow_trampoline_routing: None,
+        })
+        .await;
+    assert!(
+        below_min.is_err(),
+        "zero-cushion ready channel must still enforce JIT min_amount"
+    );
+    let mpp_res = rpc
+        .public_handler()
+        .new_invoice(NewInvoiceParams {
+            amount,
+            description: Some("mpp".to_string()),
+            currency: fiber_json_types::Currency::Fibd,
+            payment_preimage: Some(gen_rand_sha256_hash().into()),
+            payment_hash: None,
+            expiry: None,
+            fallback_address: None,
+            final_expiry_delta: None,
+            udt_type_script: None,
+            hash_algorithm: None,
+            allow_mpp: Some(true),
+            allow_trampoline_routing: None,
+        })
+        .await;
+    assert!(
+        mpp_res.is_err(),
+        "zero-cushion ready channel must reject MPP invoice without usable inbound balance"
+    );
+}
+
+#[test]
+fn test_jit_realistic_max_amount_accepts_ckb_payment_plus_reserve() {
+    let lsp = gen_rand_fiber_public_key();
+    let max_amount = 10_000_000_000u128;
+    let reserved = 9_900_000_000u64;
+    let mut session = crate::fiber::jit::JitSession::new(crate::fiber::config::JitChannelConfig {
+        lsp_pubkey: Some(lsp),
+        max_amount: Some(max_amount),
+        max_open_fee: Some(u128::MAX),
+        ..crate::fiber::config::JitChannelConfig::default()
+    });
+    session.record_outbound_register(None, false, false);
+    assert!(session.accept_lsp(
+        lsp,
+        &crate::fiber::types::JitChannelRegister {
+            funding_udt_type_script: None,
+            max_amount,
+            open_fee: 0,
+            min_amount: 0,
+            flags: 0,
+        },
+    ));
+
+    let nonce = musig2::SecNonce::build(crate::gen_rand_fiber_private_key().as_ref())
+        .build()
+        .public_nonce();
+    let mut valid_open = crate::fiber::types::OpenChannelV2 {
+        chain_hash: Hash256::default(),
+        channel_id: Hash256::default(),
+        funding_udt_type_script: None,
+        // On the wire `OpenChannelV2.funding_amount` is already `to_local_amount`
+        // (total funding minus `reserved_ckb_amount`).
+        funding_amount: max_amount,
+        shutdown_script: ckb_types::packed::Script::default(),
+        reserved_ckb_amount: reserved,
+        funding_fee_rate: 0,
+        commitment_fee_rate: 0,
+        commitment_delay_epoch: 0,
+        max_tlc_value_in_flight: max_amount,
+        max_tlc_number_in_flight: 1,
+        funding_pubkey: gen_rand_fiber_public_key(),
+        tlc_basepoint: gen_rand_fiber_public_key(),
+        first_per_commitment_point: gen_rand_fiber_public_key(),
+        second_per_commitment_point: gen_rand_fiber_public_key(),
+        channel_announcement_nonce: None,
+        initial_commitment_nonce: nonce.clone(),
+        channel_flags: fiber_types::ChannelFlags::empty(),
+        channel_features: 1,
+    };
+    assert!(matches!(
+        session.classify_open(lsp, &valid_open, false, 1, || true),
+        crate::fiber::jit::JitInboundOpen::Accept
+    ));
+
+    valid_open.funding_amount = max_amount + 1;
+    assert!(matches!(
+        session.classify_open(lsp, &valid_open, false, 1, || true),
+        crate::fiber::jit::JitInboundOpen::Abort(_)
+    ));
+}
+
+#[tokio::test]
+async fn test_jit_active_invoice_cache_cleared_on_restore_and_remove_preimage() {
+    use crate::invoice::{Currency, InvoiceBuilder, InvoiceStore, PreimageStore};
+    use crate::store::open_store;
+    use crate::tests::test_utils::TempDir;
+    use fiber_store::StorageBackend;
+
+    let tmp = TempDir::new("jit_cache_restore_preimage");
+    let backup_dir = tmp.as_ref().join("backup");
+    let store_path = tmp.as_ref().join("store");
+    let lsp_pubkey = gen_rand_fiber_public_key();
+    let payment_hash = gen_rand_sha256_hash();
+    let preimage = gen_rand_sha256_hash();
+
+    let privkey = crate::gen_rand_fiber_private_key();
+    let invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(20_000_000_000))
+        .payment_hash(payment_hash)
+        .trampoline_route_hint(lsp_pubkey.into())
+        .allow_trampoline_routing(true)
+        .build_with_sign(|h| secp256k1::SECP256K1.sign_ecdsa_recoverable(h, &privkey.0))
+        .expect("build invoice");
+
+    let store = open_store(&store_path).expect("open store");
+    // Take a backup while the store has no invoices.
+    store.backup(&backup_dir).expect("backup empty store");
+
+    store
+        .insert_invoice(invoice, Some(preimage))
+        .expect("insert invoice");
+    assert!(store.has_active_jit_invoice(&lsp_pubkey, &None, 10_000_000_000, true));
+
+    // remove_preimage must clear entry.has_preimage in the active invoice cache.
+    store.remove_preimage(&payment_hash);
+    assert!(!store.has_active_jit_invoice(&lsp_pubkey, &None, 10_000_000_000, true));
+    assert!(store.has_active_jit_invoice(&lsp_pubkey, &None, 10_000_000_000, false));
+
+    // Restoring the empty backup must clear the in-memory active_jit_invoices cache
+    // (and reopening the restored store path must report no active JIT invoice).
+    store
+        .restore(&backup_dir, &store_path)
+        .expect("restore empty backup");
+    drop(store);
+    let restored = open_store(&store_path).expect("reopen restored store");
+    assert!(!restored.has_active_jit_invoice(&lsp_pubkey, &None, 10_000_000_000, false));
 }

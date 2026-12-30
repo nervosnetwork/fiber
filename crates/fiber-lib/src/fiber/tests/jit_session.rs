@@ -1041,3 +1041,65 @@ fn classify_open_skips_invoice_lookup_for_ineligible_opens() {
         JitInboundOpen::Abort(_)
     ));
 }
+
+#[test]
+fn test_jit_dual_role_lsp_receiver_allows_new_invoice_for_lsp_only_udt() {
+    let lsp = gen_rand_fiber_public_key();
+    let udt_lsp_only = Script::new_builder().args([1u8].pack()).build();
+    let udt_recv_enabled = Script::new_builder().args([2u8].pack()).build();
+    let udt_recv_disabled = Script::new_builder().args([3u8].pack()).build();
+
+    let mut udts = HashMap::new();
+    udts.insert(
+        udt_lsp_only.clone(),
+        JitUdtPolicy {
+            ckb_capacity: 20_000_000_000,
+            max_funding: 1_000_000,
+            min_amount: 100,
+            max_amount: None,
+        },
+    );
+    udts.insert(
+        udt_recv_enabled.clone(),
+        JitUdtPolicy {
+            ckb_capacity: 20_000_000_000,
+            max_funding: 1_000_000,
+            min_amount: 100,
+            max_amount: Some(50_000),
+        },
+    );
+    udts.insert(
+        udt_recv_disabled.clone(),
+        JitUdtPolicy {
+            ckb_capacity: 20_000_000_000,
+            max_funding: 1_000_000,
+            min_amount: 100,
+            max_amount: Some(0),
+        },
+    );
+
+    let dual_role = JitChannelConfig {
+        service_enabled: true,
+        lsp_pubkey: Some(lsp),
+        max_amount: None,
+        udts: udts.clone(),
+        ..JitChannelConfig::default()
+    };
+    assert!(!dual_role.receiver_expects_jit_for_asset(&Some(udt_lsp_only.clone())));
+    assert!(dual_role.receiver_expects_jit_for_asset(&Some(udt_recv_enabled.clone())));
+    assert!(!dual_role.receiver_expects_jit_for_asset(&Some(udt_recv_disabled.clone())));
+    assert!(!dual_role.receiver_expects_jit_for_asset(&None));
+
+    // Receiver-only node: explicit Some(0) disables JIT; unset max_amount stays fail-closed.
+    let receiver_only = JitChannelConfig {
+        service_enabled: false,
+        lsp_pubkey: Some(lsp),
+        max_amount: None,
+        udts,
+        ..JitChannelConfig::default()
+    };
+    assert!(receiver_only.receiver_expects_jit_for_asset(&Some(udt_lsp_only)));
+    assert!(receiver_only.receiver_expects_jit_for_asset(&Some(udt_recv_enabled)));
+    assert!(!receiver_only.receiver_expects_jit_for_asset(&Some(udt_recv_disabled)));
+    assert!(!receiver_only.receiver_expects_jit_for_asset(&None));
+}

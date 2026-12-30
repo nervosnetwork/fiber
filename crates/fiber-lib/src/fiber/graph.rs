@@ -2057,16 +2057,70 @@ where
                 trampoline_forward_expiry_delta,
             })
         };
+        let generous_ref = self.jit_trampoline_hop_fees(final_amount, open_fee, hops, 10)?;
+        let scale_from_minimal = |minimal_plan: PlannedJitRoute| -> PlannedJitRoute {
+            if last == 0 {
+                return minimal_plan;
+            }
+            let outer_fee = minimal_plan
+                .route_to_trampoline
+                .first()
+                .map(|h| h.amount_received.saturating_sub(minimal_plan.delivered))
+                .unwrap_or(0);
+            let target_intermediate = routing_budget.saturating_sub(outer_fee);
+            let extra = target_intermediate.saturating_sub(minimal_routing);
+            if extra == 0 {
+                return minimal_plan;
+            }
+            let total_headroom: u128 = (0..last)
+                .map(|i| generous_ref[i].saturating_sub(minimal[i]))
+                .fold(0u128, u128::saturating_add);
+            if total_headroom == 0 {
+                return minimal_plan;
+            }
+            let ratio_num = extra.min(total_headroom);
+            let mut scaled = minimal.clone();
+            let mut added = 0u128;
+            for i in 0..last {
+                let headroom = generous_ref[i].saturating_sub(minimal[i]);
+                if headroom == 0 {
+                    continue;
+                }
+                let bump = if let Some(prod) = ratio_num.checked_mul(headroom) {
+                    prod / total_headroom
+                } else {
+                    let q = headroom / total_headroom;
+                    let r = headroom % total_headroom;
+                    q.saturating_mul(ratio_num)
+                        .saturating_add(r.checked_mul(ratio_num).map_or(0, |p| p / total_headroom))
+                }
+                .min(headroom);
+                scaled[i] = scaled[i].saturating_add(bump);
+                added = added.saturating_add(bump);
+            }
+            let scaled_intermediate = minimal_routing.saturating_add(added);
+            if scaled_intermediate > minimal_routing && scaled_intermediate <= target_intermediate {
+                if let Ok(scaled_plan) = try_plan(scaled, scaled_intermediate) {
+                    return scaled_plan;
+                }
+            }
+            minimal_plan
+        };
         match try_plan(fees, intermediate_fees) {
-            Ok(planned) => Ok(planned),
+            Ok(planned) => {
+                if intermediate_fees == minimal_routing && generous_routing > minimal_routing {
+                    Ok(scale_from_minimal(planned))
+                } else {
+                    Ok(planned)
+                }
+            }
             Err(err) => {
-                // Fall back from generous (10x) to minimal (1x) when the outer path
-                // needs more fee headroom, keeping `find_jit_route_spending_fee_cap` monotonic.
-                if intermediate_fees == generous_routing
-                    && minimal_routing < generous_routing
-                    && minimal_routing <= routing_budget
-                {
-                    try_plan(minimal, minimal_routing)
+                // When generous (10x) fails because the outer path needs more fee headroom,
+                // plan minimal (1x) first and then scale intermediate hop fees proportionally
+                // up to generous[i] so multi-hop trampoline fees do not fall off a 10x -> 1x cliff.
+                if intermediate_fees > minimal_routing && minimal_routing <= routing_budget {
+                    let minimal_plan = try_plan(minimal.clone(), minimal_routing)?;
+                    Ok(scale_from_minimal(minimal_plan))
                 } else {
                     Err(err)
                 }

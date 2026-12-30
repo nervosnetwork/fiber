@@ -1918,7 +1918,23 @@ where
 
             #[cfg(target_arch = "wasm32")]
             let route = self.build_route(amount, None, max_fee, payment_state).await;
-            let mut hops = route.map_err(Error::BuildPaymentRouteError)?;
+            let mut hops = match route {
+                Ok(hops) => hops,
+                Err(e) => {
+                    if matches!(
+                        e,
+                        PathFindError::NoPathFound | PathFindError::InsufficientBalance(_)
+                    ) && session.request.trampoline_context.is_some()
+                        && session.request.upstream_tlc_key.is_none()
+                        && !session.allow_mpp()
+                        && session.max_parts() <= 1
+                        && !session.is_dry_run()
+                    {
+                        return Err(Error::NeedJitChannel);
+                    }
+                    return Err(Error::BuildPaymentRouteError(e));
+                }
+            };
 
             if let Some(trampoline) = &session.request.trampoline_context {
                 if let Some(last_hop) = hops.last_mut() {
@@ -2455,9 +2471,16 @@ where
         if session.is_payment_with_router() {
             return false;
         }
+        let is_trampoline = session.request.use_trampoline_routing()
+            || session.request.trampoline_context.is_some();
         let mut internal_result = InternalResult::default();
         if let Some(route_index) = route_index {
-            internal_result.record_payment_fail_at_hop(&attempt.route.nodes, route_index, tlc_error)
+            internal_result.record_payment_fail_at_hop_with_trampoline(
+                &attempt.route.nodes,
+                route_index,
+                tlc_error,
+                is_trampoline,
+            )
         } else {
             internal_result.record_payment_fail(&attempt.route.nodes, tlc_error)
         }
@@ -2698,6 +2721,19 @@ where
                     // An interrupted admission still owns its dispatch budget. Do not
                     // fail this attempt or allocate replacement MPP parts for it.
                     Err(err @ Error::PaymentAdmissionInterrupted(_)) => return Err(err),
+                    Err(Error::NeedJitChannel) => {
+                        attempt.set_failed_status("Need JIT channel", false);
+                        self.store.insert_attempt(attempt);
+                        self.network
+                            .send_message(FiberActorMessage::new_command(
+                                FiberActorCommand::MaybeOpenJitChannel(
+                                    session.payment_hash(),
+                                    session.request.target_pubkey,
+                                ),
+                            ))
+                            .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+                        return Ok(());
+                    }
                     Err(err) if session.allow_mpp() => {
                         // usually `resend_payment_route` will only try build a route with same amount,
                         // because most of the time, resend payment caused by the first hop

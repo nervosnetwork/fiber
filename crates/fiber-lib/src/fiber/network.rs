@@ -88,9 +88,8 @@ use crate::ckb::contracts::{
     check_udt_script, get_udt_info, get_udt_whitelist, is_udt_type_auto_accept,
 };
 use crate::ckb::{
-    funding_tx_witnesses_complete, funding_tx_witnesses_complete_with_lock_groups,
-    lock_group_leading_witness_indices, CkbChainMessage, FundingError, FundingRequest, FundingTx,
-    GetShutdownTxResponse,
+    funding_tx_witnesses_complete_with_lock_groups, lock_group_leading_witness_indices,
+    CkbChainMessage, FundingError, FundingRequest, FundingTx, GetShutdownTxResponse,
 };
 use crate::fiber::channel::{
     derive_temp_channel_id_from_tlc_key, tlc_expiry_delay, AddTlcResponse, ChannelActorState,
@@ -1268,6 +1267,8 @@ pub enum FiberActorCommand {
     /// Returns `Ok(None)` when the asset is not JIT-configured on this receiver.
     GetJitInvoiceTerms(
         Option<Script>,
+        u128,
+        bool,
         RpcReplyPort<Result<Option<JitInvoiceTerms>, String>>,
     ),
     /// A received TLC was removed. Drop a JIT open that was waiting on it.
@@ -3027,12 +3028,18 @@ where
                             _ => {}
                         }
                     }
-                    if session.as_ref().map(|s| s.status) == Some(PaymentStatus::Failed) {
-                        state
-                            .abort_unbroadcast_pre_broadcast_jits_for_payment(payment_hash)
-                            .await;
+                    let can_finish =
+                        if session.as_ref().map(|s| s.status) == Some(PaymentStatus::Failed) {
+                            state
+                                .abort_unbroadcast_pre_broadcast_jits_for_payment(payment_hash)
+                                .await
+                                == PreBroadcastAbortOutcome::Aborted
+                        } else {
+                            true
+                        };
+                    if can_finish {
+                        state.finish_jit_payment(payment_hash).await;
                     }
-                    state.finish_jit_payment(payment_hash).await;
                     state
                         .drain_jit_pumps(&myself, self.network_graph.clone())
                         .await;
@@ -4853,7 +4860,7 @@ where
                     }
                 }
             }
-            FiberActorCommand::GetJitInvoiceTerms(asset, reply) => {
+            FiberActorCommand::GetJitInvoiceTerms(asset, amount, allow_mpp, reply) => {
                 if !state.jit.config().receiver_expects_jit_for_asset(&asset) {
                     let _ = reply.send(Ok(None));
                     return Ok(());
@@ -4863,22 +4870,44 @@ where
                 } else {
                     "JIT liquidity node has not confirmed the open fee"
                 };
-                let has_ready_channel = state.jit.lsp_pubkey().is_some_and(|lsp| {
+                let usable_balances: Vec<u128> =
                     state
-                        .peer_channel_index
-                        .get_channels(&lsp)
-                        .into_iter()
-                        .flatten()
-                        .any(|channel_id| {
+                        .jit
+                        .lsp_pubkey()
+                        .map(|lsp| {
                             state
-                                .store
-                                .get_channel_actor_state(&channel_id)
-                                .is_some_and(|ch| {
-                                    ch.funding_udt_type_script == asset
+                                .peer_channel_index
+                                .get_channels(&lsp)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|channel_id| {
+                                    let ch = state.store.get_channel_actor_state(&channel_id)?;
+                                    if ch.funding_udt_type_script == asset
                                         && ch.state == ChannelState::ChannelReady
+                                        && !ch.awaiting_funding_confirmation
+                                        && ch.remote_tlc_info.as_ref().is_some_and(|i| i.enabled)
+                                    {
+                                        Some(ch.get_remote_balance().saturating_sub(
+                                            ch.get_received_tlc_balance().unwrap_or(0),
+                                        ))
+                                    } else {
+                                        None
+                                    }
                                 })
+                                .collect()
                         })
-                });
+                        .unwrap_or_default();
+                let required_amount = amount.max(1);
+                let has_ready_channel = if allow_mpp {
+                    usable_balances
+                        .into_iter()
+                        .fold(0u128, u128::saturating_add)
+                        >= required_amount
+                } else {
+                    usable_balances
+                        .into_iter()
+                        .any(|bal| bal >= required_amount)
+                };
                 let local_ckb_reserve = reserved_capacity(&state.default_shutdown_script, &None)
                     .map(|cap| cap.as_u64())
                     .unwrap_or(0);
@@ -7117,15 +7146,22 @@ where
                     ));
                 }
                 let available_fee_amount = incoming_amount.saturating_sub(amount_to_forward);
+                if available_fee_amount != build_max_fee_amount {
+                    state.record_trampoline_probe_failure(upstream_peer, now_ms);
+                    error!(
+                        "Trampoline forwarding fee mismatch: available {}, build max {}",
+                        available_fee_amount, build_max_fee_amount
+                    );
+                    return Err(TlcErr::new_node_fail(
+                        TlcErrorCode::InvalidOnionPayload,
+                        state.get_public_key(),
+                    ));
+                }
                 // An existing channel of this asset pays a routing fee only, even
                 // when that channel is not reestablished yet. A missing CKB channel
                 // must cover the CKB open fee unless the receiver agreed to pay it
                 // via carve-out. A missing UDT channel charges 0.
-                if udt_type_script.is_none()
-                    && state.jit.service_enabled()
-                    && registered_for_asset
-                    && !has_asset_channel
-                {
+                if udt_type_script.is_none() && jit_open_eligible {
                     if state.jit_rejection_probe_rate_limited(&upstream_peer, now_ms) {
                         return Err(TlcErr::new_node_fail(
                             TlcErrorCode::TemporaryNodeFailure,
@@ -7147,17 +7183,6 @@ where
                             state.get_public_key(),
                         ));
                     }
-                }
-                if available_fee_amount != build_max_fee_amount {
-                    state.record_trampoline_probe_failure(upstream_peer, now_ms);
-                    error!(
-                        "Trampoline forwarding fee mismatch: available {}, build max {}",
-                        available_fee_amount, build_max_fee_amount
-                    );
-                    return Err(TlcErr::new_node_fail(
-                        TlcErrorCode::InvalidOnionPayload,
-                        state.get_public_key(),
-                    ));
                 }
 
                 let Some(remaining_trampoline_onion) =
@@ -7955,10 +7980,11 @@ where
         // authorizes broadcast so reconnects or memory inspection can never leak
         // complete local witnesses before preimage reveal.
         let persisted_pb = state.store.get_pre_broadcast_jit(&channel_id);
-        let is_unauthorized_pb = state.jit.is_pre_broadcast_channel(&channel_id)
-            || persisted_pb
-                .as_ref()
-                .is_some_and(|record| !record.broadcast_authorized);
+        let already_authorized = persisted_pb
+            .as_ref()
+            .is_some_and(|record| record.broadcast_authorized || record.broadcast_started);
+        let is_unauthorized_pb = !already_authorized
+            && (state.jit.is_pre_broadcast_channel(&channel_id) || persisted_pb.is_some());
         if is_unauthorized_pb {
             if !has_partial_witnesses {
                 let detail = format!(
@@ -8855,6 +8881,13 @@ enum PreBroadcastAbandonOutcome {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreBroadcastAbortOutcome {
+    Aborted,
+    Authorized,
+    RetryLater,
+}
+
 #[derive(Debug, Clone)]
 pub struct ConnectedPeer {
     pub session_id: SessionId,
@@ -9547,7 +9580,8 @@ where
             }
         }
         self.fiber
-            .replay_authorized_pre_broadcast_tx_signatures(peer_pubkey);
+            .replay_authorized_pre_broadcast_tx_signatures(peer_pubkey)
+            .await;
         Ok(())
     }
 }
@@ -10669,8 +10703,10 @@ where
                     && channel_state.funding_tx_confirmed_at.is_none()
                     && !channel_state.is_ready()
                     && !channel_state.is_closed())
-                    || (channel_state.state == ChannelState::ChannelReady
-                        && channel_state.funding_tx_confirmed_at.is_none()
+                    || (matches!(
+                        channel_state.state,
+                        ChannelState::ChannelReady | ChannelState::ShuttingDown(_)
+                    ) && channel_state.funding_tx_confirmed_at.is_none()
                         && (self
                             .store
                             .get_jit_reserve_credit(channel_id)
@@ -14584,15 +14620,25 @@ where
         code: TlcErrorCode,
         persist: bool,
     ) {
-        if !self
+        match self
             .abort_unbroadcast_pre_broadcast_jits_for_payment(payment_hash)
             .await
         {
-            warn!(
-                payment_hash = ?payment_hash,
-                "Refusing to fail JIT payment because a pre-broadcast channel is already authorized or broadcasting"
-            );
-            return;
+            PreBroadcastAbortOutcome::Aborted => {}
+            PreBroadcastAbortOutcome::Authorized => {
+                warn!(
+                    payment_hash = ?payment_hash,
+                    "Refusing to fail JIT payment because a pre-broadcast channel is already authorized or broadcasting"
+                );
+                return;
+            }
+            PreBroadcastAbortOutcome::RetryLater => {
+                warn!(
+                    payment_hash = ?payment_hash,
+                    "Deferring JIT payment failure while retrying unconfirmed pre-broadcast channel abandonment"
+                );
+                return;
+            }
         }
         self.jit_retry_delay_ms.remove(&payment_hash);
         self.jit_retry_armed.remove(&payment_hash);
@@ -14647,6 +14693,22 @@ where
         } else {
             false
         };
+        let pre_broadcast_fallback = if *reason == StopReason::Abandon {
+            self.store
+                .get_pre_broadcast_jit(&channel_id)
+                .filter(|r| !r.broadcast_authorized && !r.broadcast_started)
+                .map(|r| {
+                    let bucket = self
+                        .jit
+                        .pre_broadcast_ip_bucket(&channel_id)
+                        .unwrap_or_else(|| {
+                            IpBucket::from_opt(self.p2p_peer_ips.get(&r.peer).copied())
+                        });
+                    (r.peer, bucket, r.payment_hash)
+                })
+        } else {
+            None
+        };
         if pre_sig_abort
             || self
                 .store
@@ -14659,7 +14721,26 @@ where
             self.store.delete_pre_broadcast_jit(&channel_id);
         }
         let Some((peer, bucket, payment_hash)) = self.jit.take_failed_open(channel_id) else {
-            if sponsor_changed {
+            if let Some((peer, bucket, payment_hash)) = pre_broadcast_fallback {
+                let abort = FiberMessageWithTarget::new(
+                    peer,
+                    FiberMessage::ChannelNormalOperation(FiberChannelMessage::TxAbort(TxAbort {
+                        channel_id,
+                        message: b"JIT channel open abandoned".to_vec(),
+                    })),
+                );
+                let _ = self.network.send_message(FiberActorMessage::new_command(
+                    FiberActorCommand::SendFiberMessage(abort),
+                ));
+                self.jit.record_open_failure_for_bucket(
+                    peer,
+                    bucket,
+                    now_timestamp_as_millis_u64(),
+                );
+                self.jit.release_reservation(payment_hash);
+                self.fail_jit_payment(payment_hash, "JIT channel open failed")
+                    .await;
+            } else if sponsor_changed {
                 self.persist_jit();
             }
             return;
@@ -14883,6 +14964,7 @@ where
         }
         if let Some(script) = asset.as_ref() {
             let Some(udt_policy) = self.jit.config().udt_policy(script) else {
+                self.record_jit_rejection_probe_failure(&session);
                 self.fail_jit_payment(payment_hash, "JIT UDT script is not configured")
                     .await;
                 return None;
@@ -14935,6 +15017,7 @@ where
         // one that is still reestablishing.
         if asset.is_none() && self.jit.service_enabled() && self.jit.serves_asset(&target, &asset) {
             if self.jit.config().open_fee_required() {
+                self.record_jit_rejection_probe_failure(&session);
                 self.fail_jit_payment_with_code(
                     payment_hash,
                     "JIT open fee is not configured",
@@ -14947,6 +15030,7 @@ where
             if !self.jit.peer_receiver_pays_open_fee(&target)
                 && max_fee < self.jit.config().open_fee_amount()
             {
+                self.record_jit_rejection_probe_failure(&session);
                 self.fail_jit_payment_with_code(
                     payment_hash,
                     "trampoline fee does not cover JIT open fee",
@@ -14959,16 +15043,19 @@ where
 
         if let Some(script) = asset.as_ref() {
             let Some(udt_policy) = self.jit.config().udt_policy(script) else {
+                self.record_jit_rejection_probe_failure(&session);
                 self.fail_jit_payment(payment_hash, "JIT UDT script is not configured")
                     .await;
                 return None;
             };
             if !check_udt_script(script) {
+                self.record_jit_rejection_probe_failure(&session);
                 self.fail_jit_payment(payment_hash, "JIT UDT script is not in udt_whitelist")
                     .await;
                 return None;
             }
             if amount > udt_policy.max_funding {
+                self.record_jit_rejection_probe_failure(&session);
                 self.fail_jit_payment(payment_hash, "JIT funding amount exceeds maximum")
                     .await;
                 return None;
@@ -14977,6 +15064,7 @@ where
 
         if self.jit.has_open(&target) {
             if !self.jit.enqueue(target, payment_hash) {
+                self.record_jit_rejection_probe_failure(&session);
                 self.fail_jit_payment(payment_hash, "JIT payment queue limit reached")
                     .await;
                 return None;
@@ -14989,6 +15077,7 @@ where
             .opening_channel_count_by_peer(&target)
             > 0
         {
+            self.record_jit_rejection_probe_failure(&session);
             self.fail_jit_payment(
                 payment_hash,
                 "no route to peer and another channel open is in progress",
@@ -15004,6 +15093,7 @@ where
             open_fee_carve_out,
         ) = if let Some(script) = asset.clone() {
             let Some(udt_policy) = self.jit.config().udt_policy(&script) else {
+                self.record_jit_rejection_probe_failure(&session);
                 self.fail_jit_payment(payment_hash, "JIT UDT script is not configured")
                     .await;
                 return None;
@@ -15014,6 +15104,7 @@ where
                 match reserved_capacity(&self.default_shutdown_script, &Some(script.clone())) {
                     Ok(capacity) => capacity.as_u64(),
                     Err(err) => {
+                        self.record_jit_rejection_probe_failure(&session);
                         self.fail_jit_payment(
                             payment_hash,
                             &format!("failed to compute JIT reserved capacity: {err}"),
@@ -15029,6 +15120,7 @@ where
                     reserved
                 };
             if required_ckb_capacity > udt_policy.ckb_capacity {
+                self.record_jit_rejection_probe_failure(&session);
                 self.fail_jit_payment(
                     payment_hash,
                     "JIT UDT cell capacity exceeds configured CKB capacity",
@@ -15041,6 +15133,7 @@ where
             let reserved = match reserved_capacity(&self.default_shutdown_script, &None) {
                 Ok(capacity) => capacity.as_u64() as u128,
                 Err(err) => {
+                    self.record_jit_rejection_probe_failure(&session);
                     self.fail_jit_payment(
                         payment_hash,
                         &format!("failed to compute JIT reserved capacity: {err}"),
@@ -15055,12 +15148,17 @@ where
                 0
             };
             if self.jit.peer_requests_self_funded_reserve(&target) {
-                let cushion = self
-                    .jit
-                    .inbound_cushion_within_registration(&target, amount);
                 let remote_reserved_floor = reserved.min(u128::from(
                     super::config::DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT,
                 ));
+                let cushion = self
+                    .jit
+                    .inbound_cushion_within_registration(&target, amount)
+                    .min(
+                        amount
+                            .saturating_sub(remote_reserved_floor)
+                            .saturating_sub(open_fee_carve_out),
+                    );
                 match jit_self_funded_channel_funding_amount(
                     amount,
                     reserved,
@@ -15071,6 +15169,7 @@ where
                 ) {
                     Ok((funding_amount, tlc_amount)) => {
                         if tlc_amount < self.tlc_min_value {
+                            self.record_jit_rejection_probe_failure(&session);
                             self.fail_jit_payment(
                                 payment_hash,
                                 "amount after JIT reserve carve-out is below tlc_min_value",
@@ -15078,14 +15177,20 @@ where
                             .await;
                             return None;
                         }
+                        let clamped_reserve = u64::try_from(
+                            self.jit.config().max_funding.saturating_sub(funding_amount),
+                        )
+                        .unwrap_or(u64::MAX)
+                        .min(reserved as u64);
                         (
                             funding_amount,
                             None,
-                            Some(reserved as u64),
+                            Some(clamped_reserve),
                             open_fee_carve_out,
                         )
                     }
                     Err(reason) => {
+                        self.record_jit_rejection_probe_failure(&session);
                         self.fail_jit_payment(payment_hash, reason).await;
                         return None;
                     }
@@ -15093,12 +15198,14 @@ where
             } else {
                 let tlc_amount = if open_fee_carve_out > 0 {
                     if amount <= open_fee_carve_out {
+                        self.record_jit_rejection_probe_failure(&session);
                         self.fail_jit_payment(payment_hash, "JIT payment does not exceed open fee")
                             .await;
                         return None;
                     }
                     let net = amount - open_fee_carve_out;
                     if net < self.tlc_min_value {
+                        self.record_jit_rejection_probe_failure(&session);
                         self.fail_jit_payment(
                             payment_hash,
                             "amount after JIT open fee carve-out is below tlc_min_value",
@@ -15116,29 +15223,31 @@ where
                     } else {
                         self.jit.config().max_funding
                     };
-                let funding_amount = match jit_channel_funding_amount(
-                    tlc_amount,
-                    reserved,
-                    self.jit
-                        .inbound_cushion_within_registration(&target, amount),
-                    max_funding,
-                ) {
-                    Ok(total) => total,
-                    Err(reason) => {
-                        self.fail_jit_payment(payment_hash, reason).await;
-                        return None;
-                    }
-                };
+                let cushion = self
+                    .jit
+                    .inbound_cushion_within_registration(&target, amount)
+                    .min(tlc_amount);
+                let funding_amount =
+                    match jit_channel_funding_amount(tlc_amount, reserved, cushion, max_funding) {
+                        Ok(total) => total,
+                        Err(reason) => {
+                            self.record_jit_rejection_probe_failure(&session);
+                            self.fail_jit_payment(payment_hash, reason).await;
+                            return None;
+                        }
+                    };
                 (funding_amount, None, None, open_fee_carve_out)
             }
         };
         if self.jit.opens_in_flight_count() >= self.jit.config().max_inflight_opens {
+            self.record_jit_rejection_probe_failure(&session);
             self.fail_jit_payment(payment_hash, "JIT pending channel limit reached")
                 .await;
             return None;
         }
         let ip_limit = self.jit.effective_ip_open_limit(peer_bucket);
         if self.jit.inflight_opens_for_ip(peer_bucket) >= ip_limit {
+            self.record_jit_rejection_probe_failure(&session);
             self.fail_jit_payment(payment_hash, "JIT per-IP pending channel limit reached")
                 .await;
             return None;
@@ -15206,7 +15315,14 @@ where
         );
         let pre_broadcast_jit = pre_broadcast_reserve_ckb.is_some();
         let sponsor_remote_reserve_max_ckb = if let Some(reserve_ckb) = pre_broadcast_reserve_ckb {
-            Some(reserve_ckb)
+            let remaining = u64::try_from(
+                self.jit
+                    .config()
+                    .max_funding
+                    .saturating_sub(open_channel.funding_amount),
+            )
+            .unwrap_or(u64::MAX);
+            Some(reserve_ckb.min(remaining))
         } else if self.jit.config().sponsor_receiver_reserve {
             match reserved_capacity(
                 &self.default_shutdown_script,
@@ -15577,8 +15693,7 @@ where
         let is_ckb = register.funding_udt_type_script.is_none();
         let allow_carve_out =
             self.jit.config().self_funded_reserve && is_ckb && register.self_funded_reserve;
-        let receiver_pays_open_fee =
-            self.jit.config().self_funded_reserve && is_ckb && register.receiver_pays_open_fee;
+        let receiver_pays_open_fee = allow_carve_out && register.receiver_pays_open_fee;
         register.self_funded_reserve = allow_carve_out;
         register.receiver_pays_open_fee = receiver_pays_open_fee;
         register.min_amount = min_amount;
@@ -15663,10 +15778,14 @@ where
                     .filter_map(|channel_id| {
                         let ch = self.store.get_channel_actor_state(&channel_id)?;
                         if ch.state == ChannelState::ChannelReady
+                            && !ch.awaiting_funding_confirmation
                             && ch.funding_udt_type_script == open_channel.funding_udt_type_script
                             && ch.remote_tlc_info.as_ref().is_some_and(|info| info.enabled)
                         {
-                            Some(ch.get_remote_balance())
+                            Some(
+                                ch.get_remote_balance()
+                                    .saturating_sub(ch.get_received_tlc_balance().unwrap_or(0)),
+                            )
                         } else {
                             None
                         }
@@ -15799,26 +15918,34 @@ where
     async fn resolve_funding_tx_lock_group_indices(
         &self,
         funding_tx: &Transaction,
-    ) -> Option<Vec<usize>> {
+    ) -> Result<Option<Vec<usize>>, ()> {
         let mut lock_scripts = Vec::with_capacity(funding_tx.raw().inputs().len());
         for input in funding_tx.raw().inputs() {
             let out_point = input.previous_output();
-            let prev_tx = self
+            let resp = self
                 .chain_client
                 .get_transaction(out_point.tx_hash().unpack())
                 .await
-                .ok()?
-                .transaction?;
+                .map_err(|_| ())?;
+            let Some(prev_tx) = resp.transaction else {
+                return Ok(None);
+            };
             let index: u32 = out_point.index().unpack();
-            let output = prev_tx.outputs().get(index as usize)?;
+            let Some(output) = prev_tx.outputs().get(index as usize) else {
+                return Ok(None);
+            };
             lock_scripts.push(output.lock());
         }
-        Some(lock_group_leading_witness_indices(&lock_scripts))
+        Ok(Some(lock_group_leading_witness_indices(&lock_scripts)))
     }
 
     async fn is_funding_tx_witnesses_complete(&self, funding_tx: &Transaction) -> bool {
-        let required = self.resolve_funding_tx_lock_group_indices(funding_tx).await;
-        funding_tx_witnesses_complete_with_lock_groups(funding_tx, required.as_deref())
+        match self.resolve_funding_tx_lock_group_indices(funding_tx).await {
+            Ok(required) => {
+                funding_tx_witnesses_complete_with_lock_groups(funding_tx, required.as_deref())
+            }
+            Err(()) => false,
+        }
     }
 
     fn record_jit_rejection_probe_failure(&mut self, session: &PaymentSession) {
@@ -16174,13 +16301,13 @@ where
         &mut self,
         record: &PersistedPreBroadcastJit,
         reason: &str,
-    ) -> bool {
+    ) -> PreBroadcastAbortOutcome {
         if record.broadcast_authorized || record.broadcast_started {
             warn!(
                 channel_id = ?record.channel_id,
                 "Refusing to abort pre-broadcast JIT record after broadcast authorization"
             );
-            return false;
+            return PreBroadcastAbortOutcome::Authorized;
         }
         let bucket = self
             .jit
@@ -16206,20 +16333,35 @@ where
                         self.store.insert_pre_broadcast_jit(updated.clone());
                     }
                     self.broadcast_pre_broadcast_jit_record(&updated).await;
+                    return PreBroadcastAbortOutcome::Authorized;
                 } else {
                     warn!(
                         channel_id = ?record.channel_id,
-                        "AbandonPreBroadcastJit was refused without durable broadcast authorization evidence; retaining recovery record"
+                        "AbandonPreBroadcastJit was refused without durable broadcast authorization evidence; retaining recovery record and retrying"
                     );
+                    let (channel_id, payment_hash) = (record.channel_id, record.payment_hash);
+                    self.network.send_after(Duration::from_secs(5), move || {
+                        FiberActorMessage::new_command(FiberActorCommand::PreBroadcastJitTimeout(
+                            channel_id,
+                            payment_hash,
+                        ))
+                    });
+                    return PreBroadcastAbortOutcome::RetryLater;
                 }
-                return false;
             }
             PreBroadcastAbandonOutcome::Unknown => {
                 warn!(
                     channel_id = ?record.channel_id,
-                    "AbandonPreBroadcastJit outcome is unknown; retaining recovery record without deleting or authorizing broadcast"
+                    "AbandonPreBroadcastJit outcome is unknown; retaining recovery record and retrying"
                 );
-                return false;
+                let (channel_id, payment_hash) = (record.channel_id, record.payment_hash);
+                self.network.send_after(Duration::from_secs(5), move || {
+                    FiberActorMessage::new_command(FiberActorCommand::PreBroadcastJitTimeout(
+                        channel_id,
+                        payment_hash,
+                    ))
+                });
+                return PreBroadcastAbortOutcome::RetryLater;
             }
         }
         let abort = FiberMessageWithTarget::new(
@@ -16238,20 +16380,21 @@ where
         self.jit.remove_carve_out(&record.channel_id);
         self.jit
             .record_open_failure_for_bucket(record.peer, bucket, now_timestamp_as_millis_u64());
-        true
+        PreBroadcastAbortOutcome::Aborted
     }
 
     async fn abort_unbroadcast_pre_broadcast_jits_for_payment(
         &mut self,
         payment_hash: Hash256,
-    ) -> bool {
+    ) -> PreBroadcastAbortOutcome {
         let records: Vec<PersistedPreBroadcastJit> = self
             .store
             .iter_pre_broadcast_jits()
             .into_iter()
             .filter(|record| record.payment_hash == payment_hash)
             .collect();
-        let mut all_aborted = true;
+        let mut saw_authorized = false;
+        let mut saw_retry = false;
         for mut record in records {
             if record.broadcast_authorized
                 || record.broadcast_started
@@ -16262,17 +16405,25 @@ where
                     self.store.insert_pre_broadcast_jit(record.clone());
                 }
                 self.broadcast_pre_broadcast_jit_record(&record).await;
-                all_aborted = false;
+                saw_authorized = true;
                 continue;
             }
-            if !self
+            match self
                 .abort_pre_broadcast_jit_record(&record, "payment failed before preimage")
                 .await
             {
-                all_aborted = false;
+                PreBroadcastAbortOutcome::Aborted => {}
+                PreBroadcastAbortOutcome::Authorized => saw_authorized = true,
+                PreBroadcastAbortOutcome::RetryLater => saw_retry = true,
             }
         }
-        all_aborted
+        if saw_authorized {
+            PreBroadcastAbortOutcome::Authorized
+        } else if saw_retry {
+            PreBroadcastAbortOutcome::RetryLater
+        } else {
+            PreBroadcastAbortOutcome::Aborted
+        }
     }
 
     async fn handle_pre_broadcast_jit_timeout(
@@ -16308,6 +16459,7 @@ where
         if self
             .abort_pre_broadcast_jit_record(&record, "preimage timeout")
             .await
+            == PreBroadcastAbortOutcome::Aborted
         {
             self.fail_jit_payment(payment_hash, "JIT preimage timeout")
                 .await;
@@ -16340,7 +16492,7 @@ where
         }
     }
 
-    fn replay_authorized_pre_broadcast_tx_signatures(&self, peer_pubkey: Pubkey) {
+    async fn replay_authorized_pre_broadcast_tx_signatures(&self, peer_pubkey: Pubkey) {
         for record in self.store.iter_pre_broadcast_jits() {
             if record.peer != peer_pubkey || !record.broadcast_authorized {
                 continue;
@@ -16362,7 +16514,7 @@ where
             let Some(ref funding_tx) = channel.funding_tx else {
                 continue;
             };
-            if !funding_tx_witnesses_complete(funding_tx) {
+            if !self.is_funding_tx_witnesses_complete(funding_tx).await {
                 let _ = self.network.send_message(FiberActorMessage::new_command(
                     FiberActorCommand::BroadcastPreBroadcastJit(record.channel_id),
                 ));
@@ -16430,6 +16582,7 @@ where
                 if self
                     .abort_pre_broadcast_jit_record(&record, "node restarted before preimage")
                     .await
+                    == PreBroadcastAbortOutcome::Aborted
                 {
                     self.fail_jit_payment(
                         record.payment_hash,

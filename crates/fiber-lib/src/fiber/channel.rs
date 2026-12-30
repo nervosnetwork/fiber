@@ -998,7 +998,7 @@ where
                         )));
                     }
                     ChannelState::AwaitingTxSignatures(_) => {}
-                    ChannelState::ChannelReady
+                    ChannelState::ChannelReady | ChannelState::ShuttingDown(_)
                         if state.is_acceptor
                             && state.awaiting_funding_confirmation
                             && state.latest_commitment_transaction().is_some() =>
@@ -1021,7 +1021,8 @@ where
                             .into_iter()
                             .map(|w| w.unpack())
                             .collect();
-                        let existing_complete = !funding_tx.raw().inputs().is_empty()
+                        let existing_complete = state.funding_tx_broadcast
+                            && !funding_tx.raw().inputs().is_empty()
                             && funding_tx_witnesses_complete(&funding_tx);
                         if existing_complete {
                             if existing_witnesses == tx_signatures.witnesses {
@@ -1358,9 +1359,10 @@ where
             }
 
             FiberChannelMessage::TxAbort(tx_abort) => {
-                let has_complete_funding_witnesses = state.funding_tx.as_ref().is_some_and(|tx| {
-                    !tx.raw().inputs().is_empty() && funding_tx_witnesses_complete(tx)
-                });
+                let has_complete_funding_witnesses = state.funding_tx_broadcast
+                    && state.funding_tx.as_ref().is_some_and(|tx| {
+                        !tx.raw().inputs().is_empty() && funding_tx_witnesses_complete(tx)
+                    });
                 let pre_broadcast_abortable = state.is_acceptor
                     && state.awaiting_funding_confirmation
                     && state.jit_reserve_credit_remaining > 0
@@ -2709,6 +2711,14 @@ where
         if !command.force {
             return self.shutdown_v2(state, command).await;
         }
+        if state.is_unauthorized_pre_broadcast_jit()
+            || (!state.funding_tx_broadcast && state.awaiting_funding_confirmation)
+        {
+            return Err(ProcessingChannelError::InvalidState(
+                "Cannot force shutdown a channel before its funding transaction is broadcast"
+                    .to_string(),
+            ));
+        }
         match state.state {
             ChannelState::ChannelReady => {
                 debug!("Handling force shutdown command in ChannelReady state");
@@ -3503,6 +3513,16 @@ where
                         return Err(ProcessingChannelError::InvalidParameter(format!(
                             "Remote reserved CKB amount {} exceeds pre-broadcast cap {}",
                             state.remote_reserved_ckb_amount, reserve_ckb
+                        )));
+                    }
+                    if self
+                        .store
+                        .get_pre_broadcast_jit(&state.get_id())
+                        .is_some_and(|r| r.broadcast_authorized || r.broadcast_started)
+                    {
+                        return Err(ProcessingChannelError::InvalidState(format!(
+                            "Refusing EnterPreBroadcastJitReady for channel {}: broadcast already authorized or started",
+                            state.get_id()
                         )));
                     }
                     // Pre-broadcast JIT channels have zero remote funding inputs (`to_remote_amount == 0`),
@@ -4868,6 +4888,19 @@ where
                         state.jit_reserve_credit_dirty = true;
                         self.persist_channel_state(state);
                         state.on_owned_channel_updated(myself, false);
+                        return Ok(());
+                    }
+                    ChannelState::ShuttingDown(_) | ChannelState::Closed(_)
+                        if state.awaiting_funding_confirmation =>
+                    {
+                        state.funding_tx_confirmed_at = Some((block_hash, tx_index, timestamp));
+                        state.awaiting_funding_confirmation = false;
+                        state.pre_broadcast_jit_payment_hash = None;
+                        state.pre_broadcast_jit_reserve_ckb = 0;
+                        state.pre_broadcast_jit_authorized = false;
+                        self.store.delete_pre_broadcast_jit(&state.id);
+                        state.jit_reserve_credit_dirty = true;
+                        self.persist_channel_state(state);
                         return Ok(());
                     }
                     ChannelState::AwaitingChannelReady(flags) => flags,
@@ -13055,6 +13088,11 @@ where
         if state.state != ChannelState::ChannelReady {
             return Err(invalid("V2 cooperative shutdown requires a ready channel"));
         }
+        if state.awaiting_funding_confirmation {
+            return Err(invalid(
+                "Cannot cooperatively shutdown channel while awaiting funding confirmation",
+            ));
+        }
         if state.tlc_state.all_tlcs().any(|tlc| {
             matches!(
                 tlc.status,
@@ -13108,6 +13146,7 @@ where
             state.state,
             ChannelState::ChannelReady | ChannelState::ShuttingDown(_)
         ) || awaiting_confirmation
+            || state.awaiting_funding_confirmation
             || !state.check_shutdown_fee_valid(&message.close_script, message.fee_rate)
         {
             return Err(invalid("Invalid V2 shutdown state or fee"));

@@ -500,6 +500,7 @@ impl StorageBackend for Store {
         if let Some(cache) = &self.channel_cache {
             cache.clear();
         }
+        self.active_jit_invoices.lock().clear();
         self.inner.restore(restore_path, db_path)
     }
 }
@@ -2316,11 +2317,26 @@ impl InvoiceStore for Store {
             );
         }
         batch.commit();
-        if let Some(entry) = active_jit_entry {
+        if active_jit_entry.is_some() {
             let mut guard = self.active_jit_invoices.lock();
             if let Some(bucket) = guard.get_mut(&self.namespace) {
                 if bucket.initialized {
-                    bucket.entries.insert(payment_hash, entry);
+                    // Re-read status and preimage state while holding the cache lock so a
+                    // concurrent update_invoice_status/remove_preimage cannot be overwritten.
+                    if self.get_invoice_status(&payment_hash) == Some(CkbInvoiceStatus::Open) {
+                        if let Some(entry) = self.get_invoice(&payment_hash).and_then(|inv| {
+                            ActiveJitInvoiceEntry::from_invoice(
+                                &inv,
+                                self.has_invoice_preimage(&payment_hash),
+                            )
+                        }) {
+                            bucket.entries.insert(payment_hash, entry);
+                        } else {
+                            bucket.entries.remove(&payment_hash);
+                        }
+                    } else {
+                        bucket.entries.remove(&payment_hash);
+                    }
                 }
             }
         }
@@ -2351,7 +2367,7 @@ impl InvoiceStore for Store {
             let mut guard = self.active_jit_invoices.lock();
             if let Some(bucket) = guard.get_mut(&self.namespace) {
                 if bucket.initialized {
-                    if status == CkbInvoiceStatus::Open {
+                    if self.get_invoice_status(id) == Some(CkbInvoiceStatus::Open) {
                         if let Some(entry) = ActiveJitInvoiceEntry::from_invoice(
                             &invoice,
                             self.has_invoice_preimage(id),
@@ -2466,6 +2482,12 @@ impl PreimageStore for Store {
         batch.delete([&[PREIMAGE_PREFIX], payment_hash.as_ref()].concat());
         batch.delete([&[INVOICE_PREIMAGE_PREFIX], payment_hash.as_ref()].concat());
         batch.commit();
+        let mut guard = self.active_jit_invoices.lock();
+        if let Some(bucket) = guard.get_mut(&self.namespace) {
+            if let Some(entry) = bucket.entries.get_mut(payment_hash) {
+                entry.has_preimage = false;
+            }
+        }
     }
 
     #[cfg(feature = "watchtower")]

@@ -93,8 +93,7 @@ pub(crate) fn lock_group_leading_witness_indices(
 /// when input lock scripts are not available locally (e.g., inside `ChannelActor`).
 ///
 /// Index `0` always leads its lock group. Any subsequent index that already holds a
-/// non-empty witness entry (such as a sighash placeholder or peer signature) is also
-/// treated as a leader.
+/// sighash placeholder witness is also treated as a leader.
 pub(crate) fn inferred_funding_tx_required_witness_indices(
     funding_tx: &packed::Transaction,
 ) -> Vec<usize> {
@@ -107,7 +106,7 @@ pub(crate) fn inferred_funding_tx_required_witness_indices(
         if funding_tx
             .witnesses()
             .get(idx)
-            .is_some_and(|w| !w.raw_data().is_empty())
+            .is_some_and(|w| is_secp_sighash_placeholder_witness(&w.raw_data()))
         {
             required.push(idx);
         }
@@ -116,16 +115,19 @@ pub(crate) fn inferred_funding_tx_required_witness_indices(
 }
 
 /// Checks whether `witnesses` satisfies completeness for all `required_indices` lock groups
-/// of a transaction with `input_count` inputs, with no sighash placeholder remaining.
+/// of a transaction with `input_count` inputs and `output_count` outputs, with no sighash
+/// placeholder remaining.
 pub(crate) fn funding_tx_witnesses_complete_for_lock_groups(
     input_count: usize,
+    output_count: usize,
     witnesses: &[Vec<u8>],
     required_indices: &[usize],
 ) -> bool {
     if input_count == 0 {
         return witnesses.is_empty();
     }
-    if witnesses.is_empty() || witnesses.len() > input_count || required_indices.is_empty() {
+    let max_witnesses = input_count.saturating_add(output_count);
+    if witnesses.is_empty() || witnesses.len() > max_witnesses || required_indices.is_empty() {
         return false;
     }
     if witnesses
@@ -150,14 +152,15 @@ pub(crate) fn funding_tx_witnesses_complete_with_lock_groups(
     required_indices: Option<&[usize]>,
 ) -> bool {
     let input_count = funding_tx.raw().inputs().len();
-    if input_count == 0 {
-        return true;
-    }
+    let output_count = funding_tx.raw().outputs().len();
     let witnesses: Vec<Vec<u8>> = funding_tx
         .witnesses()
         .into_iter()
         .map(|w| w.unpack())
         .collect();
+    if input_count == 0 {
+        return funding_tx_witnesses_complete_for_lock_groups(0, output_count, &witnesses, &[]);
+    }
     let inferred;
     let req = match required_indices {
         Some(r) => r,
@@ -166,7 +169,7 @@ pub(crate) fn funding_tx_witnesses_complete_with_lock_groups(
             &inferred
         }
     };
-    funding_tx_witnesses_complete_for_lock_groups(input_count, &witnesses, req)
+    funding_tx_witnesses_complete_for_lock_groups(input_count, output_count, &witnesses, req)
 }
 
 /// Checks whether `funding_tx` has complete witnesses using inferred lock-group leaders.
@@ -182,6 +185,7 @@ pub(crate) fn validate_post_broadcast_funding_witnesses(
     required_indices: Option<&[usize]>,
 ) -> Result<(), String> {
     let input_count = funding_tx.raw().inputs().len();
+    let output_count = funding_tx.raw().outputs().len();
     if input_count == 0 {
         return if candidate_witnesses.is_empty() {
             Ok(())
@@ -192,9 +196,10 @@ pub(crate) fn validate_post_broadcast_funding_witnesses(
             ))
         };
     }
-    if candidate_witnesses.is_empty() || candidate_witnesses.len() > input_count {
+    let max_witnesses = input_count.saturating_add(output_count);
+    if candidate_witnesses.is_empty() || candidate_witnesses.len() > max_witnesses {
         return Err(format!(
-            "Invalid TxSignatures witness count: expected 1..={input_count}, got {}",
+            "Invalid TxSignatures witness count: expected 1..={max_witnesses}, got {}",
             candidate_witnesses.len()
         ));
     }
@@ -214,7 +219,12 @@ pub(crate) fn validate_post_broadcast_funding_witnesses(
             &inferred
         }
     };
-    if !funding_tx_witnesses_complete_for_lock_groups(input_count, candidate_witnesses, req) {
+    if !funding_tx_witnesses_complete_for_lock_groups(
+        input_count,
+        output_count,
+        candidate_witnesses,
+        req,
+    ) {
         return Err("Post-broadcast TxSignatures missing required lock-group witness".to_string());
     }
     Ok(())

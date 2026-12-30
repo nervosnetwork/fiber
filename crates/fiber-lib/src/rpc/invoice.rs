@@ -523,9 +523,16 @@ where
                     let terms_opt = match &self.fiber_actor {
                         Some(fiber_actor) => {
                             let requested_udt = invoice_udt.clone();
+                            let amount = params.amount;
+                            let allow_mpp = params.allow_mpp == Some(true);
                             let message = |rpc_reply| {
                                 FiberActorMessage::new_command(
-                                    FiberActorCommand::GetJitInvoiceTerms(requested_udt, rpc_reply),
+                                    FiberActorCommand::GetJitInvoiceTerms(
+                                        requested_udt,
+                                        amount,
+                                        allow_mpp,
+                                        rpc_reply,
+                                    ),
                                 )
                             };
                             handle_actor_call!(fiber_actor, message, params)?
@@ -539,6 +546,16 @@ where
                                     "JIT channel invoices do not support multi-part payments",
                                 );
                             }
+                            if !self
+                                .node_features
+                                .as_ref()
+                                .is_some_and(|features| features.supports_trampoline_routing())
+                            {
+                                return error("Node does not support trampoline routing, please enable trampoline routing feature");
+                            }
+                            invoice_builder = invoice_builder
+                                .trampoline_route_hint(lsp_pubkey)
+                                .allow_trampoline_routing(true);
                         } else {
                             if !self
                                 .node_features
@@ -559,7 +576,11 @@ where
                                         }
                                         let min_required = terms.min_amount.max(
                                             u128::from(terms.local_ckb_reserve)
-                                                .saturating_add(terms.open_fee)
+                                                .saturating_add(if terms.receiver_pays_open_fee {
+                                                    terms.open_fee
+                                                } else {
+                                                    0
+                                                })
                                                 .saturating_add(1),
                                         );
                                         if params.amount < min_required {

@@ -1254,9 +1254,21 @@ impl JitChannelConfig {
         if self.lsp_pubkey.is_none() {
             return false;
         }
+        if self.receiver_max_amount(asset).is_some() {
+            return true;
+        }
         match asset {
-            Some(script) => self.udts.contains_key(script),
-            None => self.max_amount.is_some() || !self.has_udt_config(),
+            Some(script) => {
+                // Dual-role LSP+receiver nodes may configure LSP-only UDT policies
+                // with `max_amount: None`; explicit `max_amount: Some(0)` disables
+                // receiving for that asset.
+                !self.service_enabled
+                    && self
+                        .udts
+                        .get(script)
+                        .is_some_and(|policy| policy.max_amount.is_none())
+            }
+            None => !self.service_enabled && self.max_amount.is_none() && !self.has_udt_config(),
         }
     }
 }
