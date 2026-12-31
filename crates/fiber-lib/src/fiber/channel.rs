@@ -2268,25 +2268,14 @@ where
         state: &mut ChannelActorState,
         command: &AddTlcCommand,
     ) -> Result<u64, ProcessingChannelError> {
-        // Check both fresh and replayed Adds before WaitingTlcAck can queue them.
-        // Ordinary trampoline forwards have no previous_tlc: their upstream is
-        // recorded in the payment session. Local payments have no such context.
-        if state.ephemeral_config.is_internal_channel
-            && (command.previous_tlc.is_some()
-                || (command.upstream_tlc_key.is_none()
-                    && command.attempt_id.is_some()
-                    && self
-                        .store
-                        .get_ordinary_trampoline_context(command.payment_hash)
-                        .is_some()))
-        {
-            return Err(ProcessingChannelError::InvalidParameter(
-                "refusing to relay a TLC into a hosted tenant channel".to_string(),
-            ));
-        }
-        state.check_for_tlc_update(TlcUpdateAction::AddTlcCommand {
+        let readiness = state.check_for_tlc_update(TlcUpdateAction::AddTlcCommand {
             amount: command.amount,
-        })?;
+        });
+        // WaitingTlcAck queues the Add without reaching the admission checks below.
+        if matches!(readiness, Err(ProcessingChannelError::WaitingTlcAck)) {
+            self.check_hosted_channel_relay(command, state)?;
+        }
+        readiness?;
         state.check_tlc_expiry(command.expiry)?;
         state.check_tlc_forward_amount(
             command.amount,
@@ -2295,6 +2284,7 @@ where
         let tlc = state.create_outbounding_tlc(command);
         state.check_insert_tlc(&tlc)?;
         self.check_add_tlc_consistent(command, state)?;
+        self.check_hosted_channel_relay(command, state)?;
 
         let tlc_id = tlc.tlc_id;
         state.tlc_state.add_offered_tlc(tlc);
@@ -4867,6 +4857,32 @@ where
         self.check_normal_forward_tlc_consistent(command, current_state)?;
         self.check_hosted_tenant_tlc_consistent(command, current_state)?;
         self.check_ordinary_trampoline_tlc_consistent(command, current_state)
+    }
+
+    fn check_hosted_channel_relay(
+        &self,
+        command: &AddTlcCommand,
+        state: &ChannelActorState,
+    ) -> ProcessingChannelResult {
+        if !state.ephemeral_config.is_internal_channel {
+            return Ok(());
+        }
+
+        // Ordinary trampoline forwards have no previous_tlc: their upstream is
+        // recorded in the payment session. Local payments have no such context.
+        if command.previous_tlc.is_some()
+            || (command.upstream_tlc_key.is_none()
+                && command.attempt_id.is_some()
+                && self
+                    .store
+                    .get_ordinary_trampoline_context(command.payment_hash)
+                    .is_some())
+        {
+            return Err(ProcessingChannelError::InvalidParameter(
+                "refusing to relay a TLC into a hosted tenant channel".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     fn check_normal_forward_tlc_consistent(
