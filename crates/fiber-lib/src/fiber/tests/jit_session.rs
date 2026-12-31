@@ -1575,7 +1575,7 @@ fn store_jit_offline_prefixes_roundtrip_and_validate_with_udt_script() {
         PersistedJitAssetRegistration, PersistedJitOfflineHold, PersistedJitPeerRegistrations,
     };
 
-    let (store, tmp_dir) = crate::tests::test_utils::generate_store();
+    let (store, _tmp_dir) = crate::tests::test_utils::generate_store();
     let peer = gen_rand_fiber_public_key();
     let udt_script = Script::new_builder().args([0xABu8; 32]).build();
     let record = PersistedJitPeerRegistrations {
@@ -1617,11 +1617,16 @@ fn store_jit_offline_prefixes_roundtrip_and_validate_with_udt_script() {
     assert_eq!(store.iter_jit_registrations(), vec![record.clone()]);
     assert_eq!(store.get_jit_offline_hold(&hash), Some(hold.clone()));
     assert_eq!(store.iter_jit_offline_holds(), vec![hold.clone()]);
-    drop(store);
-    assert!(crate::store::store_impl::check_validate(tmp_dir.as_ref()).is_ok());
-    let store = crate::store::store_impl::open_store(tmp_dir.as_ref()).expect("reopen store");
-    assert_eq!(store.get_jit_registration(&peer), Some(record));
-    assert_eq!(store.get_jit_offline_hold(&hash), Some(hold));
+    #[cfg(not(target_arch = "wasm32"))]
+    let store = {
+        drop(store);
+        assert!(crate::store::store_impl::check_validate(_tmp_dir.as_ref()).is_ok());
+        let reopened =
+            crate::store::store_impl::open_store(_tmp_dir.as_ref()).expect("reopen store");
+        assert_eq!(reopened.get_jit_registration(&peer), Some(record));
+        assert_eq!(reopened.get_jit_offline_hold(&hash), Some(hold));
+        reopened
+    };
     store.delete_jit_registration(&peer);
     store.delete_jit_offline_hold(&hash);
     assert!(store.get_jit_registration(&peer).is_none());
