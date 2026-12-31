@@ -147,7 +147,7 @@ For example, if nodeA funds 500 CKB and the public node contributes 250 CKB:
 
    **Mainnet**
 
-   Transfer CKB to both nodeA's and nodeB's addresses. Each node needs enough CKB to open a channel. The funding amount is 500 CKB, but additional CKB is required for the change cell (a standard secp256k1-blake160 cell occupies a minimum of 61 CKB) and the on-chain funding transaction fee. We recommend transferring at least 561 CKB per node (499 + 61 + 1 fee).
+   Transfer CKB to both nodeA's and nodeB's addresses. Each node needs enough CKB to open a channel. The funding amount is 500 CKB, but additional CKB is required for the change cell (a standard secp256k1-blake160 cell occupies a minimum of 61 CKB) and the on-chain funding transaction fee. We recommend transferring at least 562 CKB per node (500 + 61 + 1 fee).
 
    **Testnet**
 
@@ -420,15 +420,15 @@ This means the channel balances have changed as follows before and after the pay
 
 - Before payments
 
-  nodeA (40000000000) ⟺ node1 (15100000000)
+  nodeA (40000000000) ⟺ node1 (15000000000)
 
-  nodeB (40000000000) ⟺ node2 (15100000000)
+  nodeB (40000000000) ⟺ node2 (15000000000)
 
 - After payments
 
-  nodeA (39699399700) ⟺ node1 (15400600300)
+  nodeA (39699399700) ⟺ node1 (15300600300)
 
-  nodeB (40300000000) ⟺ node2 (14800000000)
+  nodeB (40300000000) ⟺ node2 (14700000000)
 
 Funds changes:
 
