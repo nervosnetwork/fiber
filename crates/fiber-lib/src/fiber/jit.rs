@@ -5,7 +5,8 @@ use ckb_types::packed::Script;
 use ckb_types::prelude::Entity;
 
 use fiber_types::{
-    Hash256, PersistedJit, PersistedJitCarveOut, PersistedJitOpen, PersistedJitQueue,
+    Hash256, PersistedJit, PersistedJitAssetRegistration, PersistedJitCarveOut,
+    PersistedJitOfflineHold, PersistedJitOpen, PersistedJitPeerRegistrations, PersistedJitQueue,
     PersistedJitReservation, PersistedJitSponsoredOpen, Pubkey,
 };
 
@@ -20,7 +21,21 @@ const ASSUMED_BLOCK_INTERVAL_MS: u64 = 30_000;
 /// Time to negotiate, build, and broadcast a JIT funding transaction before confirmations start.
 const FUNDING_SETUP_SLACK_MS: u64 = 3 * 60 * 1000;
 /// Time after the funding transaction is confirmed for the payment to be forwarded and settled.
-const POST_READY_SLACK_MS: u64 = 2 * 60 * 1000;
+pub(crate) const POST_READY_SLACK_MS: u64 = 2 * 60 * 1000;
+/// Safety margin retained between offline hold expiry and downstream TLC expiry budget.
+pub(crate) const JIT_OFFLINE_HOLD_SAFETY_MARGIN_MS: u64 = 30_000;
+/// Maximum persisted JIT peer registration records retained in memory/store.
+pub(crate) const MAX_PERSISTED_JIT_REGISTRATIONS: usize = 4_096;
+/// Maximum persisted JIT registrations retained per non-unknown IP bucket.
+pub(crate) const MAX_PERSISTED_JIT_REGISTRATIONS_PER_IP: usize = 32;
+/// Maximum persisted JIT registrations shared by peers without a known IP.
+pub(crate) const MAX_PERSISTED_JIT_REGISTRATIONS_UNKNOWN_IP: usize = 8;
+/// Maximum offline-held trampoline payments waiting on one peer.
+pub(crate) const MAX_JIT_OFFLINE_HOLDS_PER_PEER: usize = 8;
+/// Maximum offline-held trampoline payments attributed to one upstream peer.
+pub(crate) const MAX_JIT_OFFLINE_HOLDS_PER_UPSTREAM: usize = 32;
+/// Maximum offline-held trampoline payments waiting across all peers.
+pub(crate) const MAX_JIT_OFFLINE_HOLDS_TOTAL: usize = 256;
 /// Maximum number of peers tracked in the JIT open-failure cooldown map.
 const MAX_TRACKED_COOLDOWN_PEERS: usize = 4_096;
 /// Maximum exponential backoff cooldown after repeated JIT open failures, in milliseconds.
@@ -42,6 +57,9 @@ const MAX_UNKNOWN_IP_INFLIGHT_OPENS: usize = 2;
 pub(crate) enum IpBucket {
     V4(Ipv4Addr),
     V6Prefix([u8; 6]),
+    /// Loaded from disk on startup before the peer reconnects with a live IP address.
+    /// Isolated from `Unknown` so Tor/unknown-IP peers cannot evict restored real-IP entries.
+    Restored,
     Unknown,
 }
 
@@ -64,7 +82,7 @@ impl IpBucket {
     }
 
     pub(crate) fn supports_cross_peer_cooldown(self) -> bool {
-        !matches!(self, Self::Unknown)
+        !matches!(self, Self::Unknown | Self::Restored)
     }
 }
 
@@ -172,6 +190,42 @@ impl From<JitChannelRegister> for JitRegistration {
     }
 }
 
+impl From<&JitRegistration> for PersistedJitAssetRegistration {
+    fn from(reg: &JitRegistration) -> Self {
+        Self {
+            funding_udt_type_script: reg.funding_udt_type_script.clone(),
+            max_amount: reg.max_amount,
+            open_fee: reg.open_fee,
+            min_amount: reg.min_amount,
+            self_funded_reserve: reg.self_funded_reserve,
+            receiver_pays_open_fee: reg.receiver_pays_open_fee,
+            expires_at_ms: 0,
+        }
+    }
+}
+
+impl From<PersistedJitAssetRegistration> for JitRegistration {
+    fn from(reg: PersistedJitAssetRegistration) -> Self {
+        Self {
+            funding_udt_type_script: reg.funding_udt_type_script,
+            max_amount: reg.max_amount,
+            open_fee: reg.open_fee,
+            min_amount: reg.min_amount,
+            self_funded_reserve: reg.self_funded_reserve,
+            receiver_pays_open_fee: reg.receiver_pays_open_fee,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PersistedJitPeerEntry {
+    assets: HashMap<JitAsset, (JitRegistration, u64)>,
+    registered_at_ms: u64,
+    expires_at_ms: u64,
+    ip_bucket: IpBucket,
+    has_channel_history: bool,
+}
+
 /// Active pre-broadcast JIT reserve-carve-out open tracked on the LSP.
 #[derive(Debug, Clone)]
 struct PreBroadcastJitOpen {
@@ -218,6 +272,10 @@ pub(crate) struct JitSession {
     carve_outs: HashMap<Hash256, PersistedJitCarveOut>,
     open_failure_cooldowns: HashMap<Pubkey, (u32, u64)>,
     ip_open_failure_cooldowns: HashMap<IpBucket, (u32, u64)>,
+    persisted_registrations: HashMap<Pubkey, PersistedJitPeerEntry>,
+    offline_holds: HashMap<Hash256, PersistedJitOfflineHold>,
+    waking_offline_holds: HashSet<Hash256>,
+    offline_hold_upstreams: HashMap<Hash256, Vec<Pubkey>>,
 }
 
 impl JitSession {
@@ -247,6 +305,10 @@ impl JitSession {
             carve_outs: HashMap::new(),
             open_failure_cooldowns: HashMap::new(),
             ip_open_failure_cooldowns: HashMap::new(),
+            persisted_registrations: HashMap::new(),
+            offline_holds: HashMap::new(),
+            waking_offline_holds: HashSet::new(),
+            offline_hold_upstreams: HashMap::new(),
         }
     }
 
@@ -475,10 +537,376 @@ impl JitSession {
         self.registrations.get(peer).and_then(|map| map.get(asset))
     }
 
-    pub(crate) fn allows_zero_open_fee(&self, next: &Pubkey) -> bool {
+    pub(crate) fn upsert_persisted_registration(
+        &mut self,
+        peer: Pubkey,
+        register: JitRegistration,
+        ip_bucket: IpBucket,
+        has_channel_history: bool,
+        now_ms: u64,
+    ) -> (Option<PersistedJitPeerRegistrations>, Vec<Pubkey>) {
+        let mut evicted = Vec::new();
+        let expired: Vec<Pubkey> = self
+            .persisted_registrations
+            .iter()
+            .filter_map(|(k, entry)| (entry.expires_at_ms <= now_ms).then_some(*k))
+            .collect();
+        for key in expired {
+            if !self.has_offline_hold_for_peer(&key) {
+                self.persisted_registrations.remove(&key);
+                evicted.push(key);
+            }
+        }
+        let is_new_peer = !self.persisted_registrations.contains_key(&peer);
+        let bucket_changed = self
+            .persisted_registrations
+            .get(&peer)
+            .is_none_or(|entry| entry.ip_bucket != ip_bucket);
+        if bucket_changed && ip_bucket != IpBucket::Restored {
+            let per_ip_cap = if ip_bucket == IpBucket::Unknown {
+                MAX_PERSISTED_JIT_REGISTRATIONS_UNKNOWN_IP
+            } else {
+                MAX_PERSISTED_JIT_REGISTRATIONS_PER_IP
+            };
+            let bucket_count = self
+                .persisted_registrations
+                .iter()
+                .filter(|(k, entry)| *k != &peer && entry.ip_bucket == ip_bucket)
+                .count();
+            if bucket_count >= per_ip_cap {
+                let victim = self
+                    .persisted_registrations
+                    .iter()
+                    .filter(|(k, entry)| {
+                        *k != &peer
+                            && entry.ip_bucket == ip_bucket
+                            && !self.has_offline_hold_for_peer(k)
+                    })
+                    .min_by_key(|(_, entry)| (entry.has_channel_history, entry.expires_at_ms))
+                    .map(|(k, _)| *k);
+                let Some(victim) = victim else {
+                    return (None, evicted);
+                };
+                self.persisted_registrations.remove(&victim);
+                evicted.push(victim);
+            }
+        }
+        if is_new_peer && self.persisted_registrations.len() >= MAX_PERSISTED_JIT_REGISTRATIONS {
+            let victim = self
+                .persisted_registrations
+                .iter()
+                .filter(|(k, entry)| {
+                    !self.has_offline_hold_for_peer(k)
+                        && (has_channel_history || !entry.has_channel_history)
+                })
+                .min_by_key(|(_, entry)| (entry.has_channel_history, entry.expires_at_ms))
+                .map(|(k, _)| *k);
+            let Some(victim) = victim else {
+                return (None, evicted);
+            };
+            self.persisted_registrations.remove(&victim);
+            evicted.push(victim);
+        }
+        let asset_expires_at_ms = now_ms.saturating_add(self.config.registration_ttl_ms());
+        let entry =
+            self.persisted_registrations
+                .entry(peer)
+                .or_insert_with(|| PersistedJitPeerEntry {
+                    assets: HashMap::new(),
+                    registered_at_ms: now_ms,
+                    expires_at_ms: asset_expires_at_ms,
+                    ip_bucket,
+                    has_channel_history,
+                });
+        entry.ip_bucket = ip_bucket;
+        entry.has_channel_history |= has_channel_history;
+        entry.assets.retain(|_, (_, exp)| *exp > now_ms);
+        entry.assets.insert(
+            register.funding_udt_type_script.clone(),
+            (register, asset_expires_at_ms),
+        );
+        entry.expires_at_ms = entry
+            .assets
+            .values()
+            .map(|(_, exp)| *exp)
+            .max()
+            .unwrap_or(0);
+        let mut assets: Vec<_> = entry
+            .assets
+            .values()
+            .map(|(reg, exp)| {
+                let mut persisted = PersistedJitAssetRegistration::from(reg);
+                persisted.expires_at_ms = *exp;
+                persisted
+            })
+            .collect();
+        assets.sort_by(
+            |a, b| match (&a.funding_udt_type_script, &b.funding_udt_type_script) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (Some(sa), Some(sb)) => sa.as_slice().cmp(sb.as_slice()),
+            },
+        );
+        let record = PersistedJitPeerRegistrations {
+            peer,
+            assets,
+            registered_at_ms: entry.registered_at_ms,
+            expires_at_ms: entry.expires_at_ms,
+        };
+        (Some(record), evicted)
+    }
+
+    pub(crate) fn restore_persisted_registration(
+        &mut self,
+        record: PersistedJitPeerRegistrations,
+        has_channel_history: bool,
+        now_ms: u64,
+    ) -> bool {
+        let mut assets = HashMap::new();
+        for asset in record.assets {
+            let asset_exp = if asset.expires_at_ms > 0 {
+                asset.expires_at_ms
+            } else {
+                record.expires_at_ms
+            };
+            if asset_exp > now_ms {
+                let reg = JitRegistration::from(asset);
+                assets.insert(reg.funding_udt_type_script.clone(), (reg, asset_exp));
+            }
+        }
+        if assets.is_empty() {
+            return false;
+        }
+        let max_exp = assets.values().map(|(_, exp)| *exp).max().unwrap_or(0);
+        self.persisted_registrations.insert(
+            record.peer,
+            PersistedJitPeerEntry {
+                assets,
+                registered_at_ms: record.registered_at_ms,
+                expires_at_ms: max_exp,
+                ip_bucket: IpBucket::Restored,
+                has_channel_history,
+            },
+        );
+        true
+    }
+
+    pub(crate) fn remove_persisted_registration(&mut self, peer: &Pubkey) -> bool {
+        self.persisted_registrations.remove(peer).is_some()
+    }
+
+    pub(crate) fn persisted_registration(
+        &self,
+        peer: &Pubkey,
+        asset: &JitAsset,
+        now_ms: u64,
+    ) -> Option<&JitRegistration> {
+        self.persisted_registrations
+            .get(peer)
+            .and_then(|entry| entry.assets.get(asset))
+            .filter(|(_, exp)| *exp > now_ms)
+            .map(|(reg, _)| reg)
+    }
+
+    pub(crate) fn effective_registration(
+        &self,
+        peer: &Pubkey,
+        asset: &JitAsset,
+        now_ms: u64,
+    ) -> Option<&JitRegistration> {
+        self.registration(peer, asset).or_else(|| {
+            self.config
+                .offline_hold_enabled()
+                .then(|| self.persisted_registration(peer, asset, now_ms))
+                .flatten()
+        })
+    }
+
+    pub(crate) fn serves_persisted_asset(
+        &self,
+        peer: &Pubkey,
+        asset: &JitAsset,
+        now_ms: u64,
+    ) -> bool {
+        self.persisted_registration(peer, asset, now_ms).is_some()
+    }
+
+    pub(crate) fn effective_peer_receiver_pays_open_fee(&self, peer: &Pubkey, now_ms: u64) -> bool {
+        self.config.service_enabled
+            && self.config.self_funded_reserve
+            && self
+                .effective_registration(peer, &None, now_ms)
+                .is_some_and(|reg| reg.receiver_pays_open_fee)
+    }
+
+    pub(crate) fn effective_peer_requests_self_funded_reserve(
+        &self,
+        peer: &Pubkey,
+        now_ms: u64,
+    ) -> bool {
+        self.config.self_funded_reserve
+            && self
+                .effective_registration(peer, &None, now_ms)
+                .is_some_and(|reg| reg.self_funded_reserve)
+    }
+
+    pub(crate) fn effective_allows_zero_open_fee(&self, peer: &Pubkey, now_ms: u64) -> bool {
         self.config.service_enabled
             && self.config.open_fee == Some(0)
-            && self.serves_asset(next, &None)
+            && self.effective_registration(peer, &None, now_ms).is_some()
+    }
+
+    pub(crate) fn effective_amount_exceeds_registration(
+        &self,
+        peer: &Pubkey,
+        asset: &JitAsset,
+        amount: u128,
+        now_ms: u64,
+    ) -> bool {
+        self.effective_registration(peer, asset, now_ms)
+            .is_some_and(|register| amount > register.max_amount)
+    }
+
+    pub(crate) fn effective_inbound_cushion_within_registration(
+        &self,
+        peer: &Pubkey,
+        payment: u128,
+        now_ms: u64,
+    ) -> u128 {
+        let Some(register) = self.effective_registration(peer, &None, now_ms) else {
+            return 0;
+        };
+        self.config
+            .inbound_cushion
+            .min(register.max_amount.saturating_sub(payment))
+    }
+
+    pub(crate) fn hold_offline_payment(
+        &mut self,
+        hold: PersistedJitOfflineHold,
+        upstream_peers: Vec<Pubkey>,
+    ) -> Result<bool, &'static str> {
+        if self.offline_holds.contains_key(&hold.payment_hash) {
+            return Ok(false);
+        }
+        let peer_count = self
+            .offline_holds
+            .values()
+            .filter(|entry| entry.peer == hold.peer)
+            .count();
+        if peer_count >= MAX_JIT_OFFLINE_HOLDS_PER_PEER {
+            return Err("offline JIT hold limit reached for peer");
+        }
+        for up in &upstream_peers {
+            let up_count = self
+                .offline_hold_upstreams
+                .values()
+                .filter(|peers| peers.contains(up))
+                .count();
+            if up_count >= MAX_JIT_OFFLINE_HOLDS_PER_UPSTREAM {
+                return Err("offline JIT hold limit reached for upstream peer");
+            }
+        }
+        if self.offline_holds.len() >= MAX_JIT_OFFLINE_HOLDS_TOTAL {
+            return Err("offline JIT hold limit reached");
+        }
+        self.routing_peer.insert(hold.payment_hash, hold.peer);
+        self.offline_hold_upstreams
+            .insert(hold.payment_hash, upstream_peers);
+        self.offline_holds.insert(hold.payment_hash, hold);
+        Ok(true)
+    }
+
+    pub(crate) fn restore_offline_hold(
+        &mut self,
+        hold: PersistedJitOfflineHold,
+        upstream_peers: Vec<Pubkey>,
+    ) {
+        self.routing_peer.insert(hold.payment_hash, hold.peer);
+        self.offline_hold_upstreams
+            .insert(hold.payment_hash, upstream_peers);
+        self.offline_holds.insert(hold.payment_hash, hold);
+    }
+
+    pub(crate) fn offline_hold(&self, payment_hash: &Hash256) -> Option<&PersistedJitOfflineHold> {
+        self.offline_holds.get(payment_hash)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_held_offline(&self, payment_hash: Hash256) -> bool {
+        self.offline_holds.contains_key(&payment_hash)
+    }
+
+    pub(crate) fn is_parked_offline(&self, payment_hash: Hash256) -> bool {
+        self.offline_holds.contains_key(&payment_hash)
+            && !self.waking_offline_holds.contains(&payment_hash)
+    }
+
+    pub(crate) fn mark_offline_hold_waking(&mut self, payment_hash: Hash256) {
+        if self.offline_holds.contains_key(&payment_hash) {
+            self.waking_offline_holds.insert(payment_hash);
+        }
+    }
+
+    pub(crate) fn clear_offline_hold_waking(&mut self, payment_hash: &Hash256) {
+        self.waking_offline_holds.remove(payment_hash);
+    }
+
+    pub(crate) fn clear_offline_hold_waking_for_peer(&mut self, peer: &Pubkey) {
+        let to_clear: Vec<Hash256> = self
+            .waking_offline_holds
+            .iter()
+            .copied()
+            .filter(|hash| {
+                self.offline_holds
+                    .get(hash)
+                    .is_some_and(|h| h.peer == *peer)
+            })
+            .collect();
+        for hash in to_clear {
+            self.waking_offline_holds.remove(&hash);
+        }
+    }
+
+    pub(crate) fn is_offline_hold_waking(&self, payment_hash: &Hash256) -> bool {
+        self.waking_offline_holds.contains(payment_hash)
+    }
+
+    pub(crate) fn has_offline_hold_for_peer(&self, peer: &Pubkey) -> bool {
+        self.offline_holds.values().any(|entry| entry.peer == *peer)
+    }
+
+    pub(crate) fn remove_offline_hold(
+        &mut self,
+        payment_hash: &Hash256,
+    ) -> Option<PersistedJitOfflineHold> {
+        self.waking_offline_holds.remove(payment_hash);
+        self.offline_hold_upstreams.remove(payment_hash);
+        let removed = self.offline_holds.remove(payment_hash);
+        if removed.is_some()
+            && !self.tracks_payment(*payment_hash)
+            && !self.waiting_existing.contains(payment_hash)
+            && !self.direct_route_retried.contains(payment_hash)
+        {
+            self.routing_peer.remove(payment_hash);
+        }
+        removed
+    }
+
+    pub(crate) fn offline_holds_for_peer(&self, peer: &Pubkey) -> Vec<PersistedJitOfflineHold> {
+        let mut holds: Vec<_> = self
+            .offline_holds
+            .values()
+            .filter(|entry| entry.peer == *peer)
+            .cloned()
+            .collect();
+        holds.sort_by(|a, b| {
+            a.held_at_ms
+                .cmp(&b.held_at_ms)
+                .then_with(|| a.payment_hash.as_ref().cmp(b.payment_hash.as_ref()))
+        });
+        holds
     }
 
     pub(crate) fn amount_exceeds_registration(
@@ -614,7 +1042,7 @@ impl JitSession {
     pub(crate) fn effective_ip_open_limit(&self, bucket: IpBucket) -> usize {
         let configured = DEFAULT_JIT_MAX_INFLIGHT_OPENS_PER_IP;
         match bucket {
-            IpBucket::Unknown => configured.min(MAX_UNKNOWN_IP_INFLIGHT_OPENS),
+            IpBucket::Unknown | IpBucket::Restored => configured.min(MAX_UNKNOWN_IP_INFLIGHT_OPENS),
             IpBucket::V4(_) | IpBucket::V6Prefix(_) => configured,
         }
     }
@@ -1162,7 +1590,7 @@ impl JitSession {
         self.routing_peer.get(&payment_hash).copied()
     }
 
-    pub(crate) fn tracks_payment(&self, payment_hash: Hash256) -> bool {
+    pub(crate) fn tracks_open_or_reservation(&self, payment_hash: Hash256) -> bool {
         self.is_waiting(payment_hash)
             || self
                 .reserved
@@ -1170,8 +1598,16 @@ impl JitSession {
                 .any(|(_, owner)| *owner == payment_hash)
     }
 
+    pub(crate) fn tracks_payment(&self, payment_hash: Hash256) -> bool {
+        self.tracks_open_or_reservation(payment_hash)
+            || self.offline_holds.contains_key(&payment_hash)
+    }
+
     #[cfg(test)]
     pub(crate) fn detach(&mut self, payment_hash: Hash256) -> (Option<Pubkey>, Vec<Hash256>) {
+        self.waking_offline_holds.remove(&payment_hash);
+        self.offline_hold_upstreams.remove(&payment_hash);
+        self.offline_holds.remove(&payment_hash);
         let Some(peer) = self.routing_peer.remove(&payment_hash) else {
             return (None, Vec::new());
         };
@@ -1193,6 +1629,9 @@ impl JitSession {
         &mut self,
         payment_hash: Hash256,
     ) -> (Option<Pubkey>, IpBucket, Vec<Hash256>) {
+        self.waking_offline_holds.remove(&payment_hash);
+        self.offline_hold_upstreams.remove(&payment_hash);
+        self.offline_holds.remove(&payment_hash);
         let Some(peer) = self.routing_peer.remove(&payment_hash) else {
             return (None, IpBucket::Unknown, Vec::new());
         };

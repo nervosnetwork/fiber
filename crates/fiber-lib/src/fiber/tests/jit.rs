@@ -5296,6 +5296,8 @@ fn test_jit_hosted_tenant_config_clears_jit_fields() {
             sponsor_max_total_ckb: Some(5_000),
             open_failure_cooldown_seconds: Some(10),
             self_funded_reserve: Some(true),
+            offline_hold_seconds: Some(60),
+            registration_ttl_seconds: Some(3600),
             udts: vec![jit_udt_cfg(
                 "JIT UDT A",
                 Some(10),
@@ -6777,5 +6779,585 @@ async fn test_jit_ready_channel_omits_open_fee_on_subsequent_invoice() {
         second_invoice.jit_open_fee(),
         None,
         "ready channel with sufficient inbound must omit JitOpenFee"
+    );
+}
+
+#[test]
+fn test_jit_offline_hold_config_validation() {
+    use crate::fiber::config::{
+        DEFAULT_JIT_OFFLINE_HOLD_SECONDS, DEFAULT_JIT_REGISTRATION_TTL_SECONDS,
+        MAX_JIT_OFFLINE_HOLD_SECONDS, MAX_JIT_REGISTRATION_TTL_SECONDS,
+    };
+
+    let defaults = FiberConfig::default();
+    assert_eq!(
+        defaults.jit_offline_hold_seconds(),
+        DEFAULT_JIT_OFFLINE_HOLD_SECONDS
+    );
+    assert_eq!(
+        defaults.jit_registration_ttl_seconds(),
+        DEFAULT_JIT_REGISTRATION_TTL_SECONDS
+    );
+    assert!(defaults.validate().is_ok());
+
+    let no_service = FiberConfig {
+        jit: crate::fiber::config::JitConfig {
+            offline_hold_seconds: Some(30),
+            ..Default::default()
+        },
+        ..FiberConfig::default()
+    };
+    assert!(no_service
+        .validate()
+        .unwrap_err()
+        .contains("service_enabled"));
+
+    let hold_too_long = FiberConfig {
+        jit: crate::fiber::config::JitConfig {
+            service_enabled: Some(true),
+            offline_hold_seconds: Some(MAX_JIT_OFFLINE_HOLD_SECONDS + 1),
+            ..Default::default()
+        },
+        ..FiberConfig::default()
+    };
+    assert!(hold_too_long
+        .validate()
+        .unwrap_err()
+        .contains("offline_hold_seconds"));
+
+    let zero_ttl = FiberConfig {
+        jit: crate::fiber::config::JitConfig {
+            service_enabled: Some(true),
+            registration_ttl_seconds: Some(0),
+            ..Default::default()
+        },
+        ..FiberConfig::default()
+    };
+    assert!(zero_ttl
+        .validate()
+        .unwrap_err()
+        .contains("registration_ttl_seconds"));
+
+    let ttl_too_long = FiberConfig {
+        jit: crate::fiber::config::JitConfig {
+            service_enabled: Some(true),
+            registration_ttl_seconds: Some(MAX_JIT_REGISTRATION_TTL_SECONDS + 1),
+            ..Default::default()
+        },
+        ..FiberConfig::default()
+    };
+    assert!(ttl_too_long
+        .validate()
+        .unwrap_err()
+        .contains("registration_ttl_seconds"));
+
+    let valid = FiberConfig {
+        jit: crate::fiber::config::JitConfig {
+            service_enabled: Some(true),
+            offline_hold_seconds: Some(60),
+            registration_ttl_seconds: Some(3600),
+            ..Default::default()
+        },
+        ..FiberConfig::default()
+    };
+    assert!(valid.validate().is_ok());
+}
+
+async fn setup_offline_hold_lsp_and_payer(
+    name: &'static str,
+    offline_hold_seconds: u64,
+    open_fee: u128,
+    min_amount: u128,
+    self_funded_reserve: bool,
+) -> (NetworkNode, NetworkNode) {
+    let mut lsp = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some(format!("{name}-lsp")))
+            .fiber_config_updater(move |config| {
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.open_fee = Some(open_fee);
+                config.jit.min_amount = Some(min_amount);
+                config.jit.inbound_cushion = Some(10_000_000_000);
+                config.jit.self_funded_reserve = Some(self_funded_reserve);
+                config.jit.offline_hold_seconds = Some(offline_hold_seconds);
+                config.jit.registration_ttl_seconds = Some(3600);
+            })
+            .build(),
+    )
+    .await;
+    let mut payer = NetworkNode::new_with_node_name(&format!("{name}-payer")).await;
+    payer.connect_to(&mut lsp).await;
+    establish_channel_between_nodes(
+        &mut payer,
+        &mut lsp,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: HUGE_CKB_AMOUNT,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+    wait_for_network_graph_update(&payer, 1).await;
+    wait_until_node_supports_trampoline_routing(&payer, &lsp).await;
+    (lsp, payer)
+}
+
+async fn disconnect_peer_and_wait(lsp: &mut NetworkNode, peer: crate::fiber::types::Pubkey) {
+    lsp.network_actor
+        .send_message(NetworkActorMessage::new_command(
+            PublicNetworkCommand::DisconnectPeer(peer, PeerDisconnectReason::Requested, None),
+        ))
+        .expect("lsp alive");
+    lsp.expect_debug_event("JitChannelUnregistered").await;
+}
+
+#[tokio::test]
+async fn test_jit_offline_hold_opens_channel_on_reconnect() {
+    init_tracing();
+    let open_fee = 200_000_000u128;
+    let min_amount = 1_000_000_000u128;
+    let amount = 2_000_000_000u128;
+    let (mut lsp, payer) =
+        setup_offline_hold_lsp_and_payer("jit-offline-open", 30, open_fee, min_amount, false).await;
+    let mut receiver = start_jit_receiver(lsp.pubkey).await;
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    let invoice = new_receiver_jit_invoice(&receiver, amount).await;
+    assert!(lsp.store.get_jit_registration(&receiver.pubkey).is_some());
+
+    disconnect_peer_and_wait(&mut lsp, receiver.pubkey).await;
+
+    let paid = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_fee_amount: Some(open_fee + 50_000_000),
+            ..Default::default()
+        })
+        .await
+        .expect("send payment while receiver offline");
+    lsp.expect_debug_event("JitOfflinePaymentHeld").await;
+    assert!(lsp.store.get_jit_offline_hold(&paid.payment_hash).is_some());
+    assert!(channel_ids_with_peer(&receiver, lsp.pubkey).is_empty());
+
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    payer.wait_until_success(paid.payment_hash).await;
+    let channels = channel_ids_with_peer(&receiver, lsp.pubkey);
+    assert_eq!(channels.len(), 1);
+    assert_eq!(
+        wait_for_local_balance(&receiver, channels[0], amount).await,
+        amount
+    );
+    assert!(lsp.store.get_jit_offline_hold(&paid.payment_hash).is_none());
+}
+
+#[tokio::test]
+async fn test_jit_offline_hold_self_funded_zero_ckb_receiver_reconnects() {
+    init_tracing();
+    let open_fee = 1_000_000_000u128;
+    let min_amount = 12_000_000_000u128;
+    let amount = 15_000_000_000u128;
+    let (mut lsp, payer) =
+        setup_offline_hold_lsp_and_payer("jit-offline-sf", 30, open_fee, min_amount, true).await;
+    let (middleware, _fund_calls) = ZeroBalanceWalletMiddleware::new();
+    let lsp_pubkey_hex = hex::encode(lsp.pubkey.serialize());
+    let mut receiver = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-offline-sf-recv".to_string()))
+            .mock_chain_actor_middleware(Box::new(middleware))
+            .fiber_config_updater(move |config| {
+                config.jit.lsp_pubkey = Some(lsp_pubkey_hex);
+                config.jit.max_amount = Some(90_000_000_000);
+                config.jit.max_open_fee = Some(open_fee);
+            })
+            .build(),
+    )
+    .await;
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    let invoice = new_receiver_jit_invoice(&receiver, amount).await;
+    assert_eq!(invoice.jit_open_fee(), None);
+    disconnect_peer_and_wait(&mut lsp, receiver.pubkey).await;
+
+    let paid = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_fee_amount: Some(50_000_000),
+            ..Default::default()
+        })
+        .await
+        .expect("send self-funded payment while receiver offline");
+    lsp.expect_debug_event("JitOfflinePaymentHeld").await;
+    assert!(lsp.store.get_jit_offline_hold(&paid.payment_hash).is_some());
+
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    payer.wait_until_success(paid.payment_hash).await;
+    assert_eq!(channel_ids_with_peer(&receiver, lsp.pubkey).len(), 1);
+    assert!(lsp.store.get_jit_offline_hold(&paid.payment_hash).is_none());
+}
+
+#[tokio::test]
+async fn test_jit_offline_hold_times_out_when_receiver_stays_offline() {
+    init_tracing();
+    let open_fee = 200_000_000u128;
+    let min_amount = 1_000_000_000u128;
+    let amount = 2_000_000_000u128;
+    let (mut lsp, payer) =
+        setup_offline_hold_lsp_and_payer("jit-offline-timeout", 2, open_fee, min_amount, false)
+            .await;
+    let mut receiver = start_jit_receiver(lsp.pubkey).await;
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    let invoice = new_receiver_jit_invoice(&receiver, amount).await;
+    disconnect_peer_and_wait(&mut lsp, receiver.pubkey).await;
+
+    let paid = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_fee_amount: Some(open_fee + 50_000_000),
+            ..Default::default()
+        })
+        .await
+        .expect("send payment while receiver offline");
+    lsp.expect_debug_event("JitOfflinePaymentHeld").await;
+    lsp.expect_debug_event("JitOfflinePaymentTimedOut").await;
+    payer.wait_until_failed(paid.payment_hash).await;
+    assert!(lsp.store.get_jit_offline_hold(&paid.payment_hash).is_none());
+    assert!(channel_ids_with_peer(&receiver, lsp.pubkey).is_empty());
+}
+
+#[tokio::test]
+async fn test_jit_offline_hold_existing_private_channel_reconnects() {
+    init_tracing();
+    let open_fee = 200_000_000u128;
+    let min_amount = 1_000_000_000u128;
+    let amount = 2_000_000_000u128;
+    let (mut lsp, payer) =
+        setup_offline_hold_lsp_and_payer("jit-offline-existing", 30, open_fee, min_amount, false)
+            .await;
+    let mut receiver = start_jit_receiver(lsp.pubkey).await;
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    // First payment opens a private channel with cushion.
+    let first_invoice = new_receiver_jit_invoice(&receiver, amount).await;
+    let first_paid = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(first_invoice.to_string()),
+            max_fee_amount: Some(open_fee + 50_000_000),
+            ..Default::default()
+        })
+        .await
+        .expect("send first payment");
+    payer.wait_until_success(first_paid.payment_hash).await;
+    let channel_id = channel_ids_with_peer(&receiver, lsp.pubkey)[0];
+    wait_channel_ready(&receiver, channel_id).await;
+
+    // Second invoice uses the existing channel; stop receiver so PeerReconnectBackoff cannot
+    // race the payment before it enters offline hold.
+    let second_invoice = new_receiver_jit_invoice(&receiver, amount).await;
+    assert_eq!(second_invoice.jit_open_fee(), None);
+    receiver.stop().await;
+    lsp.expect_debug_event("JitChannelUnregistered").await;
+
+    let second_paid = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(second_invoice.to_string()),
+            max_fee_amount: Some(50_000_000),
+            ..Default::default()
+        })
+        .await
+        .expect("send second payment while receiver offline");
+    lsp.expect_debug_event("JitOfflinePaymentHeld").await;
+    let hold = lsp
+        .store
+        .get_jit_offline_hold(&second_paid.payment_hash)
+        .expect("hold persisted");
+    assert!(!hold.needs_jit_open);
+
+    receiver.start().await;
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+    payer.wait_until_success(second_paid.payment_hash).await;
+    assert_eq!(
+        channel_ids_with_peer(&receiver, lsp.pubkey),
+        vec![channel_id]
+    );
+    assert_eq!(
+        wait_for_local_balance(&receiver, channel_id, amount * 2).await,
+        amount * 2
+    );
+    assert!(lsp
+        .store
+        .get_jit_offline_hold(&second_paid.payment_hash)
+        .is_none());
+}
+
+#[tokio::test]
+async fn test_jit_persisted_registration_and_offline_hold_survive_lsp_restart() {
+    init_tracing();
+    let open_fee = 200_000_000u128;
+    let min_amount = 1_000_000_000u128;
+    let amount = 2_000_000_000u128;
+    let (mut lsp, mut payer) =
+        setup_offline_hold_lsp_and_payer("jit-offline-restart", 30, open_fee, min_amount, false)
+            .await;
+    let mut receiver = start_jit_receiver(lsp.pubkey).await;
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    let invoice = new_receiver_jit_invoice(&receiver, amount).await;
+    receiver.stop().await;
+    lsp.expect_debug_event("JitChannelUnregistered").await;
+
+    // Restart LSP before payment arrives: persisted registration must survive.
+    lsp.restart().await;
+    payer.connect_to(&mut lsp).await;
+    let payer_channel = channel_ids_with_peer(&payer, lsp.pubkey)[0];
+    wait_channel_ready(&payer, payer_channel).await;
+    wait_for_network_graph_update(&payer, 1).await;
+    wait_until_node_supports_trampoline_routing(&payer, &lsp).await;
+
+    let paid = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_fee_amount: Some(open_fee + 50_000_000),
+            ..Default::default()
+        })
+        .await
+        .expect("send payment while receiver offline after LSP restart");
+    lsp.expect_debug_event("JitOfflinePaymentHeld").await;
+    assert!(lsp.store.get_jit_offline_hold(&paid.payment_hash).is_some());
+
+    // Restart LSP again while payment is held: persisted offline hold must survive.
+    lsp.restart().await;
+    payer.connect_to(&mut lsp).await;
+    wait_channel_ready(&payer, payer_channel).await;
+    assert!(lsp.store.get_jit_offline_hold(&paid.payment_hash).is_some());
+
+    receiver.start().await;
+    lsp.connect_to(&mut receiver).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    payer.wait_until_success(paid.payment_hash).await;
+    let channels = channel_ids_with_peer(&receiver, lsp.pubkey);
+    assert_eq!(channels.len(), 1);
+    assert_eq!(
+        wait_for_local_balance(&receiver, channels[0], amount).await,
+        amount
+    );
+    assert!(lsp.store.get_jit_offline_hold(&paid.payment_hash).is_none());
+}
+
+#[tokio::test]
+async fn test_jit_offline_hold_existing_channel_small_channel_up_preserves_deadline() {
+    init_tracing();
+    let open_fee = 200_000_000u128;
+    let min_amount = 1_000_000_000u128;
+    let first_amount = 2_000_000_000u128;
+    let (mut lsp, mut payer) =
+        setup_offline_hold_lsp_and_payer("jit-offline-small-up", 12, open_fee, min_amount, false)
+            .await;
+    let mut receiver = start_jit_receiver(lsp.pubkey).await;
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    // First payment opens a small private channel.
+    let first_invoice = new_receiver_jit_invoice(&receiver, first_amount).await;
+    let first_paid = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(first_invoice.to_string()),
+            max_fee_amount: Some(open_fee + 50_000_000),
+            ..Default::default()
+        })
+        .await
+        .expect("send first payment");
+    payer.wait_until_success(first_paid.payment_hash).await;
+    let small_channel_id = channel_ids_with_peer(&receiver, lsp.pubkey)[0];
+    wait_channel_ready(&receiver, small_channel_id).await;
+    let large_amount = 50_000_000_000u128;
+
+    // Stop receiver and send a payment larger than the small channel can forward.
+    let second_invoice = new_receiver_jit_invoice(&receiver, large_amount).await;
+    receiver.stop().await;
+    lsp.expect_debug_event("JitChannelUnregistered").await;
+
+    let second_paid = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(second_invoice.to_string()),
+            max_fee_amount: Some(open_fee + 500_000_000),
+            ..Default::default()
+        })
+        .await
+        .expect("send oversized payment while offline");
+    lsp.expect_debug_event("JitOfflinePaymentHeld").await;
+    let mut hold = lsp
+        .store
+        .get_jit_offline_hold(&second_paid.payment_hash)
+        .expect("hold persisted");
+    let original_deadline_ms = hold.deadline_ms;
+
+    // Simulate an existing-channel offline hold (`needs_jit_open = false`) reloading before the
+    // small channel comes back up (Phoenix/LSP2 regression: small channel coming up must NOT clear
+    // the persisted offline hold or drop its deadline).
+    hold.needs_jit_open = false;
+    lsp.store.insert_jit_offline_hold(hold);
+    lsp.restart().await;
+    payer.connect_to(&mut lsp).await;
+    let payer_channel = channel_ids_with_peer(&payer, lsp.pubkey)[0];
+    wait_channel_ready(&payer, payer_channel).await;
+
+    // Reconnect without sending JitChannelRegister so only `wake_existing_channel_waits`
+    // runs for the small channel (isolating the Phoenix/LSP2 regression from JIT fallback).
+    receiver.fiber_config.jit.lsp_pubkey = None;
+    receiver.start().await;
+    lsp.connect_to(&mut receiver).await;
+    wait_channel_ready(&receiver, small_channel_id).await;
+    wait_channel_ready(&lsp, small_channel_id).await;
+
+    let after_small_up = lsp
+        .store
+        .get_jit_offline_hold(&second_paid.payment_hash)
+        .expect("small non-forwardable channel coming up must preserve persisted offline hold");
+    assert_eq!(after_small_up.deadline_ms, original_deadline_ms);
+
+    let remaining = original_deadline_ms.saturating_sub(crate::now_timestamp_as_millis_u64());
+    if remaining > 2_000 {
+        tokio::time::sleep(std::time::Duration::from_millis(remaining - 2_000)).await;
+    }
+    lsp.expect_debug_event("JitOfflinePaymentTimedOut").await;
+    payer.wait_until_failed(second_paid.payment_hash).await;
+    assert!(lsp
+        .store
+        .get_jit_offline_hold(&second_paid.payment_hash)
+        .is_none());
+}
+
+#[tokio::test]
+async fn test_jit_offline_hold_non_jit_init_purges_persisted_registration() {
+    init_tracing();
+    let open_fee = 200_000_000u128;
+    let min_amount = 1_000_000_000u128;
+    let mut lsp = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-offline-optout-lsp".to_string()))
+            .fiber_config_updater(move |config| {
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.open_fee = Some(open_fee);
+                config.jit.min_amount = Some(min_amount);
+                config.jit.inbound_cushion = Some(10_000_000_000);
+                config.jit.offline_hold_seconds = Some(30);
+                config.jit.registration_ttl_seconds = Some(3600);
+            })
+            .build(),
+    )
+    .await;
+    let mut receiver = start_jit_receiver(lsp.pubkey).await;
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+    assert!(lsp.store.get_jit_registration(&receiver.pubkey).is_some());
+
+    receiver.stop().await;
+    lsp.expect_debug_event("JitChannelUnregistered").await;
+    // Persisted registration survives disconnect while peer still advertises JIT.
+    assert!(lsp.store.get_jit_registration(&receiver.pubkey).is_some());
+
+    // Direct store+restart check: persisted registration for a peer that opts out via non-JIT
+    // Init is cleared on reconnect.
+    let mut disabled = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-offline-optout-disabled".to_string()))
+            .build(),
+    )
+    .await;
+    let now_ms = crate::now_timestamp_as_millis_u64();
+    lsp.store
+        .insert_jit_registration(fiber_types::PersistedJitPeerRegistrations {
+            peer: disabled.pubkey,
+            assets: vec![fiber_types::PersistedJitAssetRegistration {
+                funding_udt_type_script: None,
+                max_amount: u128::MAX,
+                open_fee,
+                min_amount,
+                self_funded_reserve: false,
+                receiver_pays_open_fee: false,
+                expires_at_ms: now_ms + 60_000,
+            }],
+            registered_at_ms: now_ms,
+            expires_at_ms: now_ms + 60_000,
+        });
+    lsp.restart().await;
+    assert!(lsp.store.get_jit_registration(&disabled.pubkey).is_some());
+    disabled.connect_to(&mut lsp).await;
+    assert!(
+        lsp.store.get_jit_registration(&disabled.pubkey).is_none(),
+        "non-JIT Init must purge persisted JIT registration"
+    );
+}
+
+#[tokio::test]
+async fn test_jit_offline_hold_wake_crash_dedup_on_restart() {
+    init_tracing();
+    let open_fee = 200_000_000u128;
+    let min_amount = 1_000_000_000u128;
+    let amount = 2_000_000_000u128;
+    let (mut lsp, payer) =
+        setup_offline_hold_lsp_and_payer("jit-offline-dedup", 30, open_fee, min_amount, false)
+            .await;
+    let mut receiver = start_jit_receiver(lsp.pubkey).await;
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    let invoice = new_receiver_jit_invoice(&receiver, amount).await;
+    receiver.stop().await;
+    lsp.expect_debug_event("JitChannelUnregistered").await;
+
+    let paid = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_fee_amount: Some(open_fee + 50_000_000),
+            ..Default::default()
+        })
+        .await
+        .expect("send payment while offline");
+    lsp.expect_debug_event("JitOfflinePaymentHeld").await;
+    let hold = lsp
+        .store
+        .get_jit_offline_hold(&paid.payment_hash)
+        .expect("persisted hold");
+
+    // Simulate a crash between `persist_jit()` (queued written) and `delete_jit_offline_hold()`.
+    let mut tracking = lsp.store.get_jit_tracking().unwrap_or_default();
+    tracking.queued.push(fiber_types::PersistedJitQueue {
+        peer: receiver.pubkey,
+        payments: vec![paid.payment_hash],
+    });
+    lsp.store.insert_jit_tracking(tracking);
+    lsp.store.insert_jit_offline_hold(hold);
+
+    lsp.restart().await;
+    assert!(
+        lsp.store.get_jit_offline_hold(&paid.payment_hash).is_none(),
+        "restart recovery must deduplicate offline hold already tracked in PersistedJit"
+    );
+    let tracking = lsp
+        .store
+        .get_jit_tracking()
+        .expect("persisted JIT tracking");
+    assert!(
+        tracking
+            .queued
+            .iter()
+            .any(|q| q.peer == receiver.pubkey && q.payments.contains(&paid.payment_hash)),
+        "restart recovery must preserve queued entry in PersistedJit"
     );
 }

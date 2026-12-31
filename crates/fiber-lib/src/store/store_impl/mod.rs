@@ -41,8 +41,9 @@ use fiber_types::{
     Attempt, AttemptStatus, BroadcastMessage, BroadcastMessageID, ChannelData,
     ChannelImmutableData, ChannelMutableData, ChannelOpenRecord, ChannelState, Cursor, Direction,
     Hash256, PaymentCustomRecords, PaymentSession, PaymentStatus, PersistedJit,
-    PersistedJitReserveCredit, PersistedPreBroadcastJit, PersistentNetworkActorState, Pubkey,
-    SettlementData, ShutdownSettlementRecord, TLCId, TimedResult, CURSOR_SIZE,
+    PersistedJitOfflineHold, PersistedJitPeerRegistrations, PersistedJitReserveCredit,
+    PersistedPreBroadcastJit, PersistentNetworkActorState, Pubkey, SettlementData,
+    ShutdownSettlementRecord, TLCId, TimedResult, CURSOR_SIZE,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use fiber_types::{CchOrder, CchReceiveBtcOrderCreation, CchSendBtcOrderCreation};
@@ -924,6 +925,20 @@ pub fn check_validate<P: AsRef<Path>>(path: P) -> Result<(), String> {
                     &mut errors,
                 );
             }
+            JIT_PERSISTED_REGISTRATION_PREFIX => {
+                check_deserialization::<PersistedJitPeerRegistrations>(
+                    &value,
+                    "JIT_PERSISTED_REGISTRATION_PREFIX",
+                    &mut errors,
+                );
+            }
+            JIT_OFFLINE_HOLD_PREFIX => {
+                check_deserialization::<PersistedJitOfflineHold>(
+                    &value,
+                    "JIT_OFFLINE_HOLD_PREFIX",
+                    &mut errors,
+                );
+            }
             PUBLIC_KEY_NETWORK_ACTOR_STATE_PREFIX => {
                 check_deserialization::<PersistentNetworkActorState>(
                     &value,
@@ -1109,6 +1124,8 @@ pub enum KeyValue {
     JitTracking(PersistedJit),
     PreBroadcastJit(PersistedPreBroadcastJit),
     JitReserveCredit(PersistedJitReserveCredit),
+    JitPersistedRegistration(PersistedJitPeerRegistrations),
+    JitOfflineHold(PersistedJitOfflineHold),
 }
 
 /// Recorded store changes.
@@ -1288,6 +1305,13 @@ impl StoreKeyValue for KeyValue {
             KeyValue::JitReserveCredit(record) => {
                 [&[JIT_RESERVE_CREDIT_PREFIX], record.channel_id.as_ref()].concat()
             }
+            KeyValue::JitPersistedRegistration(record) => {
+                let pubkey_bytes = record.peer.serialize();
+                [&[JIT_PERSISTED_REGISTRATION_PREFIX], &pubkey_bytes[..]].concat()
+            }
+            KeyValue::JitOfflineHold(record) => {
+                [&[JIT_OFFLINE_HOLD_PREFIX], record.payment_hash.as_ref()].concat()
+            }
         }
     }
 
@@ -1346,6 +1370,10 @@ impl StoreKeyValue for KeyValue {
             KeyValue::JitTracking(tracking) => serialize_to_vec(tracking, "JitTracking"),
             KeyValue::PreBroadcastJit(record) => serialize_to_vec(record, "PreBroadcastJit"),
             KeyValue::JitReserveCredit(record) => serialize_to_vec(record, "JitReserveCredit"),
+            KeyValue::JitPersistedRegistration(record) => {
+                serialize_to_vec(record, "JitPersistedRegistration")
+            }
+            KeyValue::JitOfflineHold(record) => serialize_to_vec(record, "JitOfflineHold"),
         }
     }
 }
@@ -2517,6 +2545,66 @@ impl NetworkGraphStateStore for Store {
         let kv = KeyValue::JitTracking(tracking);
         batch.put(kv.key(), kv.value());
         batch.commit();
+    }
+
+    fn get_jit_registration(&self, peer: &Pubkey) -> Option<PersistedJitPeerRegistrations> {
+        let pubkey_bytes = peer.serialize();
+        let key = [&[JIT_PERSISTED_REGISTRATION_PREFIX], &pubkey_bytes[..]].concat();
+        self.get(key)
+            .map(|value| deserialize_from(value.as_ref(), "JitPersistedRegistration"))
+    }
+
+    fn insert_jit_registration(&self, record: PersistedJitPeerRegistrations) {
+        let mut batch = self.batch();
+        let kv = KeyValue::JitPersistedRegistration(record);
+        batch.put(kv.key(), kv.value());
+        batch.commit();
+    }
+
+    fn delete_jit_registration(&self, peer: &Pubkey) {
+        let pubkey_bytes = peer.serialize();
+        let key = [&[JIT_PERSISTED_REGISTRATION_PREFIX], &pubkey_bytes[..]].concat();
+        let mut batch = self.batch();
+        batch.delete(key);
+        batch.commit();
+    }
+
+    fn iter_jit_registrations(&self) -> Vec<PersistedJitPeerRegistrations> {
+        self.prefix_iterator(vec![JIT_PERSISTED_REGISTRATION_PREFIX])
+            .filter_map(|(key, value)| {
+                (key.first() == Some(&JIT_PERSISTED_REGISTRATION_PREFIX))
+                    .then(|| deserialize_from(value.as_ref(), "JitPersistedRegistration"))
+            })
+            .collect()
+    }
+
+    fn get_jit_offline_hold(&self, payment_hash: &Hash256) -> Option<PersistedJitOfflineHold> {
+        let key = [&[JIT_OFFLINE_HOLD_PREFIX], payment_hash.as_ref()].concat();
+        self.get(key)
+            .map(|value| deserialize_from(value.as_ref(), "JitOfflineHold"))
+    }
+
+    fn insert_jit_offline_hold(&self, record: PersistedJitOfflineHold) {
+        let mut batch = self.batch();
+        let kv = KeyValue::JitOfflineHold(record);
+        batch.put(kv.key(), kv.value());
+        batch.commit();
+    }
+
+    fn delete_jit_offline_hold(&self, payment_hash: &Hash256) {
+        let key = [&[JIT_OFFLINE_HOLD_PREFIX], payment_hash.as_ref()].concat();
+        let mut batch = self.batch();
+        batch.delete(key);
+        batch.commit();
+    }
+
+    fn iter_jit_offline_holds(&self) -> Vec<PersistedJitOfflineHold> {
+        self.prefix_iterator(vec![JIT_OFFLINE_HOLD_PREFIX])
+            .filter_map(|(key, value)| {
+                (key.first() == Some(&JIT_OFFLINE_HOLD_PREFIX))
+                    .then(|| deserialize_from(value.as_ref(), "JitOfflineHold"))
+            })
+            .collect()
     }
 
     fn get_payment_session(

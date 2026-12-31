@@ -58,6 +58,18 @@ pub const DEFAULT_JIT_PREIMAGE_TIMEOUT_SECONDS: u64 = 15;
 /// Default maximum number of concurrent in-flight JIT opens allowed from the same peer IP address.
 pub const DEFAULT_JIT_MAX_INFLIGHT_OPENS_PER_IP: usize = 2;
 
+/// Default maximum time to hold an incoming trampoline payment for an offline JIT peer (0 disables).
+pub const DEFAULT_JIT_OFFLINE_HOLD_SECONDS: u64 = 0;
+
+/// Maximum configurable offline hold duration (7 days).
+pub const MAX_JIT_OFFLINE_HOLD_SECONDS: u64 = 7 * 24 * 60 * 60;
+
+/// Default TTL for persisted JIT peer registrations (14 days).
+pub const DEFAULT_JIT_REGISTRATION_TTL_SECONDS: u64 = 14 * 24 * 60 * 60;
+
+/// Maximum configurable TTL for persisted JIT peer registrations (90 days).
+pub const MAX_JIT_REGISTRATION_TTL_SECONDS: u64 = 90 * 24 * 60 * 60;
+
 // The default commitment delay is 1 epochs.
 pub const DEFAULT_COMMITMENT_DELAY_EPOCHS: u64 = 1;
 
@@ -783,6 +795,24 @@ impl FiberConfig {
                 ));
             }
         }
+        if self.jit_offline_hold_seconds() > MAX_JIT_OFFLINE_HOLD_SECONDS {
+            return Err(format!(
+                "jit.offline_hold_seconds ({}) must be <= {MAX_JIT_OFFLINE_HOLD_SECONDS}",
+                self.jit_offline_hold_seconds()
+            ));
+        }
+        if self.jit_offline_hold_seconds() > 0 && !self.jit_service_enabled() {
+            return Err("jit.offline_hold_seconds requires jit.service_enabled = true".to_string());
+        }
+        if self.jit.registration_ttl_seconds == Some(0) {
+            return Err("jit.registration_ttl_seconds must be > 0".to_string());
+        }
+        if self.jit_registration_ttl_seconds() > MAX_JIT_REGISTRATION_TTL_SECONDS {
+            return Err(format!(
+                "jit.registration_ttl_seconds ({}) must be <= {MAX_JIT_REGISTRATION_TTL_SECONDS}",
+                self.jit_registration_ttl_seconds()
+            ));
+        }
         Ok(())
     }
 
@@ -855,6 +885,18 @@ impl FiberConfig {
         self.jit.self_funded_reserve.unwrap_or(false)
     }
 
+    pub fn jit_offline_hold_seconds(&self) -> u64 {
+        self.jit
+            .offline_hold_seconds
+            .unwrap_or(DEFAULT_JIT_OFFLINE_HOLD_SECONDS)
+    }
+
+    pub fn jit_registration_ttl_seconds(&self) -> u64 {
+        self.jit
+            .registration_ttl_seconds
+            .unwrap_or(DEFAULT_JIT_REGISTRATION_TTL_SECONDS)
+    }
+
     /// Receiver CKB cap advertised in `JitChannelRegister`. `None` refuses CKB JIT opens.
     ///
     /// Shannons above the cell reserve for CKB. Per-UDT caps live on `jit.udts`.
@@ -898,6 +940,8 @@ impl FiberConfig {
             sponsor_max_total_ckb: self.jit_sponsor_max_total_ckb(),
             open_failure_cooldown_seconds: self.jit_open_failure_cooldown_seconds(),
             self_funded_reserve: self.jit_self_funded_reserve(),
+            offline_hold_seconds: self.jit_offline_hold_seconds(),
+            registration_ttl_seconds: self.jit_registration_ttl_seconds(),
         }
     }
 
@@ -1033,6 +1077,10 @@ pub struct JitConfig {
     pub open_failure_cooldown_seconds: Option<u64>,
     /// Enable permissionless preimage-first JIT opens where the receiver's first CKB payment funds its own refundable reserve.
     pub self_funded_reserve: Option<bool>,
+    /// Maximum time to hold an incoming trampoline payment while a JIT or private-channel receiver is offline, in seconds (0 disables).
+    pub offline_hold_seconds: Option<u64>,
+    /// TTL for persisted JIT peer registrations, in seconds.
+    pub registration_ttl_seconds: Option<u64>,
     /// Per-UDT JIT policies referencing `ckb.udt_whitelist` entries by name.
     pub udts: Vec<JitUdtConfig>,
 }
@@ -1198,9 +1246,23 @@ pub struct JitChannelConfig {
     pub sponsor_max_total_ckb: Option<u64>,
     pub open_failure_cooldown_seconds: u64,
     pub self_funded_reserve: bool,
+    pub offline_hold_seconds: u64,
+    pub registration_ttl_seconds: u64,
 }
 
 impl JitChannelConfig {
+    pub fn offline_hold_enabled(&self) -> bool {
+        self.service_enabled && self.offline_hold_seconds > 0
+    }
+
+    pub fn offline_hold_ms(&self) -> u64 {
+        self.offline_hold_seconds.saturating_mul(1_000)
+    }
+
+    pub fn registration_ttl_ms(&self) -> u64 {
+        self.registration_ttl_seconds.saturating_mul(1_000)
+    }
+
     /// Unset is 0. Callers that fund an open check [`Self::open_fee_required`] first.
     pub fn open_fee_amount(&self) -> u128 {
         self.open_fee.unwrap_or(0)

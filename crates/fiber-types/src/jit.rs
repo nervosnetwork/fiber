@@ -1,6 +1,8 @@
+use ckb_types::packed::Script;
 use serde::{Deserialize, Serialize};
+use serde_with::serde_as;
 
-use crate::{Hash256, Pubkey};
+use crate::{EntityHex, Hash256, Pubkey};
 
 /// JIT open and queue links that must survive a process restart.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,4 +81,39 @@ pub struct PersistedJitReserveCredit {
     pub reserved_tlc: Option<(u64, Hash256)>,
     #[serde(default)]
     pub applied_credit: Option<(u64, Hash256, u64)>,
+}
+
+/// One persisted per-asset JIT registration entry for a receiver peer.
+#[serde_as]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedJitAssetRegistration {
+    #[serde_as(as = "Option<EntityHex>")]
+    pub funding_udt_type_script: Option<Script>,
+    pub max_amount: u128,
+    pub open_fee: u128,
+    pub min_amount: u128,
+    pub self_funded_reserve: bool,
+    pub receiver_pays_open_fee: bool,
+    /// Per-asset TTL expiry timestamp in milliseconds so un-refreshed assets expire independently.
+    #[serde(default)]
+    pub expires_at_ms: u64,
+}
+
+/// Persisted JIT registrations for one receiver peer with TTL metadata.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedJitPeerRegistrations {
+    pub peer: Pubkey,
+    pub assets: Vec<PersistedJitAssetRegistration>,
+    pub registered_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+/// Persisted offline hold record for an incoming trampoline payment waiting on a peer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedJitOfflineHold {
+    pub payment_hash: Hash256,
+    pub peer: Pubkey,
+    pub deadline_ms: u64,
+    pub held_at_ms: u64,
+    pub needs_jit_open: bool,
 }

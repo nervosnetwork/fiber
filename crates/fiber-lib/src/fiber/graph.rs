@@ -27,7 +27,8 @@ pub use fiber_types::ChannelUpdateInfo;
 use fiber_types::{
     Attempt, BroadcastMessageID, ChannelAnnouncement, ChannelUpdate, Cursor, FeatureVector,
     Hash256, HopHint, NodeAnnouncement, PaymentHopData, PaymentSession, PaymentStatus,
-    PersistedJit, Privkey, Pubkey, RouterHop, SendPaymentData, TlcErr, UdtCfgInfos,
+    PersistedJit, PersistedJitOfflineHold, PersistedJitPeerRegistrations, Privkey, Pubkey,
+    RouterHop, SendPaymentData, TlcErr, UdtCfgInfos,
 };
 use parking_lot::Mutex;
 use rand::{rng, Rng};
@@ -3724,6 +3725,22 @@ pub trait NetworkGraphStateStore {
     fn get_jit_tracking(&self) -> Option<PersistedJit>;
     /// Replaces the saved JIT tracking snapshot.
     fn insert_jit_tracking(&self, tracking: PersistedJit);
+    /// Saved persisted JIT registrations for one receiver peer.
+    fn get_jit_registration(&self, peer: &Pubkey) -> Option<PersistedJitPeerRegistrations>;
+    /// Saves persisted JIT registrations for one receiver peer.
+    fn insert_jit_registration(&self, record: PersistedJitPeerRegistrations);
+    /// Deletes persisted JIT registrations for one receiver peer.
+    fn delete_jit_registration(&self, peer: &Pubkey);
+    /// Lists all persisted JIT registration records.
+    fn iter_jit_registrations(&self) -> Vec<PersistedJitPeerRegistrations>;
+    /// Saved offline hold record for one incoming trampoline payment.
+    fn get_jit_offline_hold(&self, payment_hash: &Hash256) -> Option<PersistedJitOfflineHold>;
+    /// Saves an offline hold record for one incoming trampoline payment.
+    fn insert_jit_offline_hold(&self, record: PersistedJitOfflineHold);
+    /// Deletes an offline hold record for one incoming trampoline payment.
+    fn delete_jit_offline_hold(&self, payment_hash: &Hash256);
+    /// Lists all saved offline hold records.
+    fn iter_jit_offline_holds(&self) -> Vec<PersistedJitOfflineHold>;
 }
 
 #[cfg(test)]

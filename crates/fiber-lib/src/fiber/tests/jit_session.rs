@@ -1103,3 +1103,544 @@ fn test_jit_dual_role_lsp_receiver_allows_new_invoice_for_lsp_only_udt() {
     assert!(!receiver_only.receiver_expects_jit_for_asset(&Some(udt_recv_disabled)));
     assert!(!receiver_only.receiver_expects_jit_for_asset(&None));
 }
+
+#[test]
+fn persisted_registration_survives_clear_session_and_expires_by_ttl() {
+    use crate::fiber::jit::{IpBucket, MAX_PERSISTED_JIT_REGISTRATIONS_PER_IP};
+
+    let peer = gen_rand_fiber_public_key();
+    let bucket_a = IpBucket::V4(std::net::Ipv4Addr::new(10, 0, 0, 1));
+    let mut session = JitSession::new(JitChannelConfig {
+        service_enabled: true,
+        open_fee: Some(1_000),
+        offline_hold_seconds: 60,
+        registration_ttl_seconds: 10,
+        ..JitChannelConfig::default()
+    });
+    let reg = jit_registration_for_test(50_000, 1_000, 500, false, false);
+    session.insert_registration(peer, reg.clone());
+    let (persisted, evicted) =
+        session.upsert_persisted_registration(peer, reg, bucket_a, false, 1_000);
+    let persisted = persisted.expect("persisted record");
+    assert!(evicted.is_empty());
+    assert_eq!(persisted.registered_at_ms, 1_000);
+    assert_eq!(persisted.expires_at_ms, 11_000);
+
+    // clear_session clears live registration only, never persisted registration.
+    assert!(session.clear_session(peer));
+    assert!(!session.has_registration(&peer));
+    assert!(session.serves_persisted_asset(&peer, &None, 5_000));
+    assert!(session
+        .effective_registration(&peer, &None, 5_000)
+        .is_some());
+    // At or after expires_at_ms, it is treated as expired.
+    assert!(!session.serves_persisted_asset(&peer, &None, 11_000));
+    assert!(session
+        .effective_registration(&peer, &None, 11_000)
+        .is_none());
+
+    // Non-expired per-IP eviction at now_ms = 5_000: fills bucket_a to MAX (32), protecting
+    // peers with channel history and active offline holds, and evicting the oldest unprotected peer.
+    let history_peer = gen_rand_fiber_public_key();
+    let (_, ev) = session.upsert_persisted_registration(
+        history_peer,
+        jit_registration_for_test(10_000, 0, 1, false, false),
+        bucket_a,
+        true,
+        1_100,
+    );
+    assert!(ev.is_empty());
+    for i in 0..(MAX_PERSISTED_JIT_REGISTRATIONS_PER_IP - 2) {
+        let p = gen_rand_fiber_public_key();
+        let (_, ev) = session.upsert_persisted_registration(
+            p,
+            jit_registration_for_test(10_000, 0, 1, false, false),
+            bucket_a,
+            false,
+            2_000 + i as u64,
+        );
+        assert!(ev.is_empty());
+    }
+    let extra = gen_rand_fiber_public_key();
+    let (_, evicted) = session.upsert_persisted_registration(
+        extra,
+        jit_registration_for_test(10_000, 0, 1, false, false),
+        bucket_a,
+        false,
+        5_000,
+    );
+    assert_eq!(
+        evicted,
+        vec![peer],
+        "non-expired eviction must evict oldest unprotected peer (not channel-history peer)"
+    );
+    assert!(!session.serves_persisted_asset(&peer, &None, 5_000));
+    assert!(session.serves_persisted_asset(&history_peer, &None, 5_000));
+    assert!(session.serves_persisted_asset(&extra, &None, 5_000));
+}
+
+#[test]
+fn persisted_registration_single_ip_churn_cannot_evict_other_ip() {
+    use crate::fiber::jit::{IpBucket, MAX_PERSISTED_JIT_REGISTRATIONS_PER_IP};
+
+    let mut session = JitSession::new(JitChannelConfig {
+        service_enabled: true,
+        open_fee: Some(1_000),
+        offline_hold_seconds: 60,
+        registration_ttl_seconds: 600,
+        ..JitChannelConfig::default()
+    });
+    let victim = gen_rand_fiber_public_key();
+    let victim_ip = IpBucket::V4(std::net::Ipv4Addr::new(1, 1, 1, 1));
+    let attacker_ip = IpBucket::V4(std::net::Ipv4Addr::new(2, 2, 2, 2));
+    let reg = jit_registration_for_test(50_000, 1_000, 500, false, false);
+    assert!(session
+        .upsert_persisted_registration(victim, reg.clone(), victim_ip, false, 1_000)
+        .0
+        .is_some());
+
+    // Churn well past the per-IP cap from a single attacker IP with clear_session.
+    for i in 0..(MAX_PERSISTED_JIT_REGISTRATIONS_PER_IP * 2 + 10) {
+        let p = gen_rand_fiber_public_key();
+        let (_, evicted) = session.upsert_persisted_registration(
+            p,
+            reg.clone(),
+            attacker_ip,
+            false,
+            2_000 + i as u64,
+        );
+        assert!(
+            !evicted.contains(&victim),
+            "attacker IP churn must never evict victim from another IP"
+        );
+        session.clear_session(p);
+    }
+    assert!(session.serves_persisted_asset(&victim, &None, 10_000));
+}
+
+#[test]
+fn persisted_registration_two_ip_migration_cannot_bypass_per_ip_cap() {
+    use crate::fiber::jit::{IpBucket, MAX_PERSISTED_JIT_REGISTRATIONS_PER_IP};
+
+    let mut session = JitSession::new(JitChannelConfig {
+        service_enabled: true,
+        open_fee: Some(1_000),
+        offline_hold_seconds: 60,
+        registration_ttl_seconds: 600,
+        ..JitChannelConfig::default()
+    });
+    let ip_a = IpBucket::V4(std::net::Ipv4Addr::new(10, 0, 0, 1));
+    let ip_b = IpBucket::V4(std::net::Ipv4Addr::new(10, 0, 0, 2));
+    let reg = jit_registration_for_test(50_000, 1_000, 500, false, false);
+
+    // Fill ip_b to its per-IP cap.
+    let mut ip_b_peers = Vec::new();
+    for i in 0..MAX_PERSISTED_JIT_REGISTRATIONS_PER_IP {
+        let p = gen_rand_fiber_public_key();
+        assert!(session
+            .upsert_persisted_registration(p, reg.clone(), ip_b, false, 1_000 + i as u64)
+            .0
+            .is_some());
+        ip_b_peers.push(p);
+    }
+
+    // Register a peer from ip_a, then migrate it into ip_b: ip_b must evict its own oldest peer
+    // instead of exceeding MAX_PERSISTED_JIT_REGISTRATIONS_PER_IP.
+    let migrator = gen_rand_fiber_public_key();
+    assert!(session
+        .upsert_persisted_registration(migrator, reg.clone(), ip_a, false, 2_000)
+        .0
+        .is_some());
+    let (_, evicted) = session.upsert_persisted_registration(migrator, reg, ip_b, false, 2_001);
+    assert_eq!(
+        evicted,
+        vec![ip_b_peers[0]],
+        "migrating an existing peer into a full IP bucket must enforce destination per-IP cap"
+    );
+    assert!(session.serves_persisted_asset(&migrator, &None, 3_000));
+    assert!(!session.serves_persisted_asset(&ip_b_peers[0], &None, 3_000));
+}
+
+#[test]
+fn persisted_registration_restored_bucket_isolated_from_unknown_ip_cap() {
+    use crate::fiber::jit::{IpBucket, MAX_PERSISTED_JIT_REGISTRATIONS_UNKNOWN_IP};
+    use fiber_types::{PersistedJitAssetRegistration, PersistedJitPeerRegistrations};
+
+    let mut session = JitSession::new(JitChannelConfig {
+        service_enabled: true,
+        open_fee: Some(1_000),
+        offline_hold_seconds: 60,
+        registration_ttl_seconds: 600,
+        ..JitChannelConfig::default()
+    });
+    // Restore more peers than MAX_PERSISTED_JIT_REGISTRATIONS_UNKNOWN_IP.
+    let mut restored_peers = Vec::new();
+    for i in 0..(MAX_PERSISTED_JIT_REGISTRATIONS_UNKNOWN_IP + 4) {
+        let peer = gen_rand_fiber_public_key();
+        let record = PersistedJitPeerRegistrations {
+            peer,
+            assets: vec![PersistedJitAssetRegistration {
+                funding_udt_type_script: None,
+                max_amount: 50_000,
+                open_fee: 1_000,
+                min_amount: 500,
+                self_funded_reserve: false,
+                receiver_pays_open_fee: false,
+                expires_at_ms: 100_000 + i as u64,
+            }],
+            registered_at_ms: 1_000,
+            expires_at_ms: 100_000 + i as u64,
+        };
+        assert!(session.restore_persisted_registration(record, false, 2_000));
+        restored_peers.push(peer);
+    }
+
+    // Churn Unknown-IP peers well past the Unknown cap; none of the restored peers may be evicted.
+    let reg = jit_registration_for_test(50_000, 1_000, 500, false, false);
+    for i in 0..(MAX_PERSISTED_JIT_REGISTRATIONS_UNKNOWN_IP * 2 + 2) {
+        let p = gen_rand_fiber_public_key();
+        let (_, evicted) = session.upsert_persisted_registration(
+            p,
+            reg.clone(),
+            IpBucket::Unknown,
+            false,
+            2_000 + i as u64,
+        );
+        for rp in &restored_peers {
+            assert!(
+                !evicted.contains(rp),
+                "Unknown-IP churn must never evict restored peer"
+            );
+        }
+    }
+    for rp in &restored_peers {
+        assert!(session.serves_persisted_asset(rp, &None, 5_000));
+    }
+}
+
+#[test]
+fn persisted_registration_per_asset_ttl_expires_dropped_asset() {
+    use crate::fiber::jit::IpBucket;
+
+    let peer = gen_rand_fiber_public_key();
+    let ip = IpBucket::V4(std::net::Ipv4Addr::new(3, 3, 3, 3));
+    let udt_script = Script::new_builder().args([42u8].pack()).build();
+    let mut session = JitSession::new(JitChannelConfig {
+        service_enabled: true,
+        open_fee: Some(1_000),
+        offline_hold_seconds: 60,
+        registration_ttl_seconds: 10,
+        ..JitChannelConfig::default()
+    });
+    let ckb_reg = jit_registration_for_test(50_000, 1_000, 500, false, false);
+    let mut udt_reg = jit_registration_for_test(50_000, 0, 1, false, false);
+    udt_reg.funding_udt_type_script = Some(udt_script.clone());
+
+    assert!(session
+        .upsert_persisted_registration(peer, ckb_reg.clone(), ip, false, 1_000)
+        .0
+        .is_some());
+    assert!(session
+        .upsert_persisted_registration(peer, udt_reg, ip, false, 1_000)
+        .0
+        .is_some());
+    // Re-register CKB only at t = 9_000 (UDT expires at 11_000, CKB at 19_000).
+    let (record, _) = session.upsert_persisted_registration(peer, ckb_reg, ip, false, 9_000);
+    let record = record.expect("updated record");
+    assert_eq!(record.assets.len(), 2);
+    assert!(session.serves_persisted_asset(&peer, &None, 11_000));
+    assert!(
+        !session.serves_persisted_asset(&peer, &Some(udt_script.clone()), 11_000),
+        "un-refreshed UDT asset must expire independently of CKB refresh"
+    );
+
+    // Cold restore prunes expired UDT asset while keeping active CKB asset.
+    let mut restored = JitSession::new(JitChannelConfig {
+        service_enabled: true,
+        open_fee: Some(1_000),
+        offline_hold_seconds: 60,
+        registration_ttl_seconds: 10,
+        ..JitChannelConfig::default()
+    });
+    assert!(restored.restore_persisted_registration(record, false, 11_000));
+    assert!(restored.serves_persisted_asset(&peer, &None, 11_000));
+    assert!(!restored.serves_persisted_asset(&peer, &Some(udt_script), 11_000));
+}
+
+#[test]
+fn offline_hold_is_idempotent_bounded_and_survives_take_peer() {
+    use crate::fiber::jit::{
+        MAX_JIT_OFFLINE_HOLDS_PER_PEER, MAX_JIT_OFFLINE_HOLDS_PER_UPSTREAM,
+        MAX_JIT_OFFLINE_HOLDS_TOTAL,
+    };
+    use fiber_types::PersistedJitOfflineHold;
+
+    let peer = gen_rand_fiber_public_key();
+    let mut session = JitSession::new(JitChannelConfig {
+        service_enabled: true,
+        offline_hold_seconds: 60,
+        registration_ttl_seconds: 60,
+        ..JitChannelConfig::default()
+    });
+    let hash1 = Hash256::from([1u8; 32]);
+    let upstream1 = gen_rand_fiber_public_key();
+    let hold1 = PersistedJitOfflineHold {
+        payment_hash: hash1,
+        peer,
+        deadline_ms: 50_000,
+        held_at_ms: 10_000,
+        needs_jit_open: true,
+    };
+    assert_eq!(
+        session.hold_offline_payment(hold1.clone(), vec![upstream1]),
+        Ok(true)
+    );
+    // Re-holding the same payment_hash is idempotent and keeps the original deadline.
+    assert_eq!(
+        session.hold_offline_payment(
+            PersistedJitOfflineHold {
+                deadline_ms: 99_999,
+                ..hold1
+            },
+            vec![upstream1]
+        ),
+        Ok(false)
+    );
+    assert_eq!(
+        session.offline_hold(&hash1).map(|h| h.deadline_ms),
+        Some(50_000)
+    );
+    assert!(session.tracks_payment(hash1));
+    assert!(!session.tracks_open_or_reservation(hash1));
+    assert!(session.is_parked_offline(hash1));
+    session.mark_offline_hold_waking(hash1);
+    assert!(session.is_held_offline(hash1));
+    assert!(!session.is_parked_offline(hash1));
+    assert!(session.is_offline_hold_waking(&hash1));
+    session.clear_offline_hold_waking_for_peer(&peer);
+    assert!(session.is_parked_offline(hash1));
+
+    // take_peer and clear_session must not drop offline holds.
+    session.clear_session(peer);
+    let (_, taken) = session.take_peer(&peer);
+    assert!(taken.is_empty());
+    assert!(session.is_held_offline(hash1));
+
+    // Per-peer cap is enforced.
+    for i in 1..MAX_JIT_OFFLINE_HOLDS_PER_PEER {
+        let mut bytes = [0u8; 32];
+        bytes[0] = (i + 1) as u8;
+        assert_eq!(
+            session.hold_offline_payment(
+                PersistedJitOfflineHold {
+                    payment_hash: Hash256::from(bytes),
+                    peer,
+                    deadline_ms: 50_000,
+                    held_at_ms: 10_000 + i as u64,
+                    needs_jit_open: true,
+                },
+                vec![]
+            ),
+            Ok(true)
+        );
+    }
+    assert!(session
+        .hold_offline_payment(
+            PersistedJitOfflineHold {
+                payment_hash: Hash256::from([99u8; 32]),
+                peer,
+                deadline_ms: 50_000,
+                held_at_ms: 20_000,
+                needs_jit_open: true,
+            },
+            vec![]
+        )
+        .is_err());
+
+    // detach_with_bucket cleans up offline holds, waking state, and upstream quota.
+    session.mark_offline_hold_waking(hash1);
+    assert!(session.is_offline_hold_waking(&hash1));
+    let (detached_peer, _, _) = session.detach_with_bucket(hash1);
+    assert_eq!(detached_peer, Some(peer));
+    assert!(!session.is_held_offline(hash1));
+    assert!(!session.is_offline_hold_waking(&hash1));
+    // Verify upstream1 slot was released by filling MAX_JIT_OFFLINE_HOLDS_PER_UPSTREAM entries.
+    let mut quota_session = JitSession::new(JitChannelConfig {
+        service_enabled: true,
+        offline_hold_seconds: 60,
+        registration_ttl_seconds: 60,
+        ..JitChannelConfig::default()
+    });
+    let quota_hash = Hash256::from([0x11u8; 32]);
+    assert_eq!(
+        quota_session.hold_offline_payment(
+            PersistedJitOfflineHold {
+                payment_hash: quota_hash,
+                peer,
+                deadline_ms: 50_000,
+                held_at_ms: 10_000,
+                needs_jit_open: true,
+            },
+            vec![upstream1]
+        ),
+        Ok(true)
+    );
+    let _ = quota_session.detach_with_bucket(quota_hash);
+    for i in 0..MAX_JIT_OFFLINE_HOLDS_PER_UPSTREAM {
+        let mut bytes = [0u8; 32];
+        bytes[..4].copy_from_slice(&(i as u32).to_be_bytes());
+        bytes[4] = 0x33;
+        assert_eq!(
+            quota_session.hold_offline_payment(
+                PersistedJitOfflineHold {
+                    payment_hash: Hash256::from(bytes),
+                    peer: gen_rand_fiber_public_key(),
+                    deadline_ms: 50_000,
+                    held_at_ms: 10_000,
+                    needs_jit_open: false,
+                },
+                vec![upstream1]
+            ),
+            Ok(true)
+        );
+    }
+
+    // Per-upstream cap prevents one sender from exhausting all global hold slots.
+    let mut up_session = JitSession::new(JitChannelConfig {
+        service_enabled: true,
+        offline_hold_seconds: 60,
+        registration_ttl_seconds: 60,
+        ..JitChannelConfig::default()
+    });
+    let attacker_upstream = gen_rand_fiber_public_key();
+    for i in 0..MAX_JIT_OFFLINE_HOLDS_PER_UPSTREAM {
+        let mut bytes = [0u8; 32];
+        bytes[..4].copy_from_slice(&(i as u32).to_be_bytes());
+        bytes[4] = 0x55;
+        assert_eq!(
+            up_session.hold_offline_payment(
+                PersistedJitOfflineHold {
+                    payment_hash: Hash256::from(bytes),
+                    peer: gen_rand_fiber_public_key(),
+                    deadline_ms: 50_000,
+                    held_at_ms: 10_000,
+                    needs_jit_open: false,
+                },
+                vec![attacker_upstream]
+            ),
+            Ok(true)
+        );
+    }
+    assert!(up_session
+        .hold_offline_payment(
+            PersistedJitOfflineHold {
+                payment_hash: Hash256::from([0x77u8; 32]),
+                peer: gen_rand_fiber_public_key(),
+                deadline_ms: 50_000,
+                held_at_ms: 10_000,
+                needs_jit_open: false,
+            },
+            vec![attacker_upstream]
+        )
+        .is_err());
+
+    // Total cap is enforced across peers.
+    for i in 0..MAX_JIT_OFFLINE_HOLDS_TOTAL {
+        let mut bytes = [0u8; 32];
+        bytes[..4].copy_from_slice(&(i as u32).to_be_bytes());
+        bytes[4] = 0xAA;
+        let p = gen_rand_fiber_public_key();
+        let res = session.hold_offline_payment(
+            PersistedJitOfflineHold {
+                payment_hash: Hash256::from(bytes),
+                peer: p,
+                deadline_ms: 50_000,
+                held_at_ms: 10_000,
+                needs_jit_open: true,
+            },
+            vec![],
+        );
+        if i < MAX_JIT_OFFLINE_HOLDS_TOTAL - (MAX_JIT_OFFLINE_HOLDS_PER_PEER - 1) {
+            assert_eq!(res, Ok(true));
+        } else {
+            assert!(res.is_err());
+        }
+    }
+}
+
+#[test]
+fn store_jit_offline_prefixes_roundtrip_and_validate_with_udt_script() {
+    use crate::fiber::graph::NetworkGraphStateStore;
+    use fiber_types::{
+        PersistedJitAssetRegistration, PersistedJitOfflineHold, PersistedJitPeerRegistrations,
+    };
+
+    let (store, tmp_dir) = crate::tests::test_utils::generate_store();
+    let peer = gen_rand_fiber_public_key();
+    let udt_script = Script::new_builder().args([0xABu8; 32]).build();
+    let record = PersistedJitPeerRegistrations {
+        peer,
+        assets: vec![
+            PersistedJitAssetRegistration {
+                funding_udt_type_script: None,
+                max_amount: 100_000,
+                open_fee: 1_000,
+                min_amount: 500,
+                self_funded_reserve: true,
+                receiver_pays_open_fee: false,
+                expires_at_ms: 999_999,
+            },
+            PersistedJitAssetRegistration {
+                funding_udt_type_script: Some(udt_script),
+                max_amount: 50_000,
+                open_fee: 0,
+                min_amount: 1,
+                self_funded_reserve: false,
+                receiver_pays_open_fee: false,
+                expires_at_ms: 888_888,
+            },
+        ],
+        registered_at_ms: 1_000,
+        expires_at_ms: 999_999,
+    };
+    let hash = Hash256::from([0xCCu8; 32]);
+    let hold = PersistedJitOfflineHold {
+        payment_hash: hash,
+        peer,
+        deadline_ms: 50_000,
+        held_at_ms: 10_000,
+        needs_jit_open: true,
+    };
+    store.insert_jit_registration(record.clone());
+    store.insert_jit_offline_hold(hold.clone());
+    assert_eq!(store.get_jit_registration(&peer), Some(record.clone()));
+    assert_eq!(store.iter_jit_registrations(), vec![record.clone()]);
+    assert_eq!(store.get_jit_offline_hold(&hash), Some(hold.clone()));
+    assert_eq!(store.iter_jit_offline_holds(), vec![hold.clone()]);
+    drop(store);
+    assert!(crate::store::store_impl::check_validate(tmp_dir.as_ref()).is_ok());
+    let store = crate::store::store_impl::open_store(tmp_dir.as_ref()).expect("reopen store");
+    assert_eq!(store.get_jit_registration(&peer), Some(record));
+    assert_eq!(store.get_jit_offline_hold(&hash), Some(hold));
+    store.delete_jit_registration(&peer);
+    store.delete_jit_offline_hold(&hash);
+    assert!(store.get_jit_registration(&peer).is_none());
+    assert!(store.get_jit_offline_hold(&hash).is_none());
+}
+
+fn jit_registration_for_test(
+    max_amount: u128,
+    open_fee: u128,
+    min_amount: u128,
+    self_funded_reserve: bool,
+    receiver_pays_open_fee: bool,
+) -> crate::fiber::jit::JitRegistration {
+    crate::fiber::jit::JitRegistration {
+        funding_udt_type_script: None,
+        max_amount,
+        open_fee,
+        min_amount,
+        self_funded_reserve,
+        receiver_pays_open_fee,
+    }
+}

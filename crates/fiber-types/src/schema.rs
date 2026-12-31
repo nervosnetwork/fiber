@@ -25,6 +25,8 @@
 //! | 203          | (singleton)          | PersistedJit                |
 //! | 204          | Hash256              | PersistedPreBroadcastJit    |
 //! | 205          | Hash256              | PersistedJitReserveCredit   |
+//! | 206          | Pubkey               | PersistedJitPeerRegistrations |
+//! | 207          | Hash256              | PersistedJitOfflineHold     |
 //! | 232          | Payment_hash         | CchOrder                    |
 //! | 233          | Payment_hash         | CchReceiveBtcOrderCreation  |
 //! | 234          | Payment_hash         | CchSendBtcOrderCreation    |
@@ -68,6 +70,10 @@ pub const JIT_TRACKING_PREFIX: u8 = 203;
 pub const JIT_PRE_BROADCAST_PREFIX: u8 = 204;
 /// Receiver-side JIT reserve credit and 0-conf confirmation gate keyed by channel id.
 pub const JIT_RESERVE_CREDIT_PREFIX: u8 = 205;
+/// Persisted per-peer JIT registrations with TTL metadata keyed by receiver pubkey.
+pub const JIT_PERSISTED_REGISTRATION_PREFIX: u8 = 206;
+/// Persisted offline hold record for an incoming trampoline payment keyed by payment hash.
+pub const JIT_OFFLINE_HOLD_PREFIX: u8 = 207;
 /// Original keys and bytes of safely retired V1 records; never loaded by the V2 runtime.
 pub const ARCHIVED_V1_PREFIX: u8 = 240;
 #[cfg(feature = "watchtower")]

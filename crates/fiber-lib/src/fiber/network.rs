@@ -71,6 +71,7 @@ use super::graph::{ChannelInfo, NetworkGraph, NetworkGraphStateStore, OwnedChann
 use super::jit::{
     channel_confirmation_slack_ms, jit_channel_funding_amount,
     jit_self_funded_channel_funding_amount, IpBucket, JitInboundOpen, JitRegistration, JitSession,
+    JIT_OFFLINE_HOLD_SAFETY_MARGIN_MS, POST_READY_SLACK_MS,
 };
 use super::types::{
     BroadcastMessageWithTimestamp, FiberMessage, ForwardTlcResult, GossipMessage, Init,
@@ -151,10 +152,10 @@ use fiber_types::{
     ChannelState, ChannelTlcInfo, CloseFlags, EcdsaSignature, EntityHex, FeatureVector, Hash256,
     InMemorySigner, NegotiatingFundingFlags, NodeAnnouncement, PaymentCustomRecords,
     PaymentSession, PaymentStatus, PeeledPaymentOnionPacket, PersistedJitCarveOut,
-    PersistedPreBroadcastJit, PersistentNetworkActorState, PrevTlcInfo, Privkey, Pubkey,
-    PublicChannelInfo, RemoveTlcFulfill, RemoveTlcReason, RetryableTlcOperation, RevocationData,
-    RouterHop, SettlementData, ShutdownSettlementRecord, ShuttingDownFlags, TLCId, TlcErr,
-    TlcErrPacket, TlcErrorCode, UdtCfgInfos, WatchChannelKeys, NO_SHARED_SECRET,
+    PersistedJitOfflineHold, PersistedPreBroadcastJit, PersistentNetworkActorState, PrevTlcInfo,
+    Privkey, Pubkey, PublicChannelInfo, RemoveTlcFulfill, RemoveTlcReason, RetryableTlcOperation,
+    RevocationData, RouterHop, SettlementData, ShutdownSettlementRecord, ShuttingDownFlags, TLCId,
+    TlcErr, TlcErrPacket, TlcErrorCode, UdtCfgInfos, WatchChannelKeys, NO_SHARED_SECRET,
 };
 
 pub const FIBER_PROTOCOL_ID: ProtocolId = ProtocolId::new(42);
@@ -1274,6 +1275,8 @@ pub enum FiberActorCommand {
     ),
     /// A received TLC was removed. Drop a JIT open that was waiting on it.
     JitUpstreamTlcRemoved(Hash256),
+    /// Deadline reached for an incoming payment held while its JIT receiver was offline.
+    JitOfflineHoldTimeout(Hash256),
     // Open a channel to a peer.
     OpenChannel(
         OpenChannelCommand,
@@ -2249,6 +2252,7 @@ where
             },
             jit_retry_delay_ms: Default::default(),
             jit_retry_armed: Default::default(),
+            jit_offline_hold_timers: Default::default(),
             trampoline_probe_failures: Default::default(),
             jit_rejection_probe_failures: Default::default(),
         }
@@ -2450,8 +2454,12 @@ where
                 return Err(Error::InvalidPeerMessage("unexpected Init".to_string()));
             }
             FiberMessage::JitChannelRegister(register) => {
+                let asset = register.funding_udt_type_script.clone();
                 if state.on_jit_channel_register(peer_pubkey, JitRegistration::from(register)) {
                     let network_graph = self.network_graph.clone();
+                    state
+                        .wake_offline_jit_holds_for_asset(&myself, peer_pubkey, &asset)
+                        .await;
                     state
                         .resume_waiting_jit_payments(&myself, peer_pubkey, network_graph)
                         .await;
@@ -2930,10 +2938,17 @@ where
                 let is_down =
                     matches!(owned_channel_update_event, OwnedChannelUpdateEvent::Down(_));
                 let is_up = matches!(owned_channel_update_event, OwnedChannelUpdateEvent::Up(_));
+                let up_outpoint = match &owned_channel_update_event {
+                    OwnedChannelUpdateEvent::Up(info) => Some(info.channel_outpoint.clone()),
+                    _ => None,
+                };
                 graph_write_guard.process_owned_channel_update_event(owned_channel_update_event);
                 drop(graph_write_guard);
                 if is_down {
                     debug!("Owned channel is down");
+                }
+                if let Some(outpoint) = up_outpoint {
+                    state.wake_existing_channel_waits(&myself, &outpoint);
                 }
                 if is_up && !state.pending_mpp_recoveries.is_empty() {
                     match decide_mpp_recovery_scan(
@@ -2983,7 +2998,7 @@ where
             }
             FiberActorEvent::PaymentActorStopped(session_key, actor_id, last_error_packet) => {
                 let payment_hash = session_key.payment_hash;
-                let was_reserved_jit = state.jit.tracks_payment(payment_hash);
+                let was_reserved_jit = state.jit.tracks_open_or_reservation(payment_hash);
                 let jit_peer = state.jit.peer_for_payment(payment_hash);
                 if state.pending_mpp_recoveries.contains(&session_key)
                     && self
@@ -4035,7 +4050,8 @@ where
             | FiberActorCommand::PreBroadcastJitTimeout(..)
             | FiberActorCommand::BroadcastPreBroadcastJit(..)
             | FiberActorCommand::GetJitInvoiceTerms(..)
-            | FiberActorCommand::JitUpstreamTlcRemoved(..)) => {
+            | FiberActorCommand::JitUpstreamTlcRemoved(..)
+            | FiberActorCommand::JitOfflineHoldTimeout(..)) => {
                 Box::pin(self.handle_payment_command(myself, state, command))
             }
             command @ (FiberActorCommand::UpdateChannelFunding(..)
@@ -4936,6 +4952,15 @@ where
                         .drain_jit_pumps(&myself, self.network_graph.clone())
                         .await;
                 }
+            }
+            FiberActorCommand::JitOfflineHoldTimeout(payment_hash) => {
+                state
+                    .handle_jit_offline_hold_timeout(
+                        &myself,
+                        payment_hash,
+                        self.network_graph.clone(),
+                    )
+                    .await;
             }
             _ => unreachable!("unexpected payment command"),
         }
@@ -6930,6 +6955,21 @@ where
                 None,
             ));
         }
+        // Refuse to forward a single-part payment whose persisted session has already been
+        // finalized (e.g. failed by JitOfflineHoldTimeout while PaymentActor was still building
+        // its route).
+        if let Some(session) = state.store.get_payment_session(payment_hash) {
+            if !session.request.allow_mpp && session.status.is_final() {
+                error!(
+                    "Refusing to forward payment {:?} because its session is already {:?}",
+                    payment_hash, session.status
+                );
+                return Err(TlcErr::new_node_fail(
+                    TlcErrorCode::TemporaryNodeFailure,
+                    state.get_public_key(),
+                ));
+            }
+        }
         // Only a payment JIT is tracking is tied to its incoming TLC. An ordinary
         // trampoline forward, including one that already succeeded one MPP part,
         // must still be able to send.
@@ -7009,6 +7049,33 @@ where
             let network_graph = self.network_graph.clone();
             state.drain_jit_pumps(&myself, network_graph).await;
             return;
+        }
+        if state.jit.is_parked_offline(payment_hash) {
+            return;
+        }
+        if let Some(hold) = state.jit.offline_hold(&payment_hash).cloned() {
+            if now_timestamp_as_millis_u64() >= hold.deadline_ms {
+                let _ = myself.send_message(FiberActorMessage::new_command(
+                    FiberActorCommand::JitOfflineHoldTimeout(payment_hash),
+                ));
+                return;
+            }
+            let can_forward =
+                state
+                    .store
+                    .get_payment_session(payment_hash)
+                    .is_some_and(|session| {
+                        state.peer_asset_channel_can_forward(
+                            &hold.peer,
+                            session.request.amount,
+                            payment_hash,
+                            &session.request.udt_type_script,
+                        )
+                    });
+            if !can_forward {
+                state.jit.clear_offline_hold_waking(&payment_hash);
+                return;
+            }
         }
         if state.jit_retry_should_wait(payment_hash) {
             if !state.jit_retry_armed.insert(payment_hash) {
@@ -7102,12 +7169,31 @@ where
                     payment_hash,
                     &udt_type_script,
                 );
-                let registered_for_asset = state.jit.serves_asset(&next_node_id, &udt_type_script);
+                let peer_online = state.is_peer_available(&next_node_id);
+                let peer_has_live_reg =
+                    peer_online && state.jit.serves_asset(&next_node_id, &udt_type_script);
+                let peer_rejected_jit_feature = state
+                    .p2p_peer_features
+                    .get(&next_node_id)
+                    .is_some_and(|features| !features.supports_jit_channel());
+                let offline_jit_holdable = !peer_online
+                    && !peer_has_live_reg
+                    && !peer_rejected_jit_feature
+                    && state.jit.config().offline_hold_enabled()
+                    && state
+                        .jit
+                        .serves_persisted_asset(&next_node_id, &udt_type_script, now_ms);
+                let registered_for_asset = peer_has_live_reg || offline_jit_holdable;
                 let receiver_pays_open_fee = udt_type_script.is_none()
-                    && state.jit.peer_receiver_pays_open_fee(&next_node_id);
+                    && registered_for_asset
+                    && state
+                        .jit
+                        .effective_peer_receiver_pays_open_fee(&next_node_id, now_ms);
                 let meets_min_amount = match udt_type_script.as_ref() {
                     None => {
-                        amount_to_forward >= state.jit.config().min_amount.max(state.tlc_min_value)
+                        state.jit.config().serves_ckb()
+                            && amount_to_forward
+                                >= state.jit.config().min_amount.max(state.tlc_min_value)
                     }
                     Some(script) => state
                         .jit
@@ -7119,20 +7205,24 @@ where
                 let jit_open_eligible = !has_asset_channel
                     && state.jit.service_enabled()
                     && registered_for_asset
-                    && state.is_peer_available(&next_node_id)
+                    && (peer_online || offline_jit_holdable)
                     && meets_min_amount
                     && tlc_expiry_limit >= min_expiry_limit
-                    && !state.jit.amount_exceeds_registration(
+                    && !state.jit.effective_amount_exceeds_registration(
                         &next_node_id,
                         &udt_type_script,
                         amount_to_forward,
+                        now_ms,
                     );
                 let allow_equal_fee = if !jit_open_eligible {
                     false
                 } else if udt_type_script.is_some() {
                     true
                 } else {
-                    state.jit.allows_zero_open_fee(&next_node_id) || receiver_pays_open_fee
+                    state
+                        .jit
+                        .effective_allows_zero_open_fee(&next_node_id, now_ms)
+                        || receiver_pays_open_fee
                 };
                 if incoming_amount < amount_to_forward
                     || (incoming_amount == amount_to_forward && !allow_equal_fee)
@@ -8870,6 +8960,10 @@ pub struct FiberActorState<S, C> {
     jit: JitSession,
     jit_retry_delay_ms: HashMap<Hash256, u64>,
     jit_retry_armed: HashSet<Hash256>,
+    jit_offline_hold_timers: HashMap<
+        Hash256,
+        ractor::concurrency::JoinHandle<Result<(), ractor::MessagingErr<FiberActorMessage>>>,
+    >,
     trampoline_probe_failures: HashMap<Pubkey, VecDeque<u64>>,
     jit_rejection_probe_failures: HashMap<Pubkey, VecDeque<u64>>,
 }
@@ -9286,6 +9380,9 @@ where
         );
         self.fiber.p2p_peer_features.remove(&remote_pubkey);
         self.fiber.p2p_peer_ips.remove(&remote_pubkey);
+        self.fiber
+            .jit
+            .clear_offline_hold_waking_for_peer(&remote_pubkey);
         if self.fiber.jit.clear_session(remote_pubkey) {
             debug_event!(self.fiber.network, "JitChannelUnregistered");
         }
@@ -9529,6 +9626,40 @@ where
             self.fiber.p2p_peer_ips.insert(peer_pubkey, ip);
         }
         info.features = Some(init_msg.features);
+        if !info
+            .features
+            .as_ref()
+            .is_some_and(|features| features.supports_jit_channel())
+        {
+            let removed = self.fiber.jit.remove_persisted_registration(&peer_pubkey);
+            if removed
+                || self
+                    .fiber
+                    .store
+                    .get_jit_registration(&peer_pubkey)
+                    .is_some()
+            {
+                self.fiber.store.delete_jit_registration(&peer_pubkey);
+            }
+            for hold in self.fiber.jit.offline_holds_for_peer(&peer_pubkey) {
+                if !hold.needs_jit_open || self.fiber.jit.is_offline_hold_waking(&hold.payment_hash)
+                {
+                    continue;
+                }
+                let in_progress = self
+                    .fiber
+                    .store
+                    .get_payment_session(hold.payment_hash)
+                    .is_some_and(|s| self.fiber.session_has_active_forward(&s));
+                if in_progress {
+                    continue;
+                }
+                self.fiber.clear_offline_hold(&hold.payment_hash);
+                self.fiber
+                    .fail_jit_payment(hold.payment_hash, "peer disabled JIT channels")
+                    .await;
+            }
+        }
         debug_event!(FiberActorRef::from_network(&myself), "PeerInit");
         self.fiber
             .maybe_send_jit_channel_register(peer_pubkey)
@@ -9544,7 +9675,15 @@ where
         } else {
             let mut any_registered = false;
             for register in pending_registers {
+                let asset = register.funding_udt_type_script.clone();
                 if self.fiber.apply_jit_channel_register(peer_pubkey, register) {
+                    self.fiber
+                        .wake_offline_jit_holds_for_asset(
+                            &FiberActorRef::from_network(&myself),
+                            peer_pubkey,
+                            &asset,
+                        )
+                        .await;
                     any_registered = true;
                 }
             }
@@ -9680,6 +9819,81 @@ where
             return;
         };
         let peer = channel.get_remote_pubkey();
+        let asset = channel.funding_udt_type_script.clone();
+        let now_ms = now_timestamp_as_millis_u64();
+        for hold in self.jit.offline_holds_for_peer(&peer) {
+            let Some(session) = self.store.get_payment_session(hold.payment_hash) else {
+                self.clear_offline_hold(&hold.payment_hash);
+                continue;
+            };
+            if session.status.is_final() {
+                self.clear_offline_hold(&hold.payment_hash);
+                continue;
+            }
+            if session.request.udt_type_script != asset {
+                continue;
+            }
+            if !self
+                .jit
+                .allows_channel_for_payment(channel_id, hold.payment_hash)
+                || !self.peer_asset_channel_can_forward(
+                    &peer,
+                    session.request.amount,
+                    hold.payment_hash,
+                    &asset,
+                )
+            {
+                continue;
+            }
+            if now_ms >= hold.deadline_ms {
+                let payment_hash = hold.payment_hash;
+                let _ = myself.send_message(FiberActorMessage::new_command(
+                    FiberActorCommand::JitOfflineHoldTimeout(payment_hash),
+                ));
+                continue;
+            }
+            let retrying_attempts: Vec<u64> = session
+                .attempts()
+                .filter(|attempt| attempt.is_retrying())
+                .map(|attempt| attempt.id)
+                .collect();
+            if self.session_has_active_forward(&session) {
+                continue;
+            }
+            let session_key = PaymentSessionKey::from(hold.payment_hash);
+            if self.jit.is_offline_hold_waking(&hold.payment_hash)
+                && self.inflight_payments.contains_key(&session_key)
+            {
+                continue;
+            }
+            // Phoenix / LSP2 style: keep the persisted offline hold and its deadline intact
+            // until forwarding actually proceeds/settles, so a disconnect or restart mid-wake
+            // automatically resumes parked with the original deadline.
+            self.jit.mark_offline_hold_waking(hold.payment_hash);
+            self.jit_retry_delay_ms.remove(&hold.payment_hash);
+            self.jit_retry_armed.remove(&hold.payment_hash);
+            if retrying_attempts.is_empty() {
+                if let Err(err) = myself.send_message(FiberActorMessage::new_event(
+                    FiberActorEvent::RetrySendPayment(session_key, None),
+                )) {
+                    debug!(
+                        "Failed to wake offline-held payment {:?} for peer {:?}: {:?}",
+                        hold.payment_hash, peer, err
+                    );
+                }
+            } else {
+                for attempt_id in retrying_attempts {
+                    if let Err(err) = myself.send_message(FiberActorMessage::new_event(
+                        FiberActorEvent::RetrySendPayment(session_key, Some(attempt_id)),
+                    )) {
+                        debug!(
+                            "Failed to wake retrying attempt {} of offline-held payment {:?}: {:?}",
+                            attempt_id, hold.payment_hash, err
+                        );
+                    }
+                }
+            }
+        }
         for payment_hash in self.jit.waiting_existing_for_peer(&peer) {
             // The next hop is back. Check it now instead of waiting out a long backoff.
             self.jit_retry_delay_ms.remove(&payment_hash);
@@ -12660,6 +12874,8 @@ where
         state.promote_authorized_pre_broadcast_jits();
         let payment_hashes = state.restore_persisted_offline_channels().await;
         state.restore_persisted_jit();
+        let fiber_myself = FiberActorRef::from_fiber(&myself);
+        state.restore_persisted_jit_offline_state(&fiber_myself);
         state.recover_pre_broadcast_jits().await;
         myself.send_interval(CHECK_CHANNELS_INTERVAL, || {
             FiberActorMessage::new_command(FiberActorCommand::CheckChannels)
@@ -12667,7 +12883,6 @@ where
         myself.send_interval(CHECK_CHANNELS_SHUTDOWN_INTERVAL, || {
             FiberActorMessage::new_command(FiberActorCommand::CheckChannelsShutdown)
         });
-        let fiber_myself = FiberActorRef::from_fiber(&myself);
         self.core
             .recover_persisted_payments(&fiber_myself, state, payment_hashes)
             .await;
@@ -13168,6 +13383,10 @@ where
         state.fiber.promote_authorized_pre_broadcast_jits();
         let payment_hashes = state.fiber.restore_persisted_offline_channels().await;
         state.fiber.restore_persisted_jit();
+        let fiber_myself = FiberActorRef::from_network(&myself);
+        state
+            .fiber
+            .restore_persisted_jit_offline_state(&fiber_myself);
         state.fiber.recover_pre_broadcast_jits().await;
 
         // MAINTAINING_CONNECTIONS_INTERVAL is long, we need to trigger when start
@@ -13186,7 +13405,6 @@ where
             NetworkActorMessage::new_command(FiberActorCommand::CheckChannelsShutdown)
         });
 
-        let fiber_myself = FiberActorRef::from_network(&myself);
         self.core
             .recover_persisted_payments(&fiber_myself, &mut state.fiber, payment_hashes)
             .await;
@@ -14264,6 +14482,252 @@ where
         self.persist_jit();
     }
 
+    fn upstream_peers_for_session(&self, session: &PaymentSession) -> Vec<Pubkey> {
+        let mut peers = Vec::new();
+        if let Some(context) = session.request.trampoline_context.as_ref() {
+            for prev in &context.previous_tlcs {
+                if let Some(peer) = self
+                    .peer_channel_index
+                    .get_peer_by_channel_id(&prev.prev_channel_id)
+                {
+                    if !peers.contains(&peer) {
+                        peers.push(peer);
+                    }
+                }
+            }
+        }
+        peers
+    }
+
+    fn session_has_active_forward(&self, session: &PaymentSession) -> bool {
+        session.has_outstanding_channel_work(&self.store)
+            || (!session.status.is_final()
+                && session
+                    .attempts()
+                    .any(|attempt| !attempt.status.is_final() && !attempt.is_retrying()))
+    }
+
+    fn schedule_offline_hold_timer(
+        &mut self,
+        myself: &FiberActorRef,
+        payment_hash: Hash256,
+        delay_ms: u64,
+    ) {
+        self.abort_offline_hold_timer(&payment_hash);
+        let handle = myself.send_after(Duration::from_millis(delay_ms), move || {
+            FiberActorMessage::new_command(FiberActorCommand::JitOfflineHoldTimeout(payment_hash))
+        });
+        self.jit_offline_hold_timers.insert(payment_hash, handle);
+    }
+
+    fn abort_offline_hold_timer(&mut self, payment_hash: &Hash256) {
+        if let Some(handle) = self.jit_offline_hold_timers.remove(payment_hash) {
+            handle.abort();
+        }
+    }
+
+    fn clear_offline_hold(&mut self, payment_hash: &Hash256) {
+        self.abort_offline_hold_timer(payment_hash);
+        let removed = self.jit.remove_offline_hold(payment_hash).is_some();
+        if removed {
+            self.store.delete_jit_offline_hold(payment_hash);
+        }
+    }
+
+    fn restore_persisted_jit_offline_state(&mut self, myself: &FiberActorRef) {
+        let now_ms = now_timestamp_as_millis_u64();
+        for record in self.store.iter_jit_registrations() {
+            if record.expires_at_ms <= now_ms {
+                self.store.delete_jit_registration(&record.peer);
+            } else if self.jit.config().offline_hold_enabled() {
+                let peer = record.peer;
+                let has_channel_history = !self.store.get_channel_ids_by_pubkey(&peer).is_empty();
+                if !self
+                    .jit
+                    .restore_persisted_registration(record, has_channel_history, now_ms)
+                {
+                    self.store.delete_jit_registration(&peer);
+                }
+            }
+        }
+        for hold in self.store.iter_jit_offline_holds() {
+            let payment_hash = hold.payment_hash;
+            if !self.jit_upstream_still_held(payment_hash) || self.jit.tracks_payment(payment_hash)
+            {
+                self.store.delete_jit_offline_hold(&payment_hash);
+                continue;
+            }
+            let upstream_peers = self
+                .store
+                .get_payment_session(payment_hash)
+                .map(|s| self.upstream_peers_for_session(&s))
+                .unwrap_or_default();
+            if !self.jit.config().offline_hold_enabled() || hold.deadline_ms <= now_ms {
+                let mut expired = hold;
+                expired.deadline_ms = 0;
+                self.jit.restore_offline_hold(expired, upstream_peers);
+                let _ = myself.send_message(FiberActorMessage::new_command(
+                    FiberActorCommand::JitOfflineHoldTimeout(payment_hash),
+                ));
+                continue;
+            }
+            let delay_ms = hold.deadline_ms.saturating_sub(now_ms);
+            self.jit.restore_offline_hold(hold, upstream_peers);
+            self.schedule_offline_hold_timer(myself, payment_hash, delay_ms);
+        }
+    }
+
+    async fn park_offline_jit_payment(
+        &mut self,
+        myself: &FiberActorRef,
+        hold: PersistedJitOfflineHold,
+        upstream_peers: Vec<Pubkey>,
+    ) -> Result<bool, &'static str> {
+        let payment_hash = hold.payment_hash;
+        let target = hold.peer;
+        let deadline_ms = hold.deadline_ms;
+        let needs_jit_open = hold.needs_jit_open;
+        let delay_ms = deadline_ms.saturating_sub(hold.held_at_ms);
+        let inserted = self
+            .jit
+            .hold_offline_payment(hold.clone(), upstream_peers)?;
+        if inserted {
+            self.store.insert_jit_offline_hold(hold);
+            self.schedule_offline_hold_timer(myself, payment_hash, delay_ms);
+            info!(
+                peer = ?target,
+                payment_hash = ?payment_hash,
+                deadline_ms,
+                needs_jit_open,
+                "Held incoming payment for offline JIT peer"
+            );
+            debug_event!(self.network, "JitOfflinePaymentHeld");
+        }
+        Ok(inserted)
+    }
+
+    async fn wake_offline_jit_holds_for_asset(
+        &mut self,
+        myself: &FiberActorRef,
+        peer: Pubkey,
+        registered_asset: &Option<Script>,
+    ) {
+        let holds = self.jit.offline_holds_for_peer(&peer);
+        if holds.is_empty() {
+            return;
+        }
+        let now_ms = now_timestamp_as_millis_u64();
+        let mut promoted = Vec::new();
+        let mut persisted_changed = false;
+        for hold in holds {
+            let Some(session) = self.store.get_payment_session(hold.payment_hash) else {
+                self.clear_offline_hold(&hold.payment_hash);
+                continue;
+            };
+            if session.status.is_final() {
+                self.clear_offline_hold(&hold.payment_hash);
+                continue;
+            }
+            if &session.request.udt_type_script != registered_asset {
+                continue;
+            }
+            if self.jit.is_offline_hold_waking(&hold.payment_hash)
+                || self.session_has_active_forward(&session)
+            {
+                continue;
+            }
+            if !hold.needs_jit_open
+                && self.peer_has_asset_channel(
+                    &peer,
+                    session.request.amount,
+                    hold.payment_hash,
+                    registered_asset,
+                )
+            {
+                // Existing channel is present; let wake_existing_channel_waits dispatch it.
+                continue;
+            }
+            if now_ms >= hold.deadline_ms {
+                self.clear_offline_hold(&hold.payment_hash);
+                debug_event!(self.network, "JitOfflinePaymentTimedOut");
+                self.fail_jit_payment(
+                    hold.payment_hash,
+                    "offline JIT receiver did not reconnect before hold deadline",
+                )
+                .await;
+                continue;
+            }
+            if !self.jit_upstream_still_held(hold.payment_hash) {
+                self.clear_offline_hold(&hold.payment_hash);
+                self.fail_jit_payment(hold.payment_hash, "upstream TLC is no longer held")
+                    .await;
+                continue;
+            }
+            if !self.jit.enqueue(peer, hold.payment_hash) {
+                self.clear_offline_hold(&hold.payment_hash);
+                self.fail_jit_payment(hold.payment_hash, "JIT payment queue limit reached")
+                    .await;
+                continue;
+            }
+            promoted.push(hold.payment_hash);
+            persisted_changed = true;
+            self.jit.schedule_pump(peer);
+            let _ = myself;
+        }
+        // Monotonic hand-off: durably persist PersistedJit.queued BEFORE deleting
+        // JIT_OFFLINE_HOLD_PREFIX so a crash never leaves a payment in neither table.
+        if persisted_changed {
+            self.persist_jit();
+            for payment_hash in promoted {
+                self.clear_offline_hold(&payment_hash);
+            }
+        }
+    }
+
+    async fn handle_jit_offline_hold_timeout(
+        &mut self,
+        myself: &FiberActorRef,
+        payment_hash: Hash256,
+        network_graph: Arc<RwLock<NetworkGraph<S>>>,
+    ) {
+        self.jit_offline_hold_timers.remove(&payment_hash);
+        let Some(hold) = self.jit.offline_hold(&payment_hash).cloned() else {
+            return;
+        };
+        let now_ms = now_timestamp_as_millis_u64();
+        if now_ms < hold.deadline_ms {
+            let delay_ms = hold.deadline_ms.saturating_sub(now_ms);
+            self.schedule_offline_hold_timer(myself, payment_hash, delay_ms);
+            return;
+        }
+        let Some(session) = self.store.get_payment_session(payment_hash) else {
+            self.clear_offline_hold(&payment_hash);
+            return;
+        };
+        if session.status.is_final() || self.session_has_active_forward(&session) {
+            self.clear_offline_hold(&payment_hash);
+            return;
+        }
+        if self.jit.is_offline_hold_waking(&payment_hash)
+            && self
+                .inflight_payments
+                .contains_key(&PaymentSessionKey::from(payment_hash))
+        {
+            // Defer instead of racing an active PaymentActor that is building a route / creating
+            // an attempt for this woken hold.
+            self.schedule_offline_hold_timer(myself, payment_hash, 500);
+            return;
+        }
+        self.clear_offline_hold(&payment_hash);
+        debug_event!(self.network, "JitOfflinePaymentTimedOut");
+        self.fail_jit_payment(
+            payment_hash,
+            "offline JIT receiver did not reconnect before hold deadline",
+        )
+        .await;
+        self.drain_jit_pumps(myself, network_graph).await;
+    }
+
     fn restore_jit_channel(
         &mut self,
         peer: Pubkey,
@@ -14533,6 +14997,7 @@ where
         // Every finished payment reaches here. The store snapshot only changes
         // when this payment held an open, a queue entry, or a reservation.
         let persisted = self.jit.tracks_payment(payment_hash);
+        self.clear_offline_hold(&payment_hash);
         self.jit_retry_delay_ms.remove(&payment_hash);
         self.jit_retry_armed.remove(&payment_hash);
         self.jit.forget_direct_retry(payment_hash);
@@ -14643,6 +15108,7 @@ where
                 return;
             }
         }
+        self.clear_offline_hold(&payment_hash);
         self.jit_retry_delay_ms.remove(&payment_hash);
         self.jit_retry_armed.remove(&payment_hash);
         self.jit.forget_direct_retry(payment_hash);
@@ -14849,6 +15315,9 @@ where
             self.finish_jit_payment(payment_hash).await;
             return None;
         }
+        if self.session_has_active_forward(&session) {
+            return None;
+        }
         if session.request.allow_mpp || session.request.max_parts.is_some_and(|parts| parts > 1) {
             self.fail_jit_payment(
                 payment_hash,
@@ -14867,6 +15336,38 @@ where
         let has_asset_channel = self.peer_has_asset_channel(&target, amount, payment_hash, &asset);
         let channel_can_forward =
             self.peer_asset_channel_can_forward(&target, amount, payment_hash, &asset);
+        let now_ms = now_timestamp_as_millis_u64();
+        let upstream_peers = self.upstream_peers_for_session(&session);
+        let peer_ready = self.jit.service_enabled()
+            && self.jit.serves_asset(&target, &asset)
+            && self.is_peer_available(&target)
+            && self
+                .p2p_peer_features
+                .get(&target)
+                .is_some_and(|features| features.supports_jit_channel());
+        if let Some(hold) = self.jit.offline_hold(&payment_hash).cloned() {
+            if now_ms >= hold.deadline_ms {
+                self.clear_offline_hold(&payment_hash);
+                debug_event!(self.network, "JitOfflinePaymentTimedOut");
+                self.fail_jit_payment(
+                    payment_hash,
+                    "offline JIT receiver did not reconnect before hold deadline",
+                )
+                .await;
+                return None;
+            }
+            if channel_can_forward {
+                self.jit.mark_offline_hold_waking(payment_hash);
+            } else if hold.needs_jit_open && peer_ready {
+                // Keep hold persisted until open_planned_jit_channel records and persists the open
+                // (or fail_jit_payment clears it).
+            } else if !hold.needs_jit_open && !has_asset_channel {
+                self.clear_offline_hold(&payment_hash);
+            } else {
+                self.jit.clear_offline_hold_waking(&payment_hash);
+                return None;
+            }
+        }
         if channel_can_forward && self.jit.begin_direct_retry(payment_hash) {
             self.jit.clear_existing_channel_wait(payment_hash);
             self.jit.release_queued(&target, payment_hash);
@@ -14879,6 +15380,66 @@ where
             return None;
         }
         if has_asset_channel && !channel_can_forward {
+            if self.jit.config().offline_hold_enabled() && !self.is_peer_available(&target) {
+                if upstream_peers
+                    .iter()
+                    .any(|peer| self.jit_rejection_probe_rate_limited(peer, now_ms))
+                {
+                    self.fail_jit_payment(payment_hash, "JIT probe rate limit exceeded")
+                        .await;
+                    return None;
+                }
+                if asset.is_none() && amount < self.tlc_min_value.max(1_000) {
+                    self.record_jit_rejection_probe_failure(&session);
+                    self.fail_jit_payment(payment_hash, "amount is below offline hold minimum")
+                        .await;
+                    return None;
+                }
+                let max_outgoing_abs = session
+                    .request
+                    .trampoline_context
+                    .as_ref()
+                    .and_then(|context| context.max_outgoing_tlc_expiry)
+                    .unwrap_or_else(|| now_ms.saturating_add(session.request.tlc_expiry_limit));
+                let needed_after_wake_ms =
+                    POST_READY_SLACK_MS.saturating_add(session.request.final_tlc_expiry_delta);
+                let session_deadline_cap = session
+                    .created_at
+                    .saturating_add(self.jit.config().offline_hold_ms());
+                let max_safe_deadline = max_outgoing_abs
+                    .saturating_sub(needed_after_wake_ms)
+                    .min(session_deadline_cap);
+                if max_safe_deadline <= now_ms {
+                    self.record_jit_rejection_probe_failure(&session);
+                    self.fail_jit_payment(
+                        payment_hash,
+                        "remaining TLC expiry cannot cover offline hold",
+                    )
+                    .await;
+                    return None;
+                }
+                let deadline_ms = now_ms
+                    .saturating_add(self.jit.config().offline_hold_ms())
+                    .min(max_safe_deadline);
+                if let Err(reason) = self
+                    .park_offline_jit_payment(
+                        myself,
+                        PersistedJitOfflineHold {
+                            payment_hash,
+                            peer: target,
+                            deadline_ms,
+                            held_at_ms: now_ms,
+                            needs_jit_open: false,
+                        },
+                        upstream_peers.clone(),
+                    )
+                    .await
+                {
+                    self.record_jit_rejection_probe_failure(&session);
+                    self.fail_jit_payment(payment_hash, reason).await;
+                }
+                return None;
+            }
             // The channel exists but is not reestablished. Wait for it instead
             // of charging an open fee or starting another channel.
             self.jit.wait_for_existing_channel(payment_hash, target);
@@ -14896,22 +15457,6 @@ where
             return None;
         }
 
-        let now_ms = now_timestamp_as_millis_u64();
-        let upstream_peers: Vec<Pubkey> = session
-            .request
-            .trampoline_context
-            .as_ref()
-            .map(|context| {
-                context
-                    .previous_tlcs
-                    .iter()
-                    .filter_map(|prev| {
-                        self.peer_channel_index
-                            .get_peer_by_channel_id(&prev.prev_channel_id)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
         if upstream_peers
             .iter()
             .any(|peer| self.jit_rejection_probe_rate_limited(peer, now_ms))
@@ -14921,17 +15466,279 @@ where
             return None;
         }
 
-        let peer_ready = self.jit.service_enabled()
-            && self.jit.serves_asset(&target, &asset)
-            && self.is_peer_available(&target)
-            && self
+        if !peer_ready {
+            let peer_rejected_jit_feature = self
                 .p2p_peer_features
                 .get(&target)
-                .is_some_and(|features| features.supports_jit_channel());
-        if !peer_ready {
-            self.record_jit_rejection_probe_failure(&session);
-            self.fail_jit_payment(payment_hash, "Failed to build route, no path found")
+                .is_some_and(|features| !features.supports_jit_channel());
+            let offline_hold_eligible = self.jit.config().offline_hold_enabled()
+                && !self.is_peer_available(&target)
+                && !peer_rejected_jit_feature
+                && self.jit.serves_persisted_asset(&target, &asset, now_ms);
+            if !offline_hold_eligible {
+                self.record_jit_rejection_probe_failure(&session);
+                self.fail_jit_payment(payment_hash, "Failed to build route, no path found")
+                    .await;
+                return None;
+            }
+            if self
+                .jit
+                .effective_amount_exceeds_registration(&target, &asset, amount, now_ms)
+            {
+                self.record_jit_rejection_probe_failure(&session);
+                self.fail_jit_payment(payment_hash, "amount exceeds receiver JIT maximum")
+                    .await;
+                return None;
+            }
+            if self.jit.is_in_open_cooldown(&target, now_ms) {
+                self.record_jit_rejection_probe_failure(&session);
+                self.fail_jit_payment(payment_hash, "JIT channel open cooldown active for peer")
+                    .await;
+                return None;
+            }
+            if asset.is_none() && amount < self.jit.config().min_amount.max(self.tlc_min_value) {
+                self.record_jit_rejection_probe_failure(&session);
+                self.fail_jit_payment(payment_hash, "amount is below JIT minimum")
+                    .await;
+                return None;
+            }
+            if let Some(script) = asset.as_ref() {
+                let Some(udt_policy) = self.jit.config().udt_policy(script) else {
+                    self.record_jit_rejection_probe_failure(&session);
+                    self.fail_jit_payment(payment_hash, "JIT UDT script is not configured")
+                        .await;
+                    return None;
+                };
+                if amount < udt_policy.min_amount {
+                    self.record_jit_rejection_probe_failure(&session);
+                    self.fail_jit_payment(payment_hash, "amount is below JIT UDT minimum")
+                        .await;
+                    return None;
+                }
+                if !check_udt_script(script) {
+                    self.record_jit_rejection_probe_failure(&session);
+                    self.fail_jit_payment(payment_hash, "JIT UDT script is not in udt_whitelist")
+                        .await;
+                    return None;
+                }
+                if amount > udt_policy.max_funding {
+                    self.record_jit_rejection_probe_failure(&session);
+                    self.fail_jit_payment(payment_hash, "JIT funding amount exceeds maximum")
+                        .await;
+                    return None;
+                }
+                let reserved =
+                    match reserved_capacity(&self.default_shutdown_script, &Some(script.clone())) {
+                        Ok(capacity) => capacity.as_u64(),
+                        Err(err) => {
+                            self.record_jit_rejection_probe_failure(&session);
+                            self.fail_jit_payment(
+                                payment_hash,
+                                &format!("failed to compute JIT reserved capacity: {err}"),
+                            )
+                            .await;
+                            return None;
+                        }
+                    };
+                let required_ckb_capacity =
+                    if self.peer_will_be_sponsored_for_reserve(&target, reserved) {
+                        reserved.saturating_mul(2)
+                    } else {
+                        reserved
+                    };
+                if required_ckb_capacity > udt_policy.ckb_capacity {
+                    self.record_jit_rejection_probe_failure(&session);
+                    self.fail_jit_payment(
+                        payment_hash,
+                        "JIT UDT cell capacity exceeds configured CKB capacity",
+                    )
+                    .await;
+                    return None;
+                }
+            }
+            let min_expiry_limit = session
+                .request
+                .final_tlc_expiry_delta
+                .saturating_add(DEFAULT_TLC_EXPIRY_DELTA);
+            if session.request.tlc_expiry_limit < min_expiry_limit {
+                self.record_jit_rejection_probe_failure(&session);
+                self.fail_jit_payment(
+                    payment_hash,
+                    "tlc_expiry_limit is below final_tlc_expiry_delta + DEFAULT_TLC_EXPIRY_DELTA",
+                )
                 .await;
+                return None;
+            }
+            if asset.is_none() {
+                if self.jit.config().open_fee_required() {
+                    self.record_jit_rejection_probe_failure(&session);
+                    self.fail_jit_payment_with_code(
+                        payment_hash,
+                        "JIT open fee is not configured",
+                        TlcErrorCode::FeeInsufficient,
+                    )
+                    .await;
+                    return None;
+                }
+                let receiver_pays_open_fee = self
+                    .jit
+                    .effective_peer_receiver_pays_open_fee(&target, now_ms);
+                let max_fee = session.request.max_fee_amount.unwrap_or(0);
+                if !receiver_pays_open_fee && max_fee < self.jit.config().open_fee_amount() {
+                    self.record_jit_rejection_probe_failure(&session);
+                    self.fail_jit_payment_with_code(
+                        payment_hash,
+                        "trampoline fee does not cover JIT open fee",
+                        TlcErrorCode::FeeInsufficient,
+                    )
+                    .await;
+                    return None;
+                }
+                let reserved = match reserved_capacity(&self.default_shutdown_script, &None) {
+                    Ok(capacity) => capacity.as_u64() as u128,
+                    Err(err) => {
+                        self.record_jit_rejection_probe_failure(&session);
+                        self.fail_jit_payment(
+                            payment_hash,
+                            &format!("failed to compute JIT reserved capacity: {err}"),
+                        )
+                        .await;
+                        return None;
+                    }
+                };
+                let open_fee_carve_out = if receiver_pays_open_fee {
+                    self.jit.config().open_fee_amount()
+                } else {
+                    0
+                };
+                if self
+                    .jit
+                    .effective_peer_requests_self_funded_reserve(&target, now_ms)
+                {
+                    let remote_reserved_floor = reserved.min(u128::from(
+                        super::config::DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT,
+                    ));
+                    let cushion = self
+                        .jit
+                        .effective_inbound_cushion_within_registration(&target, amount, now_ms)
+                        .min(
+                            amount
+                                .saturating_sub(remote_reserved_floor)
+                                .saturating_sub(open_fee_carve_out),
+                        );
+                    match jit_self_funded_channel_funding_amount(
+                        amount,
+                        reserved,
+                        remote_reserved_floor,
+                        open_fee_carve_out,
+                        cushion,
+                        self.jit.config().max_funding,
+                    ) {
+                        Ok((_, tlc_amount)) => {
+                            if tlc_amount < self.tlc_min_value {
+                                self.record_jit_rejection_probe_failure(&session);
+                                self.fail_jit_payment(
+                                    payment_hash,
+                                    "amount after JIT reserve carve-out is below tlc_min_value",
+                                )
+                                .await;
+                                return None;
+                            }
+                        }
+                        Err(reason) => {
+                            self.record_jit_rejection_probe_failure(&session);
+                            self.fail_jit_payment(payment_hash, reason).await;
+                            return None;
+                        }
+                    }
+                } else {
+                    let tlc_amount = if open_fee_carve_out > 0 {
+                        if amount <= open_fee_carve_out {
+                            self.record_jit_rejection_probe_failure(&session);
+                            self.fail_jit_payment(
+                                payment_hash,
+                                "JIT payment does not exceed open fee",
+                            )
+                            .await;
+                            return None;
+                        }
+                        let net = amount - open_fee_carve_out;
+                        if net < self.tlc_min_value {
+                            self.record_jit_rejection_probe_failure(&session);
+                            self.fail_jit_payment(
+                                payment_hash,
+                                "amount after JIT open fee carve-out is below tlc_min_value",
+                            )
+                            .await;
+                            return None;
+                        }
+                        net
+                    } else {
+                        amount
+                    };
+                    let max_funding =
+                        if self.peer_will_be_sponsored_for_reserve(&target, reserved as u64) {
+                            self.jit.config().max_funding.saturating_sub(reserved)
+                        } else {
+                            self.jit.config().max_funding
+                        };
+                    let cushion = self
+                        .jit
+                        .effective_inbound_cushion_within_registration(&target, amount, now_ms)
+                        .min(tlc_amount);
+                    if let Err(reason) =
+                        jit_channel_funding_amount(tlc_amount, reserved, cushion, max_funding)
+                    {
+                        self.record_jit_rejection_probe_failure(&session);
+                        self.fail_jit_payment(payment_hash, reason).await;
+                        return None;
+                    }
+                }
+            }
+            let max_outgoing_abs = session
+                .request
+                .trampoline_context
+                .as_ref()
+                .and_then(|context| context.max_outgoing_tlc_expiry)
+                .unwrap_or_else(|| now_ms.saturating_add(session.request.tlc_expiry_limit));
+            let needed_after_wake_ms = channel_confirmation_slack_ms(CKB_TX_TRACING_CONFIRMATIONS)
+                .saturating_add(session.request.final_tlc_expiry_delta)
+                .saturating_add(JIT_OFFLINE_HOLD_SAFETY_MARGIN_MS);
+            let session_deadline_cap = session
+                .created_at
+                .saturating_add(self.jit.config().offline_hold_ms());
+            let max_safe_deadline = max_outgoing_abs
+                .saturating_sub(needed_after_wake_ms)
+                .min(session_deadline_cap);
+            if max_safe_deadline <= now_ms {
+                self.record_jit_rejection_probe_failure(&session);
+                self.fail_jit_payment(
+                    payment_hash,
+                    "remaining TLC expiry cannot cover offline hold and JIT channel open",
+                )
+                .await;
+                return None;
+            }
+            let deadline_ms = now_ms
+                .saturating_add(self.jit.config().offline_hold_ms())
+                .min(max_safe_deadline);
+            if let Err(reason) = self
+                .park_offline_jit_payment(
+                    myself,
+                    PersistedJitOfflineHold {
+                        payment_hash,
+                        peer: target,
+                        deadline_ms,
+                        held_at_ms: now_ms,
+                        needs_jit_open: true,
+                    },
+                    upstream_peers,
+                )
+                .await
+            {
+                self.record_jit_rejection_probe_failure(&session);
+                self.fail_jit_payment(payment_hash, reason).await;
+            }
             return None;
         }
 
@@ -15073,6 +15880,7 @@ where
                 return None;
             }
             self.persist_jit();
+            self.clear_offline_hold(&payment_hash);
             return None;
         }
         if self
@@ -15431,6 +16239,8 @@ where
                 }
                 self.jit
                     .record_open_with_bucket(target, channel_id, payment_hash, peer_bucket);
+                self.persist_jit();
+                self.clear_offline_hold(&payment_hash);
                 if open_fee_carve_out > 0 || pre_broadcast_reserve_ckb.is_some() {
                     if let Some(session) = self.store.get_payment_session(payment_hash) {
                         self.jit.record_carve_out(PersistedJitCarveOut {
@@ -15458,6 +16268,7 @@ where
         if self.jit.open_payment(target) != Some(payment_hash) {
             return;
         }
+        self.clear_offline_hold(&payment_hash);
         let (peer, ip_bucket, channel_ids) = self.jit.detach_with_bucket(payment_hash);
         self.abandon_idle_jit_opens(
             peer.map(|peer| (peer, ip_bucket, payment_hash)),
@@ -15716,6 +16527,25 @@ where
         }
         self.jit
             .insert_registration_with_bucket(peer_pubkey, register.clone(), peer_bucket);
+        if self.jit.config().offline_hold_enabled() {
+            let has_channel_history = !self
+                .store
+                .get_channel_ids_by_pubkey(&peer_pubkey)
+                .is_empty();
+            let (persisted, evicted) = self.jit.upsert_persisted_registration(
+                peer_pubkey,
+                register.clone(),
+                peer_bucket,
+                has_channel_history,
+                now_timestamp_as_millis_u64(),
+            );
+            for evicted_peer in evicted {
+                self.store.delete_jit_registration(&evicted_peer);
+            }
+            if let Some(persisted) = persisted {
+                self.store.insert_jit_registration(persisted);
+            }
+        }
         debug_event!(self.network, "JitChannelRegistered");
         let mut flags = 0;
         if register.self_funded_reserve {
@@ -16629,6 +17459,7 @@ where
     }
 
     async fn on_jit_peer_disconnected(&mut self, pubkey: Pubkey, disconnected_bucket: IpBucket) {
+        self.jit.clear_offline_hold_waking_for_peer(&pubkey);
         if self.jit.clear_session(pubkey) {
             debug_event!(self.network, "JitChannelUnregistered");
         }
