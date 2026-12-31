@@ -13034,6 +13034,316 @@ async fn test_direct_channel_supports_max_tlc_number_in_flight_hold_payments() {
     }
 }
 
+pub(super) async fn create_two_slot_direct_channel() -> (NetworkNode, NetworkNode, Hash256) {
+    let [mut payer, mut payee] = NetworkNode::new_n_interconnected_nodes().await;
+    let (channel_id, _) = establish_channel_between_nodes(
+        &mut payer,
+        &mut payee,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: 100_000_000_000,
+            node_b_funding_amount: 10_000_000_000,
+            b_max_tlc_number_in_flight: Some(2),
+            ..Default::default()
+        },
+    )
+    .await;
+    (payer, payee, channel_id)
+}
+
+pub(super) async fn fill_two_tlc_slots_with_hold_payments(
+    payer: &NetworkNode,
+    payee: &NetworkNode,
+    channel_id: Hash256,
+) -> Vec<(Hash256, Hash256)> {
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let preimage = gen_rand_sha256_hash();
+        let invoice = payee.build_basic_invoice(100_000_000, preimage);
+        let hash = *invoice.payment_hash();
+        payee.insert_invoice(invoice.clone(), None);
+        payer
+            .send_payment(SendPaymentCommand {
+                invoice: Some(invoice.to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("hold payment should start");
+        held.push((hash, preimage));
+    }
+
+    wait_until_timeout(10_000, || {
+        payee
+            .get_channel_actor_state(channel_id)
+            .tlc_state
+            .received_tlcs
+            .tlcs
+            .iter()
+            .filter(|tlc| tlc.inbound_status() == fiber_types::InboundTlcStatus::Committed)
+            .count()
+            == 2
+    })
+    .await;
+    held
+}
+
+async fn assert_slot_failover(
+    payer: &NetworkNode,
+    payee: &NetworkNode,
+    full: Hash256,
+    backup: Hash256,
+) {
+    let payment = payer
+        .send_payment_keysend(payee, 200_000_000, false)
+        .await
+        .unwrap();
+    payer.expect_router_used_channel(&payment, full).await;
+    let hash = payment.payment_hash;
+    payer.wait_until_payment_finished(hash).await;
+    payer.expect_payment_used_channel(hash, backup).await;
+    assert_eq!(payer.get_payment_session(hash).unwrap().retry_times(), 2);
+}
+
+#[tokio::test]
+async fn test_full_tlc_slot_retries_around_direct_channel() {
+    let funding = ChannelParameters::new(100_000_000_000, MIN_RESERVED_CKB);
+    let full = ChannelParameters {
+        b_max_tlc_number_in_flight: Some(2),
+        ..funding.clone()
+    };
+    let (nodes, channels) = create_n_nodes_network_with_params(
+        &[((0, 2), full), ((0, 1), funding.clone()), ((1, 2), funding)],
+        3,
+        None,
+    )
+    .await;
+    let [payer, _relay, payee] = nodes.try_into().expect("three nodes");
+    fill_two_tlc_slots_with_hold_payments(&payer, &payee, channels[0]).await;
+    assert_slot_failover(&payer, &payee, channels[0], channels[1]).await;
+}
+
+#[tokio::test]
+async fn test_full_tlc_slot_retries_parallel_channel_at_relay() {
+    let funding = ChannelParameters::new(100_000_000_000, MIN_RESERVED_CKB);
+    let full = ChannelParameters {
+        b_max_tlc_number_in_flight: Some(2),
+        a_tlc_fee_proportional_millionths: Some(0),
+        ..funding.clone()
+    };
+    // Only the cheap channel accepts the 1 CKB holds. Both can carry 2 CKB.
+    let backup = ChannelParameters {
+        a_tlc_min_value: Some(200_000_000),
+        ..funding.clone()
+    };
+    let (nodes, channels) = create_n_nodes_network_with_params(
+        &[((0, 1), funding), ((1, 2), full), ((1, 2), backup)],
+        3,
+        None,
+    )
+    .await;
+    let [payer, relay, payee] = nodes.try_into().expect("three nodes");
+    fill_two_tlc_slots_with_hold_payments(&relay, &payee, channels[1]).await;
+
+    assert_slot_failover(&payer, &payee, channels[1], channels[2]).await;
+}
+
+#[tokio::test]
+async fn test_full_tlc_slot_retries_independent_path() {
+    let funding = ChannelParameters::new(100_000_000_000, MIN_RESERVED_CKB);
+    let full = ChannelParameters {
+        b_max_tlc_number_in_flight: Some(2),
+        a_tlc_fee_proportional_millionths: Some(0),
+        ..funding.clone()
+    };
+    let (nodes, channels) = create_n_nodes_network_with_params(
+        &[
+            ((0, 1), funding.clone()),
+            ((1, 2), full),
+            ((0, 3), funding.clone()),
+            ((3, 2), funding),
+        ],
+        4,
+        None,
+    )
+    .await;
+    let [payer, relay, payee, _backup] = nodes.try_into().expect("four nodes");
+    fill_two_tlc_slots_with_hold_payments(&relay, &payee, channels[1]).await;
+    assert_slot_failover(&payer, &payee, channels[1], channels[3]).await;
+}
+
+#[tokio::test]
+async fn test_direct_tlc_slot_exhaustion_does_not_poison_amount_history() {
+    init_tracing();
+    let (payer, payee, channel_id) = create_two_slot_direct_channel().await;
+    let held = fill_two_tlc_slots_with_hold_payments(&payer, &payee, channel_id).await;
+
+    // A full TLC slot is temporary; it says nothing about the channel's balance.
+    let blocked_preimage = gen_rand_sha256_hash();
+    let blocked_invoice = payee.build_basic_invoice(100_000_000, blocked_preimage);
+    let blocked_hash = *blocked_invoice.payment_hash();
+    payee.insert_invoice(blocked_invoice.clone(), Some(blocked_preimage));
+    payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(blocked_invoice.to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("full-slot payment should start before the channel refuses it");
+    payer.wait_until_failed(blocked_hash).await;
+    let result = payer.get_payment_result(blocked_hash).await;
+    assert_eq!(result.failed_error.as_deref(), Some("TlcNumberExceedLimit"));
+    let blocked_session = payer
+        .get_payment_session(blocked_hash)
+        .expect("full-slot payment session exists");
+    assert_eq!(
+        blocked_session.last_error_code,
+        Some(TlcErrorCode::TlcNumberExceedLimit)
+    );
+    assert_eq!(blocked_session.attempts_count(), 1);
+    assert_eq!(blocked_session.retry_times(), 1);
+
+    // Free one slot, then send more than the amount that was just refused.
+    let (held_hash, held_preimage) = held[0];
+    payee
+        .settle_invoice(&held_hash, held_preimage)
+        .await
+        .expect("settle first held payment");
+    payer.wait_until_payment_finished(held_hash).await;
+
+    let next_preimage = gen_rand_sha256_hash();
+    let next_invoice = payee.build_basic_invoice(200_000_000, next_preimage);
+    let next_hash = *next_invoice.payment_hash();
+    payee.insert_invoice(next_invoice.clone(), Some(next_preimage));
+    payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(next_invoice.to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("a free slot should permit a larger payment on the same channel");
+    payer.wait_until_success(next_hash).await;
+}
+
+#[tokio::test]
+async fn test_mpp_invoice_on_full_channel_does_not_retry_same_tlc_slot() {
+    init_tracing();
+    let (payer, payee, channel_id) = create_two_slot_direct_channel().await;
+    let _held = fill_two_tlc_slots_with_hold_payments(&payer, &payee, channel_id).await;
+
+    let preimage = gen_rand_sha256_hash();
+    let invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(200_000_000))
+        .payment_preimage(preimage)
+        .payee_pub_key(payee.pubkey.into())
+        .allow_mpp(true)
+        .payment_secret(gen_rand_sha256_hash())
+        .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &payee.private_key.0))
+        .expect("build MPP invoice");
+    let hash = *invoice.payment_hash();
+    payee.insert_invoice(invoice.clone(), Some(preimage));
+    payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_parts: Some(3),
+            ..Default::default()
+        })
+        .await
+        .expect("MPP-enabled payment should start before slot refusal");
+    payer.wait_until_failed(hash).await;
+
+    let session = payer
+        .get_payment_session(hash)
+        .expect("MPP-enabled payment session exists");
+    assert!(session.request.allow_mpp());
+    assert_eq!(session.request.max_parts(), 3);
+    assert_eq!(
+        session.last_error_code,
+        Some(TlcErrorCode::TlcNumberExceedLimit)
+    );
+    assert_eq!(session.attempts_count(), 1);
+    assert_eq!(session.retry_times(), 1);
+}
+
+#[tokio::test]
+async fn test_forwarded_tlc_slot_exhaustion_does_not_poison_amount_history() {
+    init_tracing();
+    let (nodes, channels) = create_n_nodes_network_with_params(
+        &[
+            (
+                (0, 1),
+                ChannelParameters {
+                    public: true,
+                    node_a_funding_amount: 100_000_000_000,
+                    node_b_funding_amount: 10_000_000_000,
+                    ..Default::default()
+                },
+            ),
+            (
+                (1, 2),
+                ChannelParameters {
+                    public: true,
+                    node_a_funding_amount: 100_000_000_000,
+                    node_b_funding_amount: 10_000_000_000,
+                    b_max_tlc_number_in_flight: Some(2),
+                    ..Default::default()
+                },
+            ),
+        ],
+        3,
+        None,
+    )
+    .await;
+    let [payer, _relay, payee] = nodes.try_into().expect("3 nodes");
+
+    let held = fill_two_tlc_slots_with_hold_payments(&payer, &payee, channels[1]).await;
+
+    // The refusal is at B -> C, not at the payer's own first channel.
+    let blocked_preimage = gen_rand_sha256_hash();
+    let blocked_invoice = payee.build_basic_invoice(100_000_000, blocked_preimage);
+    let blocked_hash = *blocked_invoice.payment_hash();
+    payee.insert_invoice(blocked_invoice.clone(), Some(blocked_preimage));
+    payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(blocked_invoice.to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("forwarded full-slot payment should start");
+    payer.wait_until_failed(blocked_hash).await;
+    let result = payer.get_payment_result(blocked_hash).await;
+    assert_eq!(result.failed_error.as_deref(), Some("TlcNumberExceedLimit"));
+    let blocked_session = payer
+        .get_payment_session(blocked_hash)
+        .expect("forwarded full-slot payment session exists");
+    assert_eq!(
+        blocked_session.last_error_code,
+        Some(TlcErrorCode::TlcNumberExceedLimit)
+    );
+    assert_eq!(blocked_session.attempts_count(), 1);
+    assert_eq!(blocked_session.retry_times(), 1);
+
+    // Do not restart A: its live routing history must not retain a false liquidity failure.
+    let (held_hash, held_preimage) = held[0];
+    payee
+        .settle_invoice(&held_hash, held_preimage)
+        .await
+        .expect("settle first forwarded hold payment");
+    payer.wait_until_payment_finished(held_hash).await;
+
+    let next_preimage = gen_rand_sha256_hash();
+    let next_invoice = payee.build_basic_invoice(200_000_000, next_preimage);
+    let next_hash = *next_invoice.payment_hash();
+    payee.insert_invoice(next_invoice.clone(), Some(next_preimage));
+    payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(next_invoice.to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("a free downstream slot should permit a larger forwarded payment");
+    payer.wait_until_success(next_hash).await;
+}
+
 #[tokio::test]
 async fn test_direct_channel_final_incorrect_amount_does_not_block_next_payment() {
     init_tracing();

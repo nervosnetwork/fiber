@@ -330,14 +330,21 @@ impl ChannelStatElem {
 pub struct GraphChannelStat {
     base: Option<Arc<Mutex<GraphChannelStat>>>,
     inner: HashMap<OutPoint, ChannelStatElem>,
+    // Directed edges refused for this payment only, never part of liquidity history.
+    pub(super) full_tlc_channels: HashSet<(Pubkey, OutPoint)>,
 }
 
 impl GraphChannelStat {
     pub fn new(base: Option<Arc<Mutex<GraphChannelStat>>>) -> Self {
         Self {
-            inner: HashMap::new(),
             base,
+            ..Default::default()
         }
+    }
+
+    fn slots_full(&self, from: Pubkey, channel: &OutPoint) -> bool {
+        !self.full_tlc_channels.is_empty()
+            && self.full_tlc_channels.contains(&(from, channel.clone()))
     }
 
     pub fn get_channel_count(&self, channel_outpoint: &OutPoint) -> usize {
@@ -1192,11 +1199,13 @@ where
     }
 
     pub(crate) fn track_attempt_router(&mut self, attempt: &Attempt) {
+        self.reserve_attempt(&mut self.channel_stats.lock(), attempt);
+    }
+
+    pub(super) fn reserve_attempt(&self, stats: &mut GraphChannelStat, attempt: &Attempt) {
         for (from, channel_outpoint, amount) in attempt.channel_outpoints() {
             if let Some(sent_node) = self.get_channel_sent_node(channel_outpoint, from) {
-                self.channel_stats
-                    .lock()
-                    .add_channel(channel_outpoint, sent_node, amount);
+                stats.add_channel(channel_outpoint, sent_node, amount);
             }
         }
     }
@@ -2540,6 +2549,9 @@ where
             // hop hint only referring to private channels for sender node,
             // if we get public channel information for this hophint, we just ignore this hophint
             let filtered_hints = hop_hints.iter().filter(|hint| {
+                if channel_stats.slots_full(hint.pubkey, &hint.channel_outpoint) {
+                    return false;
+                }
                 match self.get_outbound_channel_info_and_update(&hint.channel_outpoint, hint.pubkey)
                 {
                     (Some(channel_info), Some(channel_update)) => {
@@ -2655,6 +2667,9 @@ where
                 None => self.get_node_inbounds(cur_hop.node_id).collect(),
             };
             for (from, to, channel_info, channel_update) in edges {
+                if channel_stats.slots_full(from, channel_info.out_point()) {
+                    continue;
+                }
                 let is_source = from == source;
                 if allow_mpp && !self.is_node_support_mpp(&from) {
                     continue;
@@ -2856,6 +2871,7 @@ where
         self.get_node_inbounds(source)
             .filter(|(from, _, channel_info, channel_update)| {
                 udt_type_script == channel_info.udt_type_script()
+                    && !channel_stats.slots_full(*from, channel_info.out_point())
                     && self.check_channel_amount_and_expiry(
                         amount,
                         channel_info,
