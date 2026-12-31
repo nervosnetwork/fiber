@@ -133,6 +133,59 @@ fn test_current_db_no_migration_needed() {
 }
 
 #[test]
+fn test_tlc_error_code_migration_preserves_existing_payment_session() {
+    use crate::fiber::graph::NetworkGraphStateStore;
+    use crate::fiber::payment::SendPaymentDataBuilder;
+    use fiber_types::schema::PAYMENT_SESSION_PREFIX;
+    use fiber_types::{Hash256, PaymentSession, PaymentStatus, Privkey, TlcErrorCode};
+
+    // The new error variant is appended. A pre-upgrade session containing an
+    // existing variant must stay byte-for-byte intact through this upgrade.
+    const PREVIOUS_DB_VERSION: &str = "20261121000001";
+    let path = gen_path();
+    let payment_hash = Hash256::from([0x91; 32]);
+    let request = SendPaymentDataBuilder::new(
+        Privkey::from(&[0x04; 32]).pubkey(),
+        100_000_000,
+        payment_hash,
+    )
+    .max_fee_amount(Some(500_000))
+    .build()
+    .unwrap();
+    let session = PaymentSession {
+        request,
+        last_error: Some("temporary channel failure".to_owned()),
+        last_error_code: Some(TlcErrorCode::TemporaryChannelFailure),
+        try_limit: 3,
+        status: PaymentStatus::Failed,
+        created_at: 100,
+        last_updated_at: 200,
+        cached_attempts: vec![],
+    };
+    let key = [&[PAYMENT_SESSION_PREFIX][..], payment_hash.as_ref()].concat();
+    let original = bincode::serialize(&session).unwrap();
+    {
+        let store = fiber_store::Store::open_db(&path).unwrap();
+        store.put(MIGRATION_VERSION_KEY, PREVIOUS_DB_VERSION);
+        store.put(&key, &original);
+    }
+
+    let store = crate::store::open_store(&path).expect("version-only migration");
+    let restored = store
+        .get_payment_session(payment_hash)
+        .expect("existing payment session remains readable");
+    assert_eq!(restored.last_error_code, session.last_error_code);
+    drop(store);
+
+    let store = fiber_store::Store::open_db(&path).unwrap();
+    assert_eq!(store.get(&key).unwrap(), original);
+    assert_eq!(
+        store.get(MIGRATION_VERSION_KEY).unwrap(),
+        LATEST_DB_VERSION.as_bytes()
+    );
+}
+
+#[test]
 fn test_old_db_returns_error() {
     let store = gen_store();
     store.put(MIGRATION_VERSION_KEY, "20240101000000");

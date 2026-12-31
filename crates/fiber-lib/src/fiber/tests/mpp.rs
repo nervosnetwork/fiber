@@ -82,6 +82,127 @@ async fn test_send_mpp_basic_two_channels_one_time() {
     assert_eq!(invoice, CkbInvoiceStatus::Paid);
 }
 
+#[tokio::test]
+async fn test_mpp_full_tlc_slot_reroutes_only_the_refused_part() {
+    use super::payment::fill_two_tlc_slots_with_hold_payments;
+
+    let ckb = u128::from(CKB_SHANNONS);
+    let funding = ChannelParameters::new(MIN_RESERVED_CKB + 1_000 * ckb, MIN_RESERVED_CKB);
+    // The payer prefers the zero-fee relay channel. Only it accepts the 1 CKB holds.
+    let full = ChannelParameters {
+        b_max_tlc_number_in_flight: Some(2),
+        a_tlc_fee_proportional_millionths: Some(0),
+        ..funding.clone()
+    };
+    let backup = ChannelParameters {
+        a_tlc_min_value: Some(2 * ckb),
+        ..funding.clone()
+    };
+    let (nodes, channels) = create_n_nodes_network_with_params(
+        &[
+            (
+                (0, 1),
+                ChannelParameters::new(MIN_RESERVED_CKB + 800 * ckb, MIN_RESERVED_CKB),
+            ),
+            ((1, 2), full),
+            ((1, 2), backup),
+            ((0, 2), funding),
+        ],
+        3,
+        None,
+    )
+    .await;
+    let [payer, relay, payee] = nodes.try_into().expect("three nodes");
+    let [_, full, backup, direct] = channels.try_into().expect("four channels");
+    fill_two_tlc_slots_with_hold_payments(&relay, &payee, full).await;
+
+    // The direct channel carries 1,000 CKB; the other 500 must go via the relay.
+    let payment = payer
+        .send_mpp_payment(&payee, 1_500 * ckb, Some(2))
+        .await
+        .unwrap();
+    let hash = payment.payment_hash;
+    let to_payee = [full, backup, direct];
+    assert_eq!(
+        payer
+            .routers_used_channels(&payment.routers, &to_payee)
+            .await,
+        [full, direct]
+    );
+
+    payer.wait_until_payment_finished(hash).await;
+    let result = payer.get_payment_result(hash).await;
+    assert_eq!(
+        payer
+            .routers_used_channels(&result.routers, &to_payee)
+            .await,
+        [backup, direct]
+    );
+    let session = payer.get_payment_session(hash).unwrap();
+    assert_eq!(session.attempts_count(), 2);
+    let direct = payer.get_channel_outpoint(&direct).unwrap();
+    for part in session.attempts() {
+        let expected = if part.first_hop_channel_outpoint_eq(&direct) {
+            1
+        } else {
+            2
+        };
+        assert_eq!(part.tried_times, expected);
+    }
+    wait_until_timeout(10_000, || {
+        payee.get_invoice_status(&hash) == Some(CkbInvoiceStatus::Paid)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_mpp_full_tlc_slot_preserves_failure_while_sibling_drains() {
+    use super::payment::{create_two_slot_direct_channel, fill_two_tlc_slots_with_hold_payments};
+    use crate::fiber::TlcErrorCode;
+
+    init_tracing();
+    let (mut payer, mut payee, full) = create_two_slot_direct_channel().await;
+    fill_two_tlc_slots_with_hold_payments(&payer, &payee, full).await;
+
+    // Neither channel alone can carry 1,500 CKB. The healthy shard must
+    // remain in flight while the other shard has no usable replacement.
+    let (healthy, _) = establish_channel_between_nodes(
+        &mut payer,
+        &mut payee,
+        ChannelParameters::new(1_000 * u128::from(CKB_SHANNONS), MIN_RESERVED_CKB),
+    )
+    .await;
+    let hash = payer
+        .send_mpp_payment(&payee, 1_500 * u128::from(CKB_SHANNONS), Some(2))
+        .await
+        .unwrap()
+        .payment_hash;
+    wait_until_timeout(10_000, || {
+        payee.store.get_payment_hold_tlcs(hash).len() == 1
+            && payer
+                .get_payment_session(hash)
+                .is_some_and(|s| s.status == PaymentStatus::Failed)
+    })
+    .await;
+    let slot_error = Some(TlcErrorCode::TlcNumberExceedLimit);
+    let pending = payer.get_payment_result(hash).await;
+    assert_eq!(pending.status, PaymentStatus::Inflight);
+    assert_eq!(pending.failed_error_code, slot_error);
+
+    // Drive the normal timeout without waiting for the MPP hold timer.
+    let hold = &payee.store.get_payment_hold_tlcs(hash)[0];
+    assert_eq!(hold.channel_id, healthy);
+    payee
+        .network_actor
+        .send_message(NetworkActorMessage::new_command(
+            FiberActorCommand::TimeoutHoldTlc(hash, healthy, hold.tlc_id),
+        ))
+        .unwrap();
+    payer.wait_until_failed(hash).await;
+    let result = payer.get_payment_result(hash).await;
+    assert_eq!(result.failed_error_code, slot_error);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_send_mpp_will_not_enabled_if_not_set_allow_mpp() {
     init_tracing();
@@ -4529,4 +4650,40 @@ async fn test_send_mpp_find_path_perf() {
 
     // sleep for a while
     tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+}
+
+/// The first part spends most of the fee budget, so later parts must fit what is left.
+#[tokio::test]
+async fn test_mpp_split_respects_remaining_fee_budget() {
+    init_tracing();
+    let channel = |capacity: u128, fee_rate: u128| ChannelParameters {
+        a_tlc_fee_proportional_millionths: Some(fee_rate),
+        ..ChannelParameters::new(MIN_RESERVED_CKB + capacity, MIN_RESERVED_CKB)
+    };
+    let (nodes, _channels) = create_n_nodes_network_with_params(
+        &[
+            ((0, 1), channel(2_000_000_000, 1_000)),
+            ((0, 2), channel(2_000_000_000, 1_000)),
+            ((1, 3), channel(605_000_000, 7_000)),
+            ((2, 3), channel(450_000_000, 3_000)),
+            ((0, 3), channel(150_000_000, 1_000)),
+        ],
+        4,
+        None,
+    )
+    .await;
+    let [payer, _via_a, _via_b, payee] = nodes.try_into().expect("4 nodes");
+    for dry_run in [true, false] {
+        let payment = payer
+            .send_mpp_payment_with_dry_run_option(&payee, 1_000_000_000, Some(4), dry_run)
+            .await
+            .expect("a split within the fee budget exists");
+        let received: u128 = payment.routers.iter().map(|r| r.receiver_amount()).sum();
+        assert_eq!(received, 1_000_000_000);
+        // The default budget is 0.5 % of the amount.
+        assert!(payment.fee <= 5_000_000, "fee {}", payment.fee);
+        if !dry_run {
+            payer.wait_until_success(payment.payment_hash).await;
+        }
+    }
 }

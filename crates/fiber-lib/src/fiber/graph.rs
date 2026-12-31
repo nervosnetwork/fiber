@@ -336,14 +336,15 @@ pub struct GraphChannelStat {
     base: Option<Arc<Mutex<GraphChannelStat>>>,
     inner: HashMap<OutPoint, ChannelStatElem>,
     blocked: HashSet<OutPoint>,
+    // Directed edges refused for this payment only, never part of liquidity history.
+    pub(super) full_tlc_channels: HashSet<(Pubkey, OutPoint)>,
 }
 
 impl GraphChannelStat {
     pub fn new(base: Option<Arc<Mutex<GraphChannelStat>>>) -> Self {
         Self {
-            inner: HashMap::new(),
             base,
-            blocked: HashSet::new(),
+            ..Default::default()
         }
     }
 
@@ -353,6 +354,11 @@ impl GraphChannelStat {
 
     pub fn blocks_channel(&self, outpoint: &OutPoint) -> bool {
         self.blocked.contains(outpoint)
+    }
+
+    fn slots_full(&self, from: Pubkey, channel: &OutPoint) -> bool {
+        !self.full_tlc_channels.is_empty()
+            && self.full_tlc_channels.contains(&(from, channel.clone()))
     }
 
     pub fn get_channel_count(&self, channel_outpoint: &OutPoint) -> usize {
@@ -1280,11 +1286,13 @@ where
     }
 
     pub(crate) fn track_attempt_router(&mut self, attempt: &Attempt) {
+        self.reserve_attempt(&mut self.channel_stats.lock(), attempt);
+    }
+
+    pub(super) fn reserve_attempt(&self, stats: &mut GraphChannelStat, attempt: &Attempt) {
         for (from, channel_outpoint, amount) in attempt.channel_outpoints() {
             if let Some(sent_node) = self.get_channel_sent_node(channel_outpoint, from) {
-                self.channel_stats
-                    .lock()
-                    .add_channel(channel_outpoint, sent_node, amount);
+                stats.add_channel(channel_outpoint, sent_node, amount);
             }
         }
     }
@@ -2452,6 +2460,7 @@ where
                             source,
                             mid,
                             amount,
+                            max_fee_amount,
                             payment_data,
                         );
 
@@ -2490,10 +2499,16 @@ where
         source: Pubkey,
         lower_bound: u128,
         upper_bound: u128,
+        max_fee_amount: Option<u128>,
         payment_data: &SendPaymentState,
     ) -> (Vec<RouterHop>, u128) {
-        if let Ok(res) = self.probe_max_capacity_for_route(source, upper_bound, route, payment_data)
-        {
+        if let Ok(res) = self.probe_max_capacity_for_route(
+            source,
+            upper_bound,
+            route,
+            max_fee_amount,
+            payment_data,
+        ) {
             return (res, upper_bound);
         }
 
@@ -2505,7 +2520,9 @@ where
 
         while low <= high {
             let mid = low + (high - low) / 2;
-            if let Ok(res) = self.probe_max_capacity_for_route(source, mid, route, payment_data) {
+            if let Ok(res) =
+                self.probe_max_capacity_for_route(source, mid, route, max_fee_amount, payment_data)
+            {
                 best_amount = mid;
                 best_route = res;
                 low = mid + 1;
@@ -2521,6 +2538,7 @@ where
         source: Pubkey,
         amount: u128,
         route: &[RouterHop],
+        max_fee_amount: Option<u128>,
         payment_data: &SendPaymentState,
     ) -> Result<std::vec::Vec<RouterHop>, PathFindError> {
         let route_tlc_expiry_limit = self.route_tlc_expiry_limit(payment_data.tlc_expiry_limit)?;
@@ -2528,7 +2546,7 @@ where
             source,
             payment_data.target_pubkey,
             Some(amount),
-            payment_data.max_fee_amount,
+            max_fee_amount,
             payment_data.udt_type_script.clone(),
             payment_data.final_tlc_expiry_delta,
             route_tlc_expiry_limit,
@@ -3061,6 +3079,9 @@ where
             // the hinted peer is on it, the asset matches, and it is not already a
             // public edge.
             let filtered_hints = hop_hints.iter().filter(|hint| {
+                if channel_stats.slots_full(hint.pubkey, &hint.channel_outpoint) {
+                    return false;
+                }
                 let Some(channel_info) = self.get_channel(&hint.channel_outpoint) else {
                     return true;
                 };
@@ -3180,7 +3201,9 @@ where
                 None => self.get_node_inbounds(cur_hop.node_id).collect(),
             };
             for (from, to, channel_info, channel_update) in edges {
-                if channel_stats.blocks_channel(channel_info.out_point()) {
+                if channel_stats.blocks_channel(channel_info.out_point())
+                    || channel_stats.slots_full(from, channel_info.out_point())
+                {
                     continue;
                 }
                 let is_source = from == source;
@@ -3385,6 +3408,7 @@ where
             .filter(|(from, _, channel_info, channel_update)| {
                 !channel_stats.blocks_channel(channel_info.out_point())
                     && udt_type_script == channel_info.udt_type_script()
+                    && !channel_stats.slots_full(*from, channel_info.out_point())
                     && self.check_channel_amount_and_expiry(
                         amount,
                         channel_info,

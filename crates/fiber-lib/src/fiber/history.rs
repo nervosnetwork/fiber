@@ -326,6 +326,11 @@ impl InternalResult {
                 TlcErrorCode::TemporaryChannelFailure => {
                     self.fail_pair_balanced(nodes, index + 1);
                 }
+                TlcErrorCode::TlcNumberExceedLimit => {
+                    // Full slots say nothing about liquidity. The payment actor
+                    // checks for alternatives without penalizing this channel.
+                    need_retry = false;
+                }
                 _ => {
                     // we can not penalize our own node, the whole payment session need to retry
                 }
@@ -364,6 +369,9 @@ impl InternalResult {
                     if len > 2 {
                         self.succeed_range_pairs(nodes, 0, index - 1);
                     }
+                }
+                TlcErrorCode::TlcNumberExceedLimit => {
+                    need_retry = false;
                 }
                 TlcErrorCode::PermanentChannelFailure | TlcErrorCode::ChannelDisabled => {
                     self.fail_pair(nodes, index);
@@ -459,6 +467,9 @@ impl InternalResult {
                 TlcErrorCode::PermanentNodeFailure
                 | TlcErrorCode::RequiredChannelFeatureMissing => {
                     self.fail_node(nodes, index);
+                }
+                TlcErrorCode::TlcNumberExceedLimit => {
+                    need_retry = false;
                 }
             }
         }

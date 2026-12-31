@@ -696,12 +696,23 @@ async fn test_private_address_node_announcement_passive_cache_and_budget() {
         let na = signed_private_node_announcement(11, now - 50_000 + i, 0);
         batch.push(BroadcastMessage::NodeAnnouncement(na));
     }
+    let penultimate_cursor = match &batch[MAX_PENDING_GOSSIP_MESSAGES_PER_PEER - 1] {
+        BroadcastMessage::NodeAnnouncement(na) => na.cursor(),
+        _ => unreachable!(),
+    };
     let res = state
         .save_active_sync_messages(&flood_peer, batch.clone())
         .await;
     assert!(
-        matches!(res, ActiveSyncSaveMessagesResult::Pending),
-        "exhausting per-peer uncached private announcement budget must defer as Pending"
+        matches!(
+            res,
+            ActiveSyncSaveMessagesResult::BudgetDeferred {
+                validated_cursor: Some(ref cursor),
+                retry_after,
+                budget_epoch: 0,
+            } if *cursor == penultimate_cursor && retry_after > Duration::ZERO
+        ),
+        "exhausting per-peer uncached private announcement budget must defer as BudgetDeferred, got {res:?}"
     );
     assert_eq!(
         state
@@ -785,14 +796,18 @@ async fn test_private_address_node_announcement_actor_passive_non_penalty_and_ti
             .expect("send SaveMessages");
     }
 
-    // 2. Exhaust the per-peer active-sync private verification budget -> returns Pending without
-    //    reporting a violation.
+    // 2. Exhaust the per-peer active-sync private verification budget -> returns BudgetDeferred
+    //    with the validated prefix cursor and no peer violation.
     let active_peer = gen_rand_fiber_public_key();
     let mut batch = Vec::with_capacity(MAX_PENDING_GOSSIP_MESSAGES_PER_PEER + 1);
     for i in 0..=(MAX_PENDING_GOSSIP_MESSAGES_PER_PEER as u64) {
         let na = signed_private_node_announcement(21, now - 50_000 + i, 0);
         batch.push(BroadcastMessage::NodeAnnouncement(na));
     }
+    let penultimate_cursor = match &batch[MAX_PENDING_GOSSIP_MESSAGES_PER_PEER - 1] {
+        BroadcastMessage::NodeAnnouncement(na) => na.cursor(),
+        _ => unreachable!(),
+    };
     let last_announcement = batch[MAX_PENDING_GOSSIP_MESSAGES_PER_PEER].clone();
     let last_cursor = match &last_announcement {
         BroadcastMessage::NodeAnnouncement(na) => na.cursor(),
@@ -806,8 +821,15 @@ async fn test_private_address_node_announcement_actor_passive_non_penalty_and_ti
     )
     .expect("save active sync batch");
     assert!(
-        matches!(res, ActiveSyncSaveMessagesResult::Pending),
-        "exceeding per-peer verification budget must defer as Pending"
+        matches!(
+            res,
+            ActiveSyncSaveMessagesResult::BudgetDeferred {
+                validated_cursor: Some(ref cursor),
+                retry_after,
+                budget_epoch: 0,
+            } if *cursor == penultimate_cursor && retry_after > Duration::ZERO
+        ),
+        "exceeding per-peer verification budget must defer as BudgetDeferred with validated prefix cursor, got {res:?}"
     );
 
     // 3. Triggering Tick must reset `private_node_announcement_verifications` so a subsequent
@@ -1227,6 +1249,15 @@ impl Actor for TickCountingGossipActor {
         if matches!(message, GossipActorMessage::TickNetworkMaintenance) {
             self.ticks.fetch_add(1, Ordering::Relaxed);
         }
+        Ok(())
+    }
+
+    async fn handle_supervisor_evt(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        _message: SupervisionEvent,
+        _state: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
         Ok(())
     }
 }
@@ -2258,4 +2289,649 @@ async fn test_active_sync_allows_many_distinct_channels_while_limiting_same_chan
         )
         .await;
     assert!(matches!(res, ActiveSyncSaveMessagesResult::Pending));
+}
+
+#[derive(Debug)]
+enum PrivateBudgetSyncEvent {
+    Finished(Cursor),
+    Aborted,
+    Violation(#[allow(dead_code)] GossipViolation),
+}
+
+struct PrivateBudgetServingGossipActor;
+
+#[async_trait::async_trait]
+impl Actor for PrivateBudgetServingGossipActor {
+    type Msg = GossipActorMessage;
+    type State = (
+        Arc<Vec<(Cursor, BroadcastMessage)>>,
+        Arc<std::sync::Mutex<Option<ActorRef<GossipSyncingActorMessage>>>>,
+        Arc<std::sync::Mutex<Vec<Cursor>>>,
+        tokio::sync::mpsc::UnboundedSender<PrivateBudgetSyncEvent>,
+    );
+    type Arguments = Self::State;
+
+    async fn pre_start(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        args: Self::Arguments,
+    ) -> Result<Self::State, ActorProcessingErr> {
+        Ok(args)
+    }
+
+    async fn handle(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        state: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        match message {
+            GossipActorMessage::SendGossipMessage(GossipMessageWithTarget {
+                message: GossipMessage::GetBroadcastMessages(req),
+                ..
+            }) => {
+                state.2.lock().unwrap().push(req.after_cursor.clone());
+                let page: Vec<BroadcastMessage> = state
+                    .0
+                    .iter()
+                    .filter(|(c, _)| *c > req.after_cursor)
+                    .take(req.count as usize)
+                    .map(|(_, m)| m.clone())
+                    .collect();
+                if let Some(sync_actor) = state.1.lock().unwrap().clone() {
+                    let _ = sync_actor.send_message(GossipSyncingActorMessage::ResponseReceived(
+                        GetBroadcastMessagesResult {
+                            id: req.id,
+                            messages: page,
+                        },
+                    ));
+                }
+            }
+            GossipActorMessage::ActiveSyncingFinished { cursor, .. } => {
+                let _ = state.3.send(PrivateBudgetSyncEvent::Finished(cursor));
+            }
+            GossipActorMessage::ActiveSyncingAborted { .. } => {
+                let _ = state.3.send(PrivateBudgetSyncEvent::Aborted);
+            }
+            GossipActorMessage::MaliciousPeerFound { violation, .. } => {
+                let _ = state.3.send(PrivateBudgetSyncEvent::Violation(violation));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_active_sync_resumes_monotonically_across_private_budget_windows_for_6001_announcements(
+) {
+    use crate::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
+
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let shared_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let (chain_actor, _chain_handle) =
+        Actor::spawn(None, MockChainActor::new(), (None, shared_state.clone()))
+            .await
+            .expect("spawn mock chain actor");
+
+    let now = now_timestamp_as_millis_u64();
+    let base_ts = now.saturating_sub(120_000);
+    let mut entries: Vec<(Cursor, BroadcastMessage)> = Vec::with_capacity(6_002);
+    for i in 0..6_001u64 {
+        let na = signed_private_node_announcement(31, base_ts + i, 0);
+        entries.push((na.cursor(), BroadcastMessage::NodeAnnouncement(na)));
+    }
+    let trailing_public = signed_node_announcement(99, base_ts + 7_000, 0);
+    entries.push((
+        trailing_public.cursor(),
+        BroadcastMessage::NodeAnnouncement(trailing_public.clone()),
+    ));
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let all_msgs = Arc::new(entries);
+    let sync_actor_slot = Arc::new(std::sync::Mutex::new(None));
+    let seen_request_cursors = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (gossip_actor, _gossip_handle) = Actor::spawn(
+        None,
+        PrivateBudgetServingGossipActor,
+        (
+            Arc::clone(&all_msgs),
+            Arc::clone(&sync_actor_slot),
+            Arc::clone(&seen_request_cursors),
+            events_tx,
+        ),
+    )
+    .await
+    .expect("spawn serving gossip actor");
+
+    // Choose a maintenance tick interval (2s) strictly larger than test
+    // MAX_CONSECUTIVE_ACTIVE_SYNC_NO_PROGRESS * DEFERRED_SYNC_CURSOR_RETRY_DELAY (3 * 500ms = 1.5s),
+    // mirroring production (20s Tick > 20 * 500ms = 10s no-progress abort threshold).
+    let (store_actor, _store_handle) = Actor::spawn(
+        None,
+        ExtendedGossipMessageStoreActor::new(),
+        (
+            Duration::from_secs(2),
+            false,
+            ChannelUpdateRateLimitConfig::default(),
+            store.clone(),
+            gossip_actor.clone(),
+            Arc::new(AtomicU64::new(0)),
+            chain_actor,
+            MockCkbChainClient::new(shared_state),
+        ),
+    )
+    .await
+    .expect("spawn store actor");
+
+    let ext_store = ExtendedGossipMessageStore {
+        store: store.clone(),
+        actor: store_actor.clone(),
+    };
+    let peer = gen_rand_fiber_public_key();
+    let (sync_actor, _sync_handle) = Actor::spawn(
+        None,
+        GossipSyncingActor::<crate::store::Store>::new(),
+        (
+            peer,
+            SessionId::from(1usize),
+            1,
+            gossip_actor.clone(),
+            ext_store,
+            Cursor::default(),
+        ),
+    )
+    .await
+    .expect("spawn syncing actor");
+    *sync_actor_slot.lock().unwrap() = Some(sync_actor.clone());
+    sync_actor
+        .send_message(GossipSyncingActorMessage::NewGetRequest())
+        .expect("kick off active sync");
+
+    let event = tokio::time::timeout(Duration::from_secs(20), events_rx.recv())
+        .await
+        .expect("active sync completes within timeout")
+        .expect("event channel open");
+    match event {
+        PrivateBudgetSyncEvent::Finished(final_cursor) => {
+            assert_eq!(final_cursor, trailing_public.cursor());
+        }
+        other => {
+            std::panic!("expected ActiveSyncingFinished without abort/violation, got {other:?}")
+        }
+    }
+    assert!(
+        store
+            .get_latest_node_announcement(&trailing_public.node_id)
+            .is_some(),
+        "trailing public NodeAnnouncement after 6,001 private-only announcements must be synced"
+    );
+
+    let cursors = seen_request_cursors.lock().unwrap();
+    assert!(
+        cursors.windows(2).all(|w| w[1] >= w[0]),
+        "active-sync request cursors must advance monotonically across budget resets"
+    );
+    assert!(
+        events_rx.try_recv().is_err(),
+        "no unexpected abort or violation events may be emitted"
+    );
+}
+
+#[tokio::test]
+async fn test_active_sync_aborts_unbounded_private_announcement_flood_after_budget_window_cap() {
+    struct BudgetDeferringStoreActor {
+        advance_epoch: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Actor for BudgetDeferringStoreActor {
+        type Msg = ExtendedGossipMessageStoreMessage;
+        type State = (u64, Arc<AtomicU64>);
+        type Arguments = Arc<AtomicU64>;
+
+        async fn pre_start(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            calls: Self::Arguments,
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok((0, calls))
+        }
+
+        async fn handle(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            message: Self::Msg,
+            state: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            if let ExtendedGossipMessageStoreMessage::SaveActiveSyncMessages(
+                _peer,
+                messages,
+                reply,
+            ) = message
+            {
+                state.1.fetch_add(1, Ordering::AcqRel);
+                let epoch = state.0;
+                if self.advance_epoch {
+                    state.0 += 1;
+                }
+                let validated_cursor = if self.advance_epoch {
+                    messages.first().map(|msg| match msg {
+                        BroadcastMessage::NodeAnnouncement(na) => na.cursor(),
+                        BroadcastMessage::ChannelUpdate(cu) => cu.cursor(),
+                        BroadcastMessage::ChannelAnnouncement(_) => Cursor::default(),
+                    })
+                } else {
+                    None
+                };
+                let _ = reply.send(ActiveSyncSaveMessagesResult::BudgetDeferred {
+                    validated_cursor,
+                    retry_after: Duration::from_millis(5),
+                    budget_epoch: epoch,
+                });
+            }
+            Ok(())
+        }
+    }
+
+    let now = now_timestamp_as_millis_u64();
+    let base_ts = now.saturating_sub(60_000);
+    let mut entries: Vec<(Cursor, BroadcastMessage)> = Vec::new();
+    for i in 0..20u64 {
+        let na = signed_private_node_announcement(32, base_ts + i, 0);
+        entries.push((na.cursor(), BroadcastMessage::NodeAnnouncement(na)));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let all_msgs = Arc::new(entries);
+
+    // 1. Advancing across distinct budget_epochs must abort once MAX_ACTIVE_SYNC_PRIVATE_BUDGET_DEFERRALS
+    //    windows are exceeded, even when each window advances the cursor.
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let calls = Arc::new(AtomicU64::new(0));
+    let (store_actor, _store_handle) = Actor::spawn(
+        None,
+        BudgetDeferringStoreActor {
+            advance_epoch: true,
+        },
+        Arc::clone(&calls),
+    )
+    .await
+    .expect("spawn mock budget-deferring store actor");
+    let sync_actor_slot = Arc::new(std::sync::Mutex::new(None));
+    let seen_request_cursors = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (gossip_actor, _gossip_handle) = Actor::spawn(
+        None,
+        PrivateBudgetServingGossipActor,
+        (
+            Arc::clone(&all_msgs),
+            Arc::clone(&sync_actor_slot),
+            Arc::clone(&seen_request_cursors),
+            events_tx,
+        ),
+    )
+    .await
+    .expect("spawn serving gossip actor");
+
+    let ext_store = ExtendedGossipMessageStore {
+        store: store.clone(),
+        actor: store_actor,
+    };
+    let peer = gen_rand_fiber_public_key();
+    let (sync_actor, _sync_handle) = Actor::spawn(
+        None,
+        GossipSyncingActor::<crate::store::Store>::new(),
+        (
+            peer,
+            SessionId::from(1usize),
+            1,
+            gossip_actor,
+            ext_store,
+            Cursor::default(),
+        ),
+    )
+    .await
+    .expect("spawn syncing actor");
+    *sync_actor_slot.lock().unwrap() = Some(sync_actor.clone());
+    sync_actor
+        .send_message(GossipSyncingActorMessage::NewGetRequest())
+        .expect("kick off active sync");
+
+    let event = tokio::time::timeout(Duration::from_secs(5), events_rx.recv())
+        .await
+        .expect("unbounded private flood aborts within timeout")
+        .expect("event channel open");
+    assert!(
+        matches!(event, PrivateBudgetSyncEvent::Aborted),
+        "exceeding MAX_ACTIVE_SYNC_PRIVATE_BUDGET_DEFERRALS must abort active sync, got {event:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::Acquire) as usize,
+        MAX_ACTIVE_SYNC_PRIVATE_BUDGET_DEFERRALS + 1,
+        "actor must allow MAX_ACTIVE_SYNC_PRIVATE_BUDGET_DEFERRALS deferral windows and abort on the next"
+    );
+
+    // 2. If the budget epoch never resets, same-epoch retries are also bounded and abort cleanly.
+    let same_epoch_calls = Arc::new(AtomicU64::new(0));
+    let (stuck_store_actor, _stuck_store_handle) = Actor::spawn(
+        None,
+        BudgetDeferringStoreActor {
+            advance_epoch: false,
+        },
+        Arc::clone(&same_epoch_calls),
+    )
+    .await
+    .expect("spawn stuck-epoch store actor");
+    let sync_actor_slot_2 = Arc::new(std::sync::Mutex::new(None));
+    let seen_request_cursors_2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (events_tx_2, mut events_rx_2) = tokio::sync::mpsc::unbounded_channel();
+    let (gossip_actor_2, _gossip_handle_2) = Actor::spawn(
+        None,
+        PrivateBudgetServingGossipActor,
+        (
+            all_msgs,
+            Arc::clone(&sync_actor_slot_2),
+            Arc::clone(&seen_request_cursors_2),
+            events_tx_2,
+        ),
+    )
+    .await
+    .expect("spawn serving gossip actor 2");
+
+    let (sync_actor_2, _sync_handle_2) = Actor::spawn(
+        None,
+        GossipSyncingActor::<crate::store::Store>::new(),
+        (
+            peer,
+            SessionId::from(2usize),
+            2,
+            gossip_actor_2,
+            ExtendedGossipMessageStore {
+                store,
+                actor: stuck_store_actor,
+            },
+            Cursor::default(),
+        ),
+    )
+    .await
+    .expect("spawn syncing actor 2");
+    *sync_actor_slot_2.lock().unwrap() = Some(sync_actor_2.clone());
+    sync_actor_2
+        .send_message(GossipSyncingActorMessage::NewGetRequest())
+        .expect("kick off stuck-epoch active sync");
+
+    let event_2 = tokio::time::timeout(Duration::from_secs(5), events_rx_2.recv())
+        .await
+        .expect("stuck budget epoch aborts within timeout")
+        .expect("event channel open");
+    assert!(
+        matches!(event_2, PrivateBudgetSyncEvent::Aborted),
+        "stuck budget epoch must abort active sync after same-epoch retry cap, got {event_2:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_active_sync_prefers_healthy_peers_over_repeatedly_aborted_peers() {
+    use crate::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
+
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let shared_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let (chain_actor, _chain_handle) =
+        Actor::spawn(None, MockChainActor::new(), (None, shared_state.clone()))
+            .await
+            .expect("spawn mock chain actor");
+    let (dummy_gossip, _dummy_handle) = Actor::spawn(None, NoopGossipActor, ())
+        .await
+        .expect("spawn noop gossip actor");
+
+    let latest_remote_broadcast_timestamp = Arc::new(AtomicU64::new(0));
+    let ext_store = ExtendedGossipMessageStore::new(
+        Duration::from_secs(60),
+        false,
+        ChannelUpdateRateLimitConfig::default(),
+        store,
+        dummy_gossip.clone(),
+        Arc::clone(&latest_remote_broadcast_timestamp),
+        chain_actor,
+        MockCkbChainClient::new(shared_state),
+        dummy_gossip.get_cell(),
+    )
+    .await;
+
+    let mut state = GossipActorState {
+        store: ext_store,
+        control: None,
+        network_actor: None,
+        peer_channel_index: PeerChannelIndex::default(),
+        policy: GossipPolicyState::new(GossipPolicyConfig::default()),
+        num_targeted_active_syncing_peers: 1,
+        num_targeted_outbound_passive_syncing_peers: 1,
+        next_request_id: 0,
+        next_active_sync_id: 0,
+        myself: dummy_gossip,
+        delayed_outbound_messages: DelayedGossipMessageQueue::default(),
+        next_delayed_flush_at_ms: None,
+        query_reply_ports: HashMap::new(),
+        peer_states: HashMap::new(),
+        latest_remote_broadcast_timestamp,
+    };
+
+    let noisy_peer = gen_rand_fiber_public_key();
+    let healthy_peer = gen_rand_fiber_public_key();
+    let mut noisy_state = PeerState::new(SessionId::from(1usize), SessionType::Outbound);
+    noisy_state.consecutive_active_sync_failures = 3;
+    noisy_state.sync_status = PeerSyncStatus::FailedActiveSyncing(0);
+    let healthy_state = PeerState::new(SessionId::from(2usize), SessionType::Outbound);
+
+    state.peer_states.insert(noisy_peer, noisy_state);
+    state.peer_states.insert(healthy_peer, healthy_state);
+
+    let selected = state.peers_to_start_active_syncing();
+    assert_eq!(
+        selected,
+        vec![healthy_peer],
+        "healthy peer with 0 consecutive active-sync failures must be preferred over repeatedly aborted peer"
+    );
+}
+
+#[tokio::test]
+async fn test_active_sync_aborted_exponential_backoff_and_finished_resets_failures() {
+    let mut context = SyncSelectionContext::new(1).await;
+    let peer = context.connect_channel_peer(SessionType::Outbound);
+    let actor = MockGossipActor::new();
+    let myself = context.state.myself.clone();
+
+    let expected_delays_ms = [
+        ACTIVE_SYNC_FAILURE_RETRY_DELAY.as_millis() as u64,
+        ACTIVE_SYNC_FAILURE_RETRY_DELAY
+            .saturating_mul(2)
+            .as_millis() as u64,
+        ACTIVE_SYNC_FAILURE_RETRY_DELAY
+            .saturating_mul(4)
+            .as_millis() as u64,
+        ACTIVE_SYNC_FAILURE_RETRY_DELAY
+            .saturating_mul(8)
+            .as_millis() as u64,
+        MAX_ACTIVE_SYNC_FAILURE_RETRY_DELAY.as_millis() as u64,
+    ];
+    assert!(
+        ACTIVE_SYNC_FAILURE_RETRY_DELAY.saturating_mul(16) > MAX_ACTIVE_SYNC_FAILURE_RETRY_DELAY,
+        "5th abort must exercise MAX_ACTIVE_SYNC_FAILURE_RETRY_DELAY cap"
+    );
+
+    for (idx, expected_delay_ms) in expected_delays_ms.iter().copied().enumerate() {
+        context.state.start_new_active_syncer(&peer).await;
+        let PeerSyncStatus::ActiveGet(session) = context.sync_status(&peer) else {
+            unreachable!("active syncing should have started");
+        };
+        let session_id = session.session_id;
+        let sync_id = session.sync_id;
+        let sync_actor = session.actor.clone();
+        sync_actor.stop(None);
+        sync_actor
+            .wait(Some(Duration::from_secs(5)))
+            .await
+            .expect("active syncing actor should stop");
+
+        let before_ms = now_timestamp_as_millis_u64();
+        actor
+            .handle(
+                myself.clone(),
+                GossipActorMessage::ActiveSyncingAborted {
+                    peer,
+                    session_id,
+                    sync_id,
+                },
+                &mut context.state,
+            )
+            .await
+            .expect("handle ActiveSyncingAborted");
+        let after_ms = now_timestamp_as_millis_u64();
+
+        let expected_failures = (idx + 1) as u32;
+        assert_eq!(
+            context.state.peer_states[&peer].consecutive_active_sync_failures,
+            expected_failures
+        );
+        let PeerSyncStatus::FailedActiveSyncing(retry_after_ms) = context.sync_status(&peer) else {
+            std::panic!(
+                "expected FailedActiveSyncing after abort #{expected_failures}, got {:?}",
+                context.sync_status(&peer)
+            );
+        };
+        let min_expected = before_ms.saturating_add(expected_delay_ms);
+        let max_expected = after_ms.saturating_add(expected_delay_ms);
+        assert!(
+            (*retry_after_ms >= min_expected) && (*retry_after_ms <= max_expected),
+            "abort #{expected_failures}: retry_after_ms={retry_after_ms} outside [{min_expected}, {max_expected}] (expected delay {expected_delay_ms}ms)"
+        );
+    }
+
+    // A subsequent ActiveSyncingFinished resets consecutive_active_sync_failures to 0.
+    context.state.start_new_active_syncer(&peer).await;
+    let PeerSyncStatus::ActiveGet(session) = context.sync_status(&peer) else {
+        unreachable!("active syncing should have started");
+    };
+    let session_id = session.session_id;
+    let sync_id = session.sync_id;
+    let sync_actor = session.actor.clone();
+    sync_actor.stop(None);
+    sync_actor
+        .wait(Some(Duration::from_secs(5)))
+        .await
+        .expect("active syncing actor should stop");
+
+    let final_cursor = Cursor::new(
+        now_timestamp_as_millis_u64(),
+        BroadcastMessageID::NodeAnnouncement(peer),
+    );
+    actor
+        .handle(
+            myself,
+            GossipActorMessage::ActiveSyncingFinished {
+                peer,
+                session_id,
+                sync_id,
+                cursor: final_cursor,
+            },
+            &mut context.state,
+        )
+        .await
+        .expect("handle ActiveSyncingFinished");
+
+    assert_eq!(
+        context.state.peer_states[&peer].consecutive_active_sync_failures, 0,
+        "ActiveSyncingFinished must reset consecutive_active_sync_failures"
+    );
+    assert!(
+        matches!(
+            context.sync_status(&peer),
+            PeerSyncStatus::FinishedActiveSyncing(_)
+        ),
+        "expected FinishedActiveSyncing after completion, got {:?}",
+        context.sync_status(&peer)
+    );
+}
+
+#[tokio::test]
+async fn test_active_sync_budget_deferred_suppresses_validated_cursor_when_prefix_skipped() {
+    use crate::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
+
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let shared_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let (chain_actor, _chain_handle) =
+        Actor::spawn(None, MockChainActor::new(), (None, shared_state.clone()))
+            .await
+            .expect("spawn mock chain actor");
+    let (gossip_actor, _gossip_handle) = Actor::spawn(None, NoopGossipActor, ())
+        .await
+        .expect("spawn noop gossip actor");
+    let (store_actor, _store_handle) = Actor::spawn(
+        None,
+        ExtendedGossipMessageStoreActor::new(),
+        (
+            Duration::from_secs(3_600),
+            false,
+            ChannelUpdateRateLimitConfig::default(),
+            store,
+            gossip_actor,
+            Arc::new(AtomicU64::new(0)),
+            chain_actor,
+            MockCkbChainClient::new(shared_state),
+        ),
+    )
+    .await
+    .expect("spawn store actor");
+
+    let peer = gen_rand_fiber_public_key();
+    let now = now_timestamp_as_millis_u64();
+    let base_ts = now.saturating_sub(60_000);
+
+    // 1. Orphaned ChannelUpdate without its ChannelAnnouncement increments `skipped_no_deps`.
+    let ch = ChannelTestContext::gen().await;
+    let orphan_cu = ch.create_channel_update_of_node1(
+        ChannelUpdateChannelFlags::empty(),
+        42,
+        42,
+        42,
+        Some(base_ts),
+    );
+    let orphan_cursor = orphan_cu.cursor();
+
+    // 2. Subsequent valid private-only NodeAnnouncements at strictly higher cursors consume the
+    // remaining per-peer verification budget and trigger PrivateAddressVerificationBudgetExceeded.
+    let mut batch = Vec::with_capacity(MAX_PENDING_GOSSIP_MESSAGES_PER_PEER + 2);
+    batch.push(BroadcastMessage::ChannelUpdate(orphan_cu));
+    for i in 0..=MAX_PENDING_GOSSIP_MESSAGES_PER_PEER {
+        let na = signed_private_node_announcement(41, base_ts + 1 + i as u64, 0);
+        assert!(
+            na.cursor() > orphan_cursor,
+            "private announcement cursor must exceed skipped ChannelUpdate cursor"
+        );
+        batch.push(BroadcastMessage::NodeAnnouncement(na));
+    }
+
+    let result = ractor::call!(store_actor, |reply| {
+        ExtendedGossipMessageStoreMessage::SaveActiveSyncMessages(peer, batch, reply)
+    })
+    .expect("SaveActiveSyncMessages call succeeds");
+
+    match result {
+        ActiveSyncSaveMessagesResult::BudgetDeferred {
+            validated_cursor,
+            retry_after,
+            ..
+        } => {
+            assert_eq!(
+                validated_cursor, None,
+                "BudgetDeferred must suppress validated_cursor when earlier messages in the batch were skipped"
+            );
+            assert!(
+                !retry_after.is_zero(),
+                "BudgetDeferred retry_after should be non-zero"
+            );
+        }
+        other => std::panic!("expected BudgetDeferred with validated_cursor=None, got {other:?}"),
+    }
 }

@@ -20,6 +20,114 @@ use super::{
 
 struct RetryMailbox;
 
+fn routing_state(session: &PaymentSession) -> PaymentActorState {
+    PaymentActorState::new(PaymentActorArguments {
+        session_key: session.session_key(),
+        init_command: PaymentActorMessage::TlcUpdated,
+    })
+}
+
+fn two_part_payment(
+    payer: &NetworkNode,
+    payee: &NetworkNode,
+) -> (PaymentActor<crate::store::Store>, PaymentSession) {
+    let actor = PaymentActor::new(
+        payer.store.clone(),
+        payer.network_graph.clone(),
+        FiberActorRef::from_network(&payer.network_actor),
+    );
+    let request =
+        SendPaymentDataBuilder::new(payee.pubkey, 150_000_000_000, crate::gen_rand_sha256_hash())
+            .max_fee_amount(Some(100_000_000))
+            .allow_mpp(true)
+            .max_parts(Some(2))
+            .build()
+            .unwrap();
+    (actor, PaymentSession::new_session(&payer.store, request, 6))
+}
+
+#[tokio::test]
+async fn test_full_tlc_slot_does_not_reuse_pending_sibling_capacity() {
+    let funding = (MIN_RESERVED_CKB + 100_000_000_000, MIN_RESERVED_CKB);
+    let (nodes, _) = create_n_nodes_network(&[((0, 1), funding); 2], 2).await;
+    let [payer, payee] = nodes.try_into().expect("two nodes");
+    let (actor, mut session) = two_part_payment(&payer, &payee);
+    let mut state = routing_state(&session);
+    let [pending, refused] = actor
+        .build_payment_routes(&mut session, &state, false, false, false)
+        .await
+        .unwrap()
+        .try_into()
+        .expect("two parts");
+    // Only the second Add has replied. The first still occupies its planned
+    // capacity, even though the graph has not tracked the Add success yet.
+    state.pending_add_results.insert(pending.id);
+    session.append_attempt(pending);
+    session.append_attempt(refused.clone());
+    let error = TlcErr::new_channel_fail(
+        TlcErrorCode::TlcNumberExceedLimit,
+        payer.pubkey,
+        refused.first_hop_channel_outpoint().unwrap().clone(),
+        None,
+    );
+    assert!(
+        !actor
+            .can_retry_full_channel(&mut state, &session, &refused, &error, Some(0))
+            .await
+    );
+}
+
+#[tokio::test]
+async fn test_full_tlc_slot_retries_must_fit_on_the_remaining_channels() {
+    use crate::fiber::channel::ProcessingChannelError;
+
+    let funding = (MIN_RESERVED_CKB + 100_000_000_000, MIN_RESERVED_CKB);
+    let (nodes, _) = create_n_nodes_network(&[((0, 1), funding); 3], 2).await;
+    let [payer, payee] = nodes.try_into().expect("two nodes");
+    let (actor, mut session) = two_part_payment(&payer, &payee);
+    let mut state = routing_state(&session);
+    let parts = actor
+        .build_payment_routes(&mut session, &state, false, false, false)
+        .await
+        .unwrap();
+    assert_eq!(parts.len(), 2);
+    for part in &parts {
+        state.pending_add_results.insert(part.id);
+        payer.store.insert_attempt(part.clone());
+    }
+    payer.store.insert_payment_session(session);
+
+    // Deliver both refusals before the first retry runs. Either shard fits
+    // on the spare 1,000 CKB channel, but together they need 1,500 CKB.
+    let (mailbox, task) = Actor::spawn(None, RetryMailbox, ()).await.unwrap();
+    for part in parts {
+        let error = TlcErr::new_channel_fail(
+            TlcErrorCode::TlcNumberExceedLimit,
+            payer.pubkey,
+            part.first_hop_channel_outpoint().unwrap().clone(),
+            None,
+        );
+        actor
+            .handle_add_tlc_result_event(
+                mailbox.clone(),
+                &mut state,
+                Some(part.id),
+                Err((ProcessingChannelError::TlcNumberExceedLimit, error)),
+            )
+            .await;
+    }
+    mailbox.stop(None);
+    task.await.unwrap();
+
+    let session = payer.store.get_payment_session(state.session_key).unwrap();
+    assert_eq!(session.status, PaymentStatus::Failed);
+    assert_eq!(
+        session.last_error_code,
+        Some(TlcErrorCode::TlcNumberExceedLimit)
+    );
+    assert_eq!(state.retry_send_payment_count, 1);
+}
+
 #[tokio::test]
 async fn test_restart_replaces_failed_mpp_part_with_original_first_hop_offline() {
     use crate::invoice::{Currency, InvoiceBuilder};
@@ -62,8 +170,9 @@ async fn test_restart_replaces_failed_mpp_part_with_original_first_hop_offline()
         a.network_graph.clone(),
         FiberActorRef::from_network(&a.network_actor),
     );
+    let state = routing_state(&session);
     let mut attempt = actor
-        .build_payment_routes(&mut session, false, false, false)
+        .build_payment_routes(&mut session, &state, false, false, false)
         .await
         .unwrap()
         .pop()
@@ -1499,8 +1608,9 @@ async fn test_new_channel_ready_recovers_persisted_failed_mpp_part() {
         a.network_graph.clone(),
         FiberActorRef::from_network(&a.network_actor),
     );
+    let state = routing_state(&session);
     let mut attempt = actor
-        .build_payment_routes(&mut session, false, false, false)
+        .build_payment_routes(&mut session, &state, false, false, false)
         .await
         .unwrap()
         .pop()

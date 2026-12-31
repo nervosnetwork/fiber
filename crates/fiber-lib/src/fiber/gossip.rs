@@ -50,7 +50,10 @@ use crate::{
 };
 
 use super::{
-    config::DEFAULT_GOSSIP_NETWORK_MAINTENANCE_INTERVAL_MS,
+    config::{
+        DEFAULT_GOSSIP_NETWORK_MAINTENANCE_INTERVAL_MS,
+        DEFAULT_GOSSIP_STORE_MAINTENANCE_INTERVAL_MS,
+    },
     gossip_policy::{
         ChannelUpdateLimitDecision, ChannelUpdateLimiter, ChannelUpdateLimiterKey,
         ChannelUpdateRateLimitConfig, GossipPolicyConfig, GossipPolicyState, GossipViolation,
@@ -139,6 +142,15 @@ const MAX_CONSECUTIVE_ACTIVE_SYNC_NO_PROGRESS: usize = 20;
 const ACTIVE_SYNC_FAILURE_RETRY_DELAY: Duration = Duration::from_millis(200);
 #[cfg(not(test))]
 const ACTIVE_SYNC_FAILURE_RETRY_DELAY: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const MAX_ACTIVE_SYNC_FAILURE_RETRY_DELAY: Duration = Duration::from_secs(2);
+#[cfg(not(test))]
+const MAX_ACTIVE_SYNC_FAILURE_RETRY_DELAY: Duration = Duration::from_secs(300);
+// Maximum number of store-maintenance budget-reset windows an active-sync session will
+// wait through for uncached private-only NodeAnnouncements before aborting to free the
+// active-sync slot. Allows up to (5 + 1) * 2000 = 12,000 private-only announcements in
+// a single session while bounding synthetic floods from a zero-channel peer.
+const MAX_ACTIVE_SYNC_PRIVATE_BUDGET_DEFERRALS: usize = 5;
 const GOSSIP_INGRESS_PASSIVE: &str = "passive";
 const GOSSIP_INGRESS_ACTIVE_GET: &str = "active_get";
 const GOSSIP_INGRESS_QUERY: &str = "query";
@@ -1130,7 +1142,22 @@ pub struct GossipSyncingActorState<S> {
     cursor: Cursor,
     request_id: u64,
     inflight_requests: HashMap<u64, InflightGetBroadcastMessagesRequest>,
+    deferred_retry_handle: Option<JoinHandle<Result<(), MessagingErr<GossipSyncingActorMessage>>>>,
     consecutive_no_progress: usize,
+    budget_deferral_windows: usize,
+    last_budget_deferral_epoch: Option<u64>,
+    same_epoch_budget_retries: usize,
+}
+
+impl<S> Drop for GossipSyncingActorState<S> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.deferred_retry_handle.take() {
+            handle.abort();
+        }
+        for (_, inflight) in self.inflight_requests.drain() {
+            inflight.timeout_handle.abort();
+        }
+    }
 }
 
 struct InflightGetBroadcastMessagesRequest {
@@ -1160,8 +1187,12 @@ impl<S> GossipSyncingActorState<S> {
             store,
             cursor,
             inflight_requests: Default::default(),
+            deferred_retry_handle: None,
             request_id: 0,
             consecutive_no_progress: 0,
+            budget_deferral_windows: 0,
+            last_budget_deferral_epoch: None,
+            same_epoch_budget_retries: 0,
         }
     }
 
@@ -1181,7 +1212,31 @@ impl<S> GossipSyncingActorState<S> {
         }
         self.cursor = cursor;
         self.consecutive_no_progress = 0;
+        self.same_epoch_budget_retries = 0;
         true
+    }
+
+    fn schedule_retry(&mut self, myself: &ActorRef<GossipSyncingActorMessage>, delay: Duration) {
+        if let Some(handle) = self.deferred_retry_handle.take() {
+            handle.abort();
+        }
+        self.deferred_retry_handle =
+            Some(myself.send_after(delay, GossipSyncingActorMessage::NewGetRequest));
+    }
+
+    fn abort_active_sync(
+        &mut self,
+        myself: &ActorRef<GossipSyncingActorMessage>,
+        reason: &'static str,
+    ) {
+        self.gossip_actor
+            .send_message(GossipActorMessage::ActiveSyncingAborted {
+                peer: self.peer_pubkey,
+                session_id: self.session_id,
+                sync_id: self.sync_id,
+            })
+            .expect("gossip actor alive");
+        myself.stop(Some(format!("Active sync made no progress: {reason}")));
     }
 
     fn record_no_progress(
@@ -1198,15 +1253,42 @@ impl<S> GossipSyncingActorState<S> {
             "Aborting active sync with peer {:?} after {} consecutive no-progress events: {}",
             &self.peer_pubkey, self.consecutive_no_progress, reason
         );
-        self.gossip_actor
-            .send_message(GossipActorMessage::ActiveSyncingAborted {
-                peer: self.peer_pubkey,
-                session_id: self.session_id,
-                sync_id: self.sync_id,
-            })
-            .expect("gossip actor alive");
-        myself.stop(Some(format!("Active sync made no progress: {reason}")));
+        self.abort_active_sync(myself, reason);
         true
+    }
+
+    fn record_budget_deferral(
+        &mut self,
+        myself: &ActorRef<GossipSyncingActorMessage>,
+        budget_epoch: u64,
+    ) -> bool {
+        if self.last_budget_deferral_epoch != Some(budget_epoch) {
+            self.last_budget_deferral_epoch = Some(budget_epoch);
+            self.same_epoch_budget_retries = 0;
+            self.budget_deferral_windows = self.budget_deferral_windows.saturating_add(1);
+            if self.budget_deferral_windows > MAX_ACTIVE_SYNC_PRIVATE_BUDGET_DEFERRALS {
+                warn!(
+                    "Aborting active sync with peer {:?} after exceeding {} private-address verification budget windows",
+                    &self.peer_pubkey, MAX_ACTIVE_SYNC_PRIVATE_BUDGET_DEFERRALS
+                );
+                self.abort_active_sync(
+                    myself,
+                    "private-address verification budget deferral limit exceeded",
+                );
+                return true;
+            }
+        } else {
+            self.same_epoch_budget_retries = self.same_epoch_budget_retries.saturating_add(1);
+            if self.same_epoch_budget_retries >= MAX_CONSECUTIVE_ACTIVE_SYNC_NO_PROGRESS {
+                warn!(
+                    "Aborting active sync with peer {:?} after {} retries waiting for private-address verification budget epoch {} to reset",
+                    &self.peer_pubkey, self.same_epoch_budget_retries, budget_epoch
+                );
+                self.abort_active_sync(myself, "private-address verification budget did not reset");
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -1349,6 +1431,28 @@ where
                                 Some("validated cursor did not advance")
                             }
                         }
+                        Ok(ActiveSyncSaveMessagesResult::BudgetDeferred {
+                            validated_cursor,
+                            retry_after,
+                            budget_epoch,
+                        }) => {
+                            if let Some(cursor) = validated_cursor {
+                                state.update_cursor_if_advanced(cursor);
+                            }
+                            if state.record_budget_deferral(&myself, budget_epoch) {
+                                return Ok(());
+                            }
+                            trace!(
+                                "Deferring active sync for peer {:?} until private verification budget resets in {:?} (window {}/{}, epoch {})",
+                                &state.peer_pubkey,
+                                retry_after,
+                                state.budget_deferral_windows,
+                                MAX_ACTIVE_SYNC_PRIVATE_BUDGET_DEFERRALS,
+                                budget_epoch
+                            );
+                            state.schedule_retry(&myself, retry_after);
+                            return Ok(());
+                        }
                         Ok(ActiveSyncSaveMessagesResult::Pending) => Some("messages are pending"),
                         Ok(ActiveSyncSaveMessagesResult::Rejected(violation)) => {
                             warn!(
@@ -1399,9 +1503,7 @@ where
                             &state.peer_pubkey,
                             reason
                         );
-                        std::mem::drop(myself.send_after(DEFERRED_SYNC_CURSOR_RETRY_DELAY, || {
-                            GossipSyncingActorMessage::NewGetRequest()
-                        }));
+                        state.schedule_retry(&myself, DEFERRED_SYNC_CURSOR_RETRY_DELAY);
                         return Ok(());
                     }
                     trace!(
@@ -1698,6 +1800,8 @@ struct PeerState {
     filter_processor: Option<PeerFilterProcessor>,
     // The status of the peer syncing.
     sync_status: PeerSyncStatus,
+    // Consecutive active-sync aborts for bounded exponential retry backoff.
+    consecutive_active_sync_failures: u32,
 }
 
 impl Drop for PeerState {
@@ -1718,6 +1822,7 @@ impl PeerState {
             session_type,
             filter_processor: Default::default(),
             sync_status: Default::default(),
+            consecutive_active_sync_failures: 0,
         }
     }
 
@@ -2010,6 +2115,11 @@ enum InsertMessageStatus {
 #[derive(Debug)]
 pub(crate) enum ActiveSyncSaveMessagesResult {
     Validated(Cursor),
+    BudgetDeferred {
+        validated_cursor: Option<Cursor>,
+        retry_after: Duration,
+        budget_epoch: u64,
+    },
     Pending,
     Rejected(GossipViolation),
 }
@@ -2111,6 +2221,10 @@ pub struct ExtendedGossipMessageStoreState<S, C> {
     // Per-peer count of uncached private-only NodeAnnouncement verifications performed in the
     // current store-maintenance window, bounded by MAX_PENDING_GOSSIP_MESSAGES_PER_PEER.
     private_node_announcement_verifications: HashMap<Pubkey, usize>,
+    // Store maintenance tick interval and tracking for private-address verification budget resets.
+    store_maintenance_interval: Duration,
+    last_tick_at: crate::time::Instant,
+    private_budget_epoch: u64,
     num_query_tasks_running: usize,
     in_flight_query_peers: HashSet<Pubkey>,
 }
@@ -2141,9 +2255,30 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             verified_spent_channel_outpoints: Default::default(),
             verified_private_node_announcements: Default::default(),
             private_node_announcement_verifications: Default::default(),
+            store_maintenance_interval: Duration::from_millis(
+                DEFAULT_GOSSIP_STORE_MAINTENANCE_INTERVAL_MS,
+            ),
+            last_tick_at: crate::time::Instant::now(),
+            private_budget_epoch: 0,
             num_query_tasks_running: 0,
             in_flight_query_peers: Default::default(),
         }
+    }
+
+    fn with_store_maintenance_interval(mut self, interval: Duration) -> Self {
+        self.store_maintenance_interval = interval;
+        self
+    }
+
+    fn next_private_budget_reset_delay(&self) -> Duration {
+        let remaining = self
+            .store_maintenance_interval
+            .saturating_sub(self.last_tick_at.elapsed());
+        let margin = self
+            .store_maintenance_interval
+            .min(DEFERRED_SYNC_CURSOR_RETRY_DELAY)
+            .max(Duration::from_millis(1));
+        remaining.saturating_add(margin)
     }
 
     async fn check_channel_update_for_spent_outpoint(
@@ -3077,6 +3212,22 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                     advance_cursor(&mut latest_validated_cursor, cursor.clone());
                     continue;
                 }
+                Err(
+                    error @ GossipMessageProcessingError::PrivateAddressVerificationBudgetExceeded,
+                ) => {
+                    observe_rejected_broadcast_message(error.rejected_broadcast_metrics_reason());
+                    trace!(
+                        "Deferred active sync message due to private verification budget: {:?}, error: {:?}",
+                        message,
+                        error
+                    );
+                    result = Some(ActiveSyncSaveMessagesResult::BudgetDeferred {
+                        validated_cursor: None,
+                        retry_after: self.next_private_budget_reset_delay(),
+                        budget_epoch: self.private_budget_epoch,
+                    });
+                    break;
+                }
                 Err(error) => {
                     observe_rejected_broadcast_message(error.rejected_broadcast_metrics_reason());
                     trace!("Failed to save message: {:?}, error: {:?}", message, error);
@@ -3238,6 +3389,23 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         self.broadcast_messages(&verified_messages);
         if let Some(ActiveSyncSaveMessagesResult::Rejected(violation)) = result {
             ActiveSyncSaveMessagesResult::Rejected(violation)
+        } else if let Some(ActiveSyncSaveMessagesResult::BudgetDeferred {
+            retry_after,
+            budget_epoch,
+            ..
+        }) = result
+        {
+            let validated_cursor =
+                if skipped_no_deps == 0 && skipped_deferred == 0 && skipped_ckb_deferred == 0 {
+                    latest_validated_cursor
+                } else {
+                    None
+                };
+            ActiveSyncSaveMessagesResult::BudgetDeferred {
+                validated_cursor,
+                retry_after,
+                budget_epoch,
+            }
         } else if skipped_no_deps > 0 || skipped_deferred > 0 || skipped_ckb_deferred > 0 {
             ActiveSyncSaveMessagesResult::Pending
         } else {
@@ -3401,7 +3569,8 @@ impl<
             latest_remote_broadcast_timestamp,
             chain_actor,
             chain_client,
-        ))
+        )
+        .with_store_maintenance_interval(gossip_store_maintenance_interval))
     }
 
     async fn handle(
@@ -3619,6 +3788,8 @@ impl<
                 // These are the messages that have complete dependencies and can be sent to the subscribers.
                 let complete_messages = state.prune_messages_to_be_saved().await;
                 state.private_node_announcement_verifications.clear();
+                state.last_tick_at = crate::time::Instant::now();
+                state.private_budget_epoch = state.private_budget_epoch.wrapping_add(1);
                 state.broadcast_messages(&complete_messages);
                 state.spawn_query_tasks(&myself);
             }
@@ -3749,17 +3920,25 @@ where
             self.num_of_finished_active_syncing_peers() + self.num_of_active_syncing_peers(),
         ) {
             None => vec![],
-            Some(num) => self
-                .peer_states
-                .iter()
-                .filter(|(pubkey, state)| {
-                    state.sync_status.can_start_active_syncing(now_ms)
-                        && !self.policy.is_banned(pubkey, now_ms)
-                })
-                .take(num)
-                .map(|(pubkey, _)| pubkey)
-                .cloned()
-                .collect(),
+            Some(num) => {
+                let mut candidates: Vec<(u32, Pubkey)> = self
+                    .peer_states
+                    .iter()
+                    .filter(|(pubkey, state)| {
+                        state.sync_status.can_start_active_syncing(now_ms)
+                            && !self.policy.is_banned(pubkey, now_ms)
+                    })
+                    .map(|(pubkey, state)| (state.consecutive_active_sync_failures, *pubkey))
+                    .collect();
+                // Prefer peers with fewer consecutive active-sync failures so a repeatedly
+                // aborting peer cannot starve healthy peers for active-sync slots.
+                candidates.sort_by_key(|(failures, _)| *failures);
+                candidates
+                    .into_iter()
+                    .take(num)
+                    .map(|(_, pubkey)| pubkey)
+                    .collect()
+            }
         }
     }
 
@@ -5260,6 +5439,7 @@ where
                 let now = now_timestamp_as_millis_u64();
                 observe_active_sync_completion(now.saturating_sub(active_session.started_at_ms));
                 observe_active_sync_finished();
+                peer_state.consecutive_active_sync_failures = 0;
                 peer_state.change_sync_status(PeerSyncStatus::FinishedActiveSyncing(
                     FinishedActiveSyncSession {
                         session_id,
@@ -5294,13 +5474,23 @@ where
                 {
                     return Ok(());
                 }
-                let retry_after_ms = now_timestamp_as_millis_u64()
-                    .saturating_add(ACTIVE_SYNC_FAILURE_RETRY_DELAY.as_millis() as u64);
+                peer_state.consecutive_active_sync_failures = peer_state
+                    .consecutive_active_sync_failures
+                    .saturating_add(1);
+                let shift = peer_state
+                    .consecutive_active_sync_failures
+                    .saturating_sub(1)
+                    .min(10);
+                let backoff_delay = ACTIVE_SYNC_FAILURE_RETRY_DELAY
+                    .saturating_mul(1u32 << shift)
+                    .min(MAX_ACTIVE_SYNC_FAILURE_RETRY_DELAY);
+                let retry_after_ms =
+                    now_timestamp_as_millis_u64().saturating_add(backoff_delay.as_millis() as u64);
                 peer_state.change_sync_status(PeerSyncStatus::FailedActiveSyncing(retry_after_ms));
                 myself.send_message(GossipActorMessage::TickNetworkMaintenance)?;
-                std::mem::drop(myself.send_after(ACTIVE_SYNC_FAILURE_RETRY_DELAY, || {
-                    GossipActorMessage::TickNetworkMaintenance
-                }));
+                std::mem::drop(
+                    myself.send_after(backoff_delay, || GossipActorMessage::TickNetworkMaintenance),
+                );
             }
 
             GossipActorMessage::MaliciousPeerFound { peer, violation } => {
