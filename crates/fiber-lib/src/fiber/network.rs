@@ -2977,15 +2977,19 @@ where
             }
             FiberActorEvent::PaymentSucceeded(session_key) => {
                 let payment_hash = session_key.payment_hash;
-                let jit_peer = state.jit.peer_for_payment(payment_hash);
+                let is_public_session = session_key.upstream_tlc_key.is_none();
+                let jit_peer = is_public_session
+                    .then(|| state.jit.peer_for_payment(payment_hash))
+                    .flatten();
                 state.pending_mpp_recoveries.remove(&session_key);
                 state.pending_closed_add_mpp_recoveries.remove(&session_key);
                 Box::pin(state.resolve_trampoline_upstream(myself.clone(), session_key, None))
                     .await;
-                if state
-                    .store
-                    .get_payment_session(session_key)
-                    .is_some_and(|session| session.status == PaymentStatus::Success)
+                if is_public_session
+                    && state
+                        .store
+                        .get_payment_session(session_key)
+                        .is_some_and(|session| session.status == PaymentStatus::Success)
                 {
                     if let Some(peer) = jit_peer {
                         state.jit.clear_open_failure_cooldown(&peer);
@@ -2998,8 +3002,12 @@ where
             }
             FiberActorEvent::PaymentActorStopped(session_key, actor_id, last_error_packet) => {
                 let payment_hash = session_key.payment_hash;
-                let was_reserved_jit = state.jit.tracks_open_or_reservation(payment_hash);
-                let jit_peer = state.jit.peer_for_payment(payment_hash);
+                let is_public_session = session_key.upstream_tlc_key.is_none();
+                let was_reserved_jit =
+                    is_public_session && state.jit.tracks_open_or_reservation(payment_hash);
+                let jit_peer = is_public_session
+                    .then(|| state.jit.peer_for_payment(payment_hash))
+                    .flatten();
                 if state.pending_mpp_recoveries.contains(&session_key)
                     && self
                         .store
@@ -3022,43 +3030,48 @@ where
                     last_error_packet,
                 ))
                 .await;
-                let session = state.store.get_payment_session(session_key);
-                if !state.inflight_payments.contains_key(&session_key)
-                    && session.as_ref().is_none_or(|s| s.status.is_final())
-                {
-                    if let Some(peer) = jit_peer {
-                        match session.as_ref().map(|s| s.status) {
-                            Some(PaymentStatus::Success) => {
-                                state.jit.clear_open_failure_cooldown(&peer);
+                if is_public_session {
+                    let session = state.store.get_payment_session(session_key);
+                    if !state.inflight_payments.contains_key(&session_key)
+                        && session.as_ref().is_none_or(|s| s.status.is_final())
+                    {
+                        if let Some(peer) = jit_peer {
+                            match session.as_ref().map(|s| s.status) {
+                                Some(PaymentStatus::Success) => {
+                                    state.jit.clear_open_failure_cooldown(&peer);
+                                }
+                                Some(PaymentStatus::Failed) if was_reserved_jit => {
+                                    let bucket =
+                                        state.jit.open_ip_bucket(&peer).unwrap_or_else(|| {
+                                            IpBucket::from_opt(
+                                                state.p2p_peer_ips.get(&peer).copied(),
+                                            )
+                                        });
+                                    state.jit.record_open_failure_for_bucket(
+                                        peer,
+                                        bucket,
+                                        now_timestamp_as_millis_u64(),
+                                    );
+                                }
+                                _ => {}
                             }
-                            Some(PaymentStatus::Failed) if was_reserved_jit => {
-                                let bucket = state.jit.open_ip_bucket(&peer).unwrap_or_else(|| {
-                                    IpBucket::from_opt(state.p2p_peer_ips.get(&peer).copied())
-                                });
-                                state.jit.record_open_failure_for_bucket(
-                                    peer,
-                                    bucket,
-                                    now_timestamp_as_millis_u64(),
-                                );
-                            }
-                            _ => {}
                         }
+                        let can_finish =
+                            if session.as_ref().map(|s| s.status) == Some(PaymentStatus::Failed) {
+                                state
+                                    .abort_unbroadcast_pre_broadcast_jits_for_payment(payment_hash)
+                                    .await
+                                    == PreBroadcastAbortOutcome::Aborted
+                            } else {
+                                true
+                            };
+                        if can_finish {
+                            state.finish_jit_payment(payment_hash).await;
+                        }
+                        state
+                            .drain_jit_pumps(&myself, self.network_graph.clone())
+                            .await;
                     }
-                    let can_finish =
-                        if session.as_ref().map(|s| s.status) == Some(PaymentStatus::Failed) {
-                            state
-                                .abort_unbroadcast_pre_broadcast_jits_for_payment(payment_hash)
-                                .await
-                                == PreBroadcastAbortOutcome::Aborted
-                        } else {
-                            true
-                        };
-                    if can_finish {
-                        state.finish_jit_payment(payment_hash).await;
-                    }
-                    state
-                        .drain_jit_pumps(&myself, self.network_graph.clone())
-                        .await;
                 }
             }
             _ => unreachable!("unexpected payment or graph event"),
@@ -6958,11 +6971,15 @@ where
         // Refuse to forward a single-part payment whose persisted session has already been
         // finalized (e.g. failed by JitOfflineHoldTimeout while PaymentActor was still building
         // its route).
-        if let Some(session) = state.store.get_payment_session(payment_hash) {
+        let session_key = PaymentSessionKey {
+            payment_hash,
+            upstream_tlc_key,
+        };
+        if let Some(session) = state.store.get_payment_session(session_key) {
             if !session.request.allow_mpp && session.status.is_final() {
                 error!(
                     "Refusing to forward payment {:?} because its session is already {:?}",
-                    payment_hash, session.status
+                    session_key, session.status
                 );
                 return Err(TlcErr::new_node_fail(
                     TlcErrorCode::TemporaryNodeFailure,
@@ -6973,7 +6990,8 @@ where
         // Only a payment JIT is tracking is tied to its incoming TLC. An ordinary
         // trampoline forward, including one that already succeeded one MPP part,
         // must still be able to send.
-        if state.jit_payment_depends_on_upstream(payment_hash)
+        if upstream_tlc_key.is_none()
+            && state.jit_payment_depends_on_upstream(payment_hash)
             && !state.jit_upstream_still_held(payment_hash)
         {
             error!(
@@ -7033,69 +7051,71 @@ where
         from_timer: bool,
     ) {
         let payment_hash = session_key.payment_hash;
-        if from_timer {
-            state.jit_retry_armed.remove(&payment_hash);
-        }
-        // A reserved channel can already look routable. That used to skip
-        // the upstream check and forward after the incoming TLC was gone.
-        if state.jit_payment_depends_on_upstream(payment_hash)
-            && !state.jit_upstream_still_held(payment_hash)
-        {
+        if session_key.upstream_tlc_key.is_none() {
+            if from_timer {
+                state.jit_retry_armed.remove(&payment_hash);
+            }
+            // A reserved channel can already look routable. That used to skip
+            // the upstream check and forward after the incoming TLC was gone.
+            if state.jit_payment_depends_on_upstream(payment_hash)
+                && !state.jit_upstream_still_held(payment_hash)
+            {
+                state.jit_retry_delay_ms.remove(&payment_hash);
+                state.jit_retry_armed.remove(&payment_hash);
+                state
+                    .fail_jit_payment(payment_hash, "upstream TLC is no longer held")
+                    .await;
+                let network_graph = self.network_graph.clone();
+                state.drain_jit_pumps(&myself, network_graph).await;
+                return;
+            }
+            if state.jit.is_parked_offline(payment_hash) {
+                return;
+            }
+            if let Some(hold) = state.jit.offline_hold(&payment_hash).cloned() {
+                if now_timestamp_as_millis_u64() >= hold.deadline_ms {
+                    let _ = myself.send_message(FiberActorMessage::new_command(
+                        FiberActorCommand::JitOfflineHoldTimeout(payment_hash),
+                    ));
+                    return;
+                }
+                let can_forward =
+                    state
+                        .store
+                        .get_payment_session(payment_hash)
+                        .is_some_and(|session| {
+                            state.peer_asset_channel_can_forward(
+                                &hold.peer,
+                                session.request.amount,
+                                payment_hash,
+                                &session.request.udt_type_script,
+                            )
+                        });
+                if !can_forward {
+                    state.jit.clear_offline_hold_waking(&payment_hash);
+                    return;
+                }
+            }
+            if state.jit_retry_should_wait(payment_hash) {
+                if !state.jit_retry_armed.insert(payment_hash) {
+                    return;
+                }
+                // Stretch the wait so a parked payment does not wake the actor
+                // every 50 ms for the whole TLC lifetime. ChannelReady resets it.
+                let (delay_ms, next_delay_ms) =
+                    jit_retry_backoff(state.jit_retry_delay_ms.get(&payment_hash).copied());
+                state.jit_retry_delay_ms.insert(payment_hash, next_delay_ms);
+                myself.send_after(Duration::from_millis(delay_ms), move || {
+                    FiberActorMessage::new_event(FiberActorEvent::RetrySendPaymentTimer(
+                        session_key,
+                        attempt_id,
+                    ))
+                });
+                return;
+            }
             state.jit_retry_delay_ms.remove(&payment_hash);
             state.jit_retry_armed.remove(&payment_hash);
-            state
-                .fail_jit_payment(payment_hash, "upstream TLC is no longer held")
-                .await;
-            let network_graph = self.network_graph.clone();
-            state.drain_jit_pumps(&myself, network_graph).await;
-            return;
         }
-        if state.jit.is_parked_offline(payment_hash) {
-            return;
-        }
-        if let Some(hold) = state.jit.offline_hold(&payment_hash).cloned() {
-            if now_timestamp_as_millis_u64() >= hold.deadline_ms {
-                let _ = myself.send_message(FiberActorMessage::new_command(
-                    FiberActorCommand::JitOfflineHoldTimeout(payment_hash),
-                ));
-                return;
-            }
-            let can_forward =
-                state
-                    .store
-                    .get_payment_session(payment_hash)
-                    .is_some_and(|session| {
-                        state.peer_asset_channel_can_forward(
-                            &hold.peer,
-                            session.request.amount,
-                            payment_hash,
-                            &session.request.udt_type_script,
-                        )
-                    });
-            if !can_forward {
-                state.jit.clear_offline_hold_waking(&payment_hash);
-                return;
-            }
-        }
-        if state.jit_retry_should_wait(payment_hash) {
-            if !state.jit_retry_armed.insert(payment_hash) {
-                return;
-            }
-            // Stretch the wait so a parked payment does not wake the actor
-            // every 50 ms for the whole TLC lifetime. ChannelReady resets it.
-            let (delay_ms, next_delay_ms) =
-                jit_retry_backoff(state.jit_retry_delay_ms.get(&payment_hash).copied());
-            state.jit_retry_delay_ms.insert(payment_hash, next_delay_ms);
-            myself.send_after(Duration::from_millis(delay_ms), move || {
-                FiberActorMessage::new_event(FiberActorEvent::RetrySendPaymentTimer(
-                    session_key,
-                    attempt_id,
-                ))
-            });
-            return;
-        }
-        state.jit_retry_delay_ms.remove(&payment_hash);
-        state.jit_retry_armed.remove(&payment_hash);
         let message = if state.pending_mpp_recoveries.contains(&session_key) {
             PaymentActorMessage::RecoverFailedMpp(attempt_id)
         } else {
