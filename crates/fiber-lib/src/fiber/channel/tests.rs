@@ -1904,3 +1904,276 @@ async fn test_funding_confirmed_on_closed_channel_reconciles_onchain_settled_cre
     network.stop(None);
     let _ = task.await;
 }
+
+#[tokio::test]
+async fn test_acceptor_tx_abort_blocked_with_active_tlc_and_allowed_after_fail() {
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let (network, task) = Actor::spawn(None, PaymentNoticeCounter, ()).await.unwrap();
+    let mut state =
+        channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+    state.is_acceptor = true;
+    state.to_local_amount = 0;
+    state.local_funding_inputs_added = false;
+    state.awaiting_funding_confirmation = true;
+    state.funding_tx_confirmed_at = None;
+    state.jit_reserve_credit_remaining = 10_000_000_000;
+    state.state = ChannelState::ChannelReady;
+    let payment_hash = crate::gen_rand_sha256_hash();
+    state.tlc_state.received_tlcs.tlcs.push(TlcInfo {
+        status: TlcStatus::Inbound(InboundTlcStatus::Committed),
+        tlc_id: TLCId::Received(0),
+        amount: 1_000_000_000,
+        payment_hash,
+        total_amount: None,
+        payment_secret: None,
+        attempt_id: None,
+        expiry: u64::MAX,
+        hash_algorithm: HashAlgorithm::CkbHash,
+        onion_packet: None,
+        shared_secret: [0u8; 32],
+        is_trampoline_hop: false,
+        created_at: CommitmentNumbers::default(),
+        removed_reason: None,
+        forwarding_tlc: None,
+        removed_confirmed_at: None,
+        applied_flags: AppliedFlags::empty(),
+        upstream_tlc_key: None,
+    });
+    store.insert_channel_actor_state_for_test(state.clone());
+
+    let actor = ChannelActor::new(
+        state.local_pubkey,
+        state.remote_pubkey,
+        network.clone(),
+        store.clone(),
+        None,
+    );
+    let (ch_sink, ch_sink_handle) = {
+        struct SinkChannel;
+        #[async_trait::async_trait]
+        impl Actor for SinkChannel {
+            type Msg = ChannelActorMessage;
+            type State = ();
+            type Arguments = ();
+            async fn pre_start(
+                &self,
+                _: ActorRef<Self::Msg>,
+                _: (),
+            ) -> Result<(), ractor::ActorProcessingErr> {
+                Ok(())
+            }
+            async fn handle(
+                &self,
+                _: ActorRef<Self::Msg>,
+                _: Self::Msg,
+                _: &mut (),
+            ) -> Result<(), ractor::ActorProcessingErr> {
+                Ok(())
+            }
+        }
+        Actor::spawn(None, SinkChannel, ()).await.unwrap()
+    };
+
+    let channel_id = state.id;
+    actor
+        .handle_peer_message(
+            &ch_sink,
+            &mut state,
+            FiberChannelMessage::TxAbort(TxAbort {
+                channel_id,
+                message: b"premature abort".to_vec(),
+            }),
+        )
+        .await
+        .expect("TxAbort handled cleanly");
+    assert_eq!(
+        state.state,
+        ChannelState::ChannelReady,
+        "TxAbort must not abort 0-conf channel while a received TLC is active"
+    );
+
+    // Once the TLC is failed and credit reservation is cleared, TxAbort may abort.
+    state.tlc_state.received_tlcs.tlcs[0].removed_reason = Some(RemoveTlcReason::RemoveTlcFail(
+        TlcErrPacket::new(TlcErr::new(TlcErrorCode::TemporaryNodeFailure), &[0u8; 32]),
+    ));
+    state.jit_credit_reserved_tlc = None;
+    actor
+        .handle_peer_message(
+            &ch_sink,
+            &mut state,
+            FiberChannelMessage::TxAbort(TxAbort {
+                channel_id,
+                message: b"abort after fail".to_vec(),
+            }),
+        )
+        .await
+        .expect("TxAbort after fail handled cleanly");
+    assert_eq!(
+        state.state,
+        ChannelState::Closed(CloseFlags::FUNDING_ABORTED),
+        "TxAbort should abort 0-conf channel once all received TLCs failed"
+    );
+
+    ch_sink.stop(None);
+    let _ = ch_sink_handle.await;
+    network.stop(None);
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn test_enter_pre_broadcast_jit_ready_is_idempotent_and_preserves_auth() {
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let (network, task) = Actor::spawn(None, PaymentNoticeCounter, ()).await.unwrap();
+    let mut state =
+        channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+    let payment_hash: Hash256 = [9u8; 32].into();
+    state.state = ChannelState::AwaitingChannelReady(AwaitingChannelReadyFlags::OUR_CHANNEL_READY);
+    state.pre_broadcast_jit_payment_hash = Some(payment_hash);
+    state.pre_broadcast_jit_authorized = true;
+    state.funding_tx_broadcast = true;
+    store.insert_pre_broadcast_jit(fiber_types::PersistedPreBroadcastJit {
+        channel_id: state.id,
+        peer: state.remote_pubkey,
+        payment_hash,
+        reserve_ckb: 100,
+        broadcast_authorized: true,
+        broadcast_started: true,
+        open_fee_carve_out: 50,
+    });
+    let (myself, channel_task) = Actor::spawn(None, PaymentNoticeCounter, ()).await.unwrap();
+    let _ = &myself;
+    struct SinkChannel;
+    #[async_trait::async_trait]
+    impl Actor for SinkChannel {
+        type Msg = ChannelActorMessage;
+        type State = ();
+        type Arguments = ();
+        async fn pre_start(
+            &self,
+            _: ActorRef<Self::Msg>,
+            _: (),
+        ) -> Result<(), ractor::ActorProcessingErr> {
+            Ok(())
+        }
+        async fn handle(
+            &self,
+            _: ActorRef<Self::Msg>,
+            _: Self::Msg,
+            _: &mut (),
+        ) -> Result<(), ractor::ActorProcessingErr> {
+            Ok(())
+        }
+    }
+    let (ch_sink, ch_sink_handle) = Actor::spawn(None, SinkChannel, ()).await.unwrap();
+    let actor = ChannelActor::new(
+        state.local_pubkey,
+        state.remote_pubkey,
+        network.clone(),
+        store.clone(),
+        None,
+    );
+    let (reply, rx) = oneshot::channel();
+    actor
+        .handle_command(
+            &ch_sink,
+            &mut state,
+            ChannelCommand::EnterPreBroadcastJitReady {
+                payment_hash,
+                reserve_ckb: 100,
+                reply: reply.into(),
+            },
+        )
+        .await
+        .expect("idempotent EnterPreBroadcastJitReady should succeed");
+    assert!(rx.await.unwrap().is_ok());
+    let persisted = store.get_pre_broadcast_jit(&state.id).expect("record kept");
+    assert!(persisted.broadcast_authorized);
+    assert!(persisted.broadcast_started);
+    assert_eq!(persisted.open_fee_carve_out, 50);
+    assert!(state.pre_broadcast_jit_authorized);
+    assert!(state.funding_tx_broadcast);
+
+    ch_sink.stop(None);
+    let _ = ch_sink_handle.await;
+    myself.stop(None);
+    let _ = channel_task.await;
+    network.stop(None);
+    let _ = task.await;
+}
+
+#[test]
+fn test_apply_funding_tx_signed_accepts_stale_when_pre_broadcast_authorized() {
+    let mut state =
+        channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+    state.state = ChannelState::Stale;
+    state.pre_broadcast_jit_authorized = true;
+    state.funding_tx_confirmed_at = None;
+    state.funding_tx_broadcast = false;
+    let tx = ckb_types::core::TransactionBuilder::default()
+        .build()
+        .data();
+    state
+        .apply_funding_tx_signed(tx)
+        .expect("Stale authorized pre-broadcast channel must accept FundingTxSigned");
+    assert!(state.funding_tx_broadcast);
+}
+
+#[tokio::test]
+async fn test_late_tx_signatures_in_shutting_down_after_confirmation_ok() {
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let (network, task) = Actor::spawn(None, PaymentNoticeCounter, ()).await.unwrap();
+    let mut state =
+        channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+    state.is_acceptor = true;
+    state.funding_tx_confirmed_at = Some((H256::default(), 0, 10));
+    state.state = ChannelState::ShuttingDown(ShuttingDownFlags::empty());
+    let actor = ChannelActor::new(
+        state.local_pubkey,
+        state.remote_pubkey,
+        network.clone(),
+        store,
+        None,
+    );
+    struct SinkChannel;
+    #[async_trait::async_trait]
+    impl Actor for SinkChannel {
+        type Msg = ChannelActorMessage;
+        type State = ();
+        type Arguments = ();
+        async fn pre_start(
+            &self,
+            _: ActorRef<Self::Msg>,
+            _: (),
+        ) -> Result<(), ractor::ActorProcessingErr> {
+            Ok(())
+        }
+        async fn handle(
+            &self,
+            _: ActorRef<Self::Msg>,
+            _: Self::Msg,
+            _: &mut (),
+        ) -> Result<(), ractor::ActorProcessingErr> {
+            Ok(())
+        }
+    }
+    let (ch_sink, ch_sink_handle) = Actor::spawn(None, SinkChannel, ()).await.unwrap();
+    let channel_id = state.id;
+    let res = actor
+        .handle_peer_message(
+            &ch_sink,
+            &mut state,
+            FiberChannelMessage::TxSignatures(TxSignatures {
+                channel_id,
+                witnesses: vec![vec![0x11u8; 85]],
+            }),
+        )
+        .await;
+    assert!(
+        res.is_ok(),
+        "late TxSignatures in ShuttingDown after confirm must return Ok: {res:?}"
+    );
+    ch_sink.stop(None);
+    let _ = ch_sink_handle.await;
+    network.stop(None);
+    let _ = task.await;
+}

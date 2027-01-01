@@ -1786,9 +1786,23 @@ async fn test_jit_zero_max_funding_does_not_open_channel() {
     wait_until_node_supports_trampoline_routing(&payer, &lsp).await;
 
     receiver.connect_to(&mut lsp).await;
-    wait_jit_registration(&mut receiver, &mut lsp).await;
+    lsp.expect_debug_event("JitChannelRegisterRejected").await;
 
-    let invoice = new_receiver_jit_invoice(&receiver, 1000).await;
+    let preimage = gen_rand_sha256_hash();
+    let payment_hash = Hash256::from(ckb_hash::blake2b_256(preimage));
+    let invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(1_000))
+        .payment_hash(payment_hash)
+        .payee_pub_key(receiver.pubkey.into())
+        .trampoline_route_hint(lsp.pubkey.into())
+        .allow_trampoline_routing(true)
+        .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &receiver.private_key.0))
+        .expect("build invoice");
+    use crate::invoice::InvoiceStore;
+    receiver
+        .store
+        .insert_invoice(invoice.clone(), Some(preimage))
+        .expect("store invoice");
     let res = payer
         .send_payment(SendPaymentCommand {
             invoice: Some(invoice.to_string()),
@@ -1867,7 +1881,21 @@ async fn test_jit_payment_above_receiver_max_does_not_open_channel() {
     receiver.connect_to(&mut lsp).await;
     wait_jit_registration(&mut receiver, &mut lsp).await;
 
-    let invoice = new_receiver_jit_invoice(&receiver, 1_000).await;
+    let preimage = gen_rand_sha256_hash();
+    let payment_hash = Hash256::from(ckb_hash::blake2b_256(preimage));
+    let invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(1_000))
+        .payment_hash(payment_hash)
+        .payee_pub_key(receiver.pubkey.into())
+        .trampoline_route_hint(lsp.pubkey.into())
+        .allow_trampoline_routing(true)
+        .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &receiver.private_key.0))
+        .expect("build over-cap invoice");
+    use crate::invoice::InvoiceStore;
+    receiver
+        .store
+        .insert_invoice(invoice.clone(), Some(preimage))
+        .expect("store over-cap invoice");
     let res = payer
         .send_payment(SendPaymentCommand {
             invoice: Some(invoice.to_string()),
@@ -7346,18 +7374,515 @@ async fn test_jit_offline_hold_wake_crash_dedup_on_restart() {
 
     lsp.restart().await;
     assert!(
-        lsp.store.get_jit_offline_hold(&paid.payment_hash).is_none(),
-        "restart recovery must deduplicate offline hold already tracked in PersistedJit"
+        lsp.store.get_jit_offline_hold(&paid.payment_hash).is_some(),
+        "restart recovery must re-park orphaned queued payment into a timed offline hold so it is never stranded"
     );
-    let tracking = lsp
-        .store
-        .get_jit_tracking()
-        .expect("persisted JIT tracking");
+    let tracking = lsp.store.get_jit_tracking().unwrap_or_default();
     assert!(
-        tracking
+        !tracking
             .queued
             .iter()
             .any(|q| q.peer == receiver.pubkey && q.payments.contains(&paid.payment_hash)),
-        "restart recovery must preserve queued entry in PersistedJit"
+        "restart recovery must not leave the re-parked offline hold duplicated in PersistedJit.queued"
     );
+}
+
+#[test]
+fn test_jit_serves_ckb_false_when_max_funding_zero_and_uppercase_udt_rejected() {
+    use crate::fiber::JitChannelConfig;
+    let cfg = JitChannelConfig {
+        service_enabled: true,
+        max_funding: 0,
+        ..Default::default()
+    };
+    assert!(
+        !cfg.serves_ckb(),
+        "CKB-only JIT LSP with max_funding == 0 must not advertise serves_ckb()"
+    );
+    let enabled = JitChannelConfig {
+        service_enabled: true,
+        max_funding: 100_000_000_000,
+        ..Default::default()
+    };
+    assert!(enabled.serves_ckb());
+
+    let uppercase_prefix = fiber_types::UdtScript {
+        code_hash: ckb_types::H256::default(),
+        hash_type: ckb_types::core::ScriptHashType::Type,
+        args: "0Xabcd".to_string(),
+    };
+    assert!(
+        crate::fiber::config::udt_script_to_exact_packed_script(&uppercase_prefix).is_err(),
+        "0X prefix must be rejected to match lowercase runtime whitelist regex"
+    );
+    let uppercase_digits = fiber_types::UdtScript {
+        code_hash: ckb_types::H256::default(),
+        hash_type: ckb_types::core::ScriptHashType::Type,
+        args: "0xABcd".to_string(),
+    };
+    assert!(
+        crate::fiber::config::udt_script_to_exact_packed_script(&uppercase_digits).is_err(),
+        "uppercase hex digits must be rejected to match lowercase runtime whitelist regex"
+    );
+    let lowercase = fiber_types::UdtScript {
+        code_hash: ckb_types::H256::default(),
+        hash_type: ckb_types::core::ScriptHashType::Type,
+        args: "0xabcd".to_string(),
+    };
+    assert!(crate::fiber::config::udt_script_to_exact_packed_script(&lowercase).is_ok());
+}
+
+#[tokio::test]
+async fn test_jit_new_invoice_allows_ready_channel_offline_and_rejects_above_max_amount() {
+    let mut lsp = start_jit_lsp().await;
+    let max_amount = 5_000_000_000u128;
+    let mut receiver = start_jit_receiver_with_cap(lsp.pubkey, Some(max_amount)).await;
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    let rpc = InvoiceRpcServerImpl::new(
+        receiver.store.clone(),
+        Some(receiver.network_actor.clone()),
+        Some(receiver.fiber_config.clone()),
+    );
+    let too_big = rpc
+        .public_handler()
+        .new_invoice(NewInvoiceParams {
+            amount: max_amount + 1,
+            currency: Currency::Fibd.into(),
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        too_big.is_err(),
+        "new_invoice must reject amount above receiver jit.max_amount"
+    );
+
+    // Seed a valid active JIT invoice so classify_jit_open auto-accepts the open,
+    // wait for ChannelReady, disconnect LSP so lsp_terms is cleared, and verify
+    // new_invoice still succeeds via has_ready_channel.
+    let _active_inv = new_receiver_jit_invoice(&receiver, 2_000_000_000).await;
+    let open_msg = |rpc_reply| {
+        NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
+            OpenChannelCommand {
+                pubkey: receiver.pubkey,
+                public: false,
+                one_way: false,
+                shutdown_script: None,
+                funding_amount: MIN_RESERVED_CKB + 3_000_000_000,
+                funding_udt_type_script: None,
+                commitment_fee_rate: None,
+                commitment_delay_epoch: None,
+                funding_fee_rate: None,
+                tlc_expiry_delta: None,
+                tlc_min_value: None,
+                tlc_fee_proportional_millionths: None,
+                max_tlc_number_in_flight: None,
+                max_tlc_value_in_flight: None,
+            },
+            rpc_reply,
+        ))
+    };
+    call!(lsp.network_actor, open_msg)
+        .expect("lsp alive")
+        .expect("open channel");
+    let ch_id = receiver
+        .expect_to_process_event(|event| match event {
+            NetworkServiceEvent::ChannelCreated(pubkey, channel_id) if *pubkey == lsp.pubkey => {
+                Some(*channel_id)
+            }
+            _ => None,
+        })
+        .await;
+    receiver
+        .expect_event(|event| {
+            matches!(
+                event,
+                NetworkServiceEvent::ChannelReady(pubkey, id, _)
+                    if *pubkey == lsp.pubkey && *id == ch_id
+            )
+        })
+        .await;
+    let tlc_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !receiver
+        .get_channel_actor_state(ch_id)
+        .remote_tlc_info
+        .as_ref()
+        .is_some_and(|i| i.enabled)
+    {
+        assert!(
+            tokio::time::Instant::now() < tlc_deadline,
+            "expected remote_tlc_info.enabled after ChannelReady"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _ = ractor::call!(lsp.network_actor, |reply| {
+        NetworkActorMessage::new_command(
+            crate::fiber::network::PublicNetworkCommand::DisconnectPeer(
+                receiver.pubkey,
+                crate::fiber::network::PeerDisconnectReason::Requested,
+                Some(reply),
+            ),
+        )
+    });
+    wait_for_peer_disconnect(&mut receiver, lsp.pubkey).await;
+    let offline_inv = rpc
+        .public_handler()
+        .new_invoice(NewInvoiceParams {
+            amount: 1_000_000_000,
+            currency: Currency::Fibd.into(),
+            ..Default::default()
+        })
+        .await
+        .expect("new_invoice must succeed while disconnected when has_ready_channel is true");
+    let decoded = offline_inv
+        .invoice_address
+        .parse::<CkbInvoice>()
+        .expect("decode offline invoice");
+    assert_eq!(decoded.jit_open_fee(), None);
+}
+
+#[tokio::test]
+async fn test_pre_broadcast_unscoped_preimage_does_not_authorize_broadcast() {
+    let lsp = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-unscoped-preimage".to_string()))
+            .fiber_config_updater(|config| {
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.open_fee = Some(200_000_000);
+                config.jit.min_amount = Some(11_000_000_000);
+                config.jit.self_funded_reserve = Some(true);
+                config.tlc_min_value = Some(500);
+            })
+            .build(),
+    )
+    .await;
+
+    let preimage = gen_rand_sha256_hash();
+    let payment_hash = Hash256::from(ckb_hash::blake2b_256(preimage));
+    let channel_id = gen_rand_sha256_hash();
+    let peer = gen_rand_fiber_public_key();
+    // Seed an unscoped preimage (e.g., from an unrelated payment sharing payment_hash).
+    lsp.store.insert_preimage(payment_hash, preimage);
+    lsp.store
+        .insert_pre_broadcast_jit(fiber_types::PersistedPreBroadcastJit {
+            channel_id,
+            peer,
+            payment_hash,
+            reserve_ckb: 10_000_000_000,
+            broadcast_authorized: false,
+            broadcast_started: false,
+            open_fee_carve_out: 0,
+        });
+
+    lsp.network_actor
+        .send_message(NetworkActorMessage::new_command(
+            FiberActorCommand::PreBroadcastJitTimeout(channel_id, payment_hash),
+        ))
+        .expect("send PreBroadcastJitTimeout");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    assert!(
+        lsp.store.get_pre_broadcast_jit(&channel_id).is_none(),
+        "unscoped global preimage must not authorize broadcast; timeout must abandon the channel"
+    );
+}
+
+#[tokio::test]
+async fn test_pre_broadcast_timeout_fails_inflight_attempt_for_abandoned_channel() {
+    use crate::fiber::payment::{PaymentSession, PaymentSessionExt};
+    use fiber_types::{Attempt, AttemptStatus, PaymentStatus, SessionRoute, SessionRouteNode};
+
+    let lsp = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-timeout-fails-attempt".to_string()))
+            .fiber_config_updater(|config| {
+                config.jit.service_enabled = Some(true);
+                config.jit.max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit.open_fee = Some(200_000_000);
+                config.jit.min_amount = Some(11_000_000_000);
+                config.jit.self_funded_reserve = Some(true);
+                config.tlc_min_value = Some(500);
+            })
+            .build(),
+    )
+    .await;
+
+    let channel_id = gen_rand_sha256_hash();
+    let payment_hash = gen_rand_sha256_hash();
+    let peer = gen_rand_fiber_public_key();
+    let outpoint = ckb_types::packed::OutPoint::new(channel_id.into(), 0);
+    let req = crate::fiber::payment::SendPaymentDataBuilder::new(peer, 1_000_000, payment_hash)
+        .max_fee_amount(Some(500_000))
+        .build()
+        .expect("build payment request");
+    let mut session = PaymentSession::new_session(&lsp.store, req, 3);
+    session.status = PaymentStatus::Inflight;
+    lsp.store.insert_payment_session(session);
+    lsp.store.insert_attempt(Attempt {
+        id: 1,
+        try_limit: 3,
+        tried_times: 0,
+        hash: payment_hash,
+        status: AttemptStatus::Inflight,
+        payment_hash,
+        route: SessionRoute {
+            nodes: vec![SessionRouteNode {
+                pubkey: lsp.pubkey,
+                channel_outpoint: outpoint,
+                amount: 1_000_000,
+            }],
+        },
+        route_hops: Vec::new(),
+        session_key: [1u8; 32],
+        preimage: None,
+        created_at: 0,
+        last_updated_at: 0,
+        last_error: None,
+        upstream_tlc_key: None,
+    });
+    lsp.store
+        .insert_pre_broadcast_jit(fiber_types::PersistedPreBroadcastJit {
+            channel_id,
+            peer,
+            payment_hash,
+            reserve_ckb: 10_000_000_000,
+            broadcast_authorized: false,
+            broadcast_started: false,
+            open_fee_carve_out: 0,
+        });
+
+    lsp.network_actor
+        .send_message(NetworkActorMessage::new_command(
+            FiberActorCommand::PreBroadcastJitTimeout(channel_id, payment_hash),
+        ))
+        .expect("send PreBroadcastJitTimeout");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let session = lsp
+            .store
+            .get_payment_session(payment_hash)
+            .expect("session exists");
+        if session.effective_status(&lsp.store) == PaymentStatus::Failed {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "abandoning pre-broadcast channel must fail its Inflight attempt so effective_status becomes Failed"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let attempt = lsp.store.get_attempts(payment_hash).remove(0);
+    assert_eq!(attempt.status, AttemptStatus::Failed);
+}
+
+#[tokio::test]
+async fn test_reserved_jit_channel_stopped_evicts_reservation() {
+    let mut lsp = start_jit_lsp().await;
+    let channel_id = gen_rand_sha256_hash();
+    let payment_hash = gen_rand_sha256_hash();
+    let peer = gen_rand_fiber_public_key();
+    let upstream_channel_id = gen_rand_sha256_hash();
+    let mut upstream_ch =
+        <crate::fiber::channel::ChannelActorState as crate::store::sample::StoreSample>::samples(1)
+            .pop()
+            .expect("sample channel");
+    upstream_ch.id = upstream_channel_id;
+    upstream_ch.local_pubkey = lsp.pubkey;
+    upstream_ch.remote_pubkey = gen_rand_fiber_public_key();
+    upstream_ch
+        .tlc_state
+        .received_tlcs
+        .tlcs
+        .push(fiber_types::TlcInfo {
+            status: fiber_types::TlcStatus::Inbound(fiber_types::InboundTlcStatus::Committed),
+            tlc_id: fiber_types::TLCId::Received(0),
+            amount: 1_000_000,
+            payment_hash,
+            total_amount: None,
+            payment_secret: None,
+            attempt_id: None,
+            expiry: u64::MAX,
+            hash_algorithm: fiber_types::HashAlgorithm::Sha256,
+            onion_packet: None,
+            shared_secret: [0u8; 32],
+            is_trampoline_hop: true,
+            created_at: fiber_types::CommitmentNumbers::default(),
+            removed_reason: None,
+            forwarding_tlc: None,
+            removed_confirmed_at: None,
+            applied_flags: fiber_types::AppliedFlags::empty(),
+            upstream_tlc_key: None,
+        });
+    lsp.store.insert_channel_actor_state_for_test(upstream_ch);
+    let mut ch =
+        <crate::fiber::channel::ChannelActorState as crate::store::sample::StoreSample>::samples(1)
+            .pop()
+            .expect("sample channel");
+    ch.id = channel_id;
+    ch.local_pubkey = lsp.pubkey;
+    ch.remote_pubkey = peer;
+    ch.state = fiber_types::ChannelState::ChannelReady;
+    lsp.store.insert_channel_actor_state_for_test(ch);
+    let mut req = crate::fiber::payment::SendPaymentDataBuilder::new(peer, 1_000_000, payment_hash)
+        .max_fee_amount(Some(500_000))
+        .build()
+        .expect("build payment request");
+    req.trampoline_context = Some(fiber_types::TrampolineContext {
+        previous_tlcs: vec![fiber_types::PrevTlcInfo {
+            prev_channel_id: upstream_channel_id,
+            prev_tlc_id: 0,
+            shared_secret: Some([0u8; 32]),
+            forwarding_fee: 0,
+        }],
+        remaining_trampoline_onion: Vec::new(),
+        hash_algorithm: fiber_types::HashAlgorithm::Sha256,
+        max_outgoing_tlc_expiry: None,
+    });
+    use crate::fiber::payment::PaymentSessionExt;
+    let mut session = crate::fiber::payment::PaymentSession::new_session(&lsp.store, req, 3);
+    session.status = fiber_types::PaymentStatus::Inflight;
+    lsp.store.insert_payment_session(session);
+    lsp.store.insert_jit_tracking(fiber_types::PersistedJit {
+        opens: Vec::new(),
+        queued: Vec::new(),
+        reserved: vec![fiber_types::PersistedJitReservation {
+            peer,
+            channel_id,
+            payment_hash,
+        }],
+        sponsored_opens: Vec::new(),
+        sponsored_total_ckb: 0,
+        carve_outs: Vec::new(),
+    });
+    lsp.restart().await;
+    // Verify the reservation actually survived restart before testing eviction.
+    assert!(lsp
+        .store
+        .get_jit_tracking()
+        .is_some_and(|t| t.reserved.iter().any(|r| r.channel_id == channel_id)));
+    // Simulate a reserved channel stopping after ChannelReady.
+    lsp.network_actor
+        .send_message(NetworkActorMessage::new_event(
+            crate::fiber::FiberActorEvent::ChannelActorStopped(
+                channel_id,
+                crate::fiber::channel::StopReason::Closed,
+            ),
+        ))
+        .expect("send ChannelActorStopped");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let tracking = lsp.store.get_jit_tracking().unwrap_or_default();
+        if tracking.reserved.iter().all(|r| r.channel_id != channel_id) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "stopped reserved JIT channel must be evicted from PersistedJit.reserved"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn test_jit_queued_payment_failed_when_peer_disables_jit() {
+    use crate::fiber::payment::PaymentSessionExt;
+
+    let mut lsp = start_jit_lsp().await;
+    let mut non_jit_peer = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("non-jit-peer".to_string()))
+            .build(),
+    )
+    .await;
+    assert!(!non_jit_peer
+        .fiber_config
+        .gen_node_features()
+        .supports_jit_channel());
+    let payment_hash = gen_rand_sha256_hash();
+    let upstream_channel_id = gen_rand_sha256_hash();
+    let mut upstream_ch =
+        <crate::fiber::channel::ChannelActorState as crate::store::sample::StoreSample>::samples(1)
+            .pop()
+            .expect("sample channel");
+    upstream_ch.id = upstream_channel_id;
+    upstream_ch.local_pubkey = lsp.pubkey;
+    upstream_ch.remote_pubkey = gen_rand_fiber_public_key();
+    upstream_ch
+        .tlc_state
+        .received_tlcs
+        .tlcs
+        .push(fiber_types::TlcInfo {
+            status: fiber_types::TlcStatus::Inbound(fiber_types::InboundTlcStatus::Committed),
+            tlc_id: fiber_types::TLCId::Received(0),
+            amount: 1_000_000,
+            payment_hash,
+            total_amount: None,
+            payment_secret: None,
+            attempt_id: None,
+            expiry: u64::MAX,
+            hash_algorithm: fiber_types::HashAlgorithm::Sha256,
+            onion_packet: None,
+            shared_secret: [0u8; 32],
+            is_trampoline_hop: true,
+            created_at: fiber_types::CommitmentNumbers::default(),
+            removed_reason: None,
+            forwarding_tlc: None,
+            removed_confirmed_at: None,
+            applied_flags: fiber_types::AppliedFlags::empty(),
+            upstream_tlc_key: None,
+        });
+    lsp.store.insert_channel_actor_state(upstream_ch);
+    let mut req = crate::fiber::payment::SendPaymentDataBuilder::new(
+        non_jit_peer.pubkey,
+        1_000_000,
+        payment_hash,
+    )
+    .max_fee_amount(Some(500_000))
+    .build()
+    .expect("build payment request");
+    req.trampoline_context = Some(fiber_types::TrampolineContext {
+        previous_tlcs: vec![fiber_types::PrevTlcInfo {
+            prev_channel_id: upstream_channel_id,
+            prev_tlc_id: 0,
+            shared_secret: Some([0u8; 32]),
+            forwarding_fee: 0,
+        }],
+        remaining_trampoline_onion: Vec::new(),
+        hash_algorithm: fiber_types::HashAlgorithm::Sha256,
+        max_outgoing_tlc_expiry: None,
+    });
+    let mut session = crate::fiber::payment::PaymentSession::new_session(&lsp.store, req, 3);
+    session.status = fiber_types::PaymentStatus::Created;
+    lsp.store.insert_payment_session(session);
+    lsp.store.insert_jit_tracking(fiber_types::PersistedJit {
+        opens: Vec::new(),
+        queued: vec![fiber_types::PersistedJitQueue {
+            peer: non_jit_peer.pubkey,
+            payments: vec![payment_hash],
+        }],
+        reserved: Vec::new(),
+        sponsored_opens: Vec::new(),
+        sponsored_total_ckb: 0,
+        carve_outs: Vec::new(),
+    });
+    lsp.restart().await;
+    non_jit_peer.connect_to(&mut lsp).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if lsp
+            .store
+            .get_payment_session(payment_hash)
+            .is_some_and(|s| s.status == fiber_types::PaymentStatus::Failed)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "queued JIT payment must fail when peer connects without JIT_CHANNEL feature"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }

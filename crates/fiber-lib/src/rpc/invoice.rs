@@ -565,6 +565,19 @@ where
                                 return error("Node does not support trampoline routing, please enable trampoline routing feature");
                             }
                             if !terms.has_ready_channel {
+                                if let Some(max_amount) = terms.receiver_max_amount {
+                                    if params.amount > max_amount {
+                                        let unit = if invoice_udt.is_some() {
+                                            "units"
+                                        } else {
+                                            "shannons"
+                                        };
+                                        return error(&format!(
+                                            "Invoice amount exceeds the JIT maximum of {} {}",
+                                            max_amount, unit
+                                        ));
+                                    }
+                                }
                                 if invoice_udt.is_none() {
                                     if terms.self_funded_reserve {
                                         if params.payment_preimage.is_none()

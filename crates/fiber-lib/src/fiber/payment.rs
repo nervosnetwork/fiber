@@ -659,7 +659,10 @@ impl SendPaymentCommand {
         // its own LSP in front of a foreign hint, and the hinted LSP itself
         // does not trampoline back to itself. A UDT invoice keeps that hint
         // only when it does not quote a CKB open fee.
-        let trampoline_hops = if let Some(hops) = command.trampoline_hops {
+        // Explicit router payments bypass trampoline routing entirely.
+        let trampoline_hops = if explicit_router {
+            None
+        } else if let Some(hops) = command.trampoline_hops {
             Some(hops)
         } else if !command_trampoline.is_empty() {
             Some(command_trampoline)
@@ -682,9 +685,10 @@ impl SendPaymentCommand {
                 }
             })
         };
-        if invoice
-            .as_ref()
-            .is_some_and(|invoice| invoice.jit_open_fee().is_some())
+        if !explicit_router
+            && invoice
+                .as_ref()
+                .is_some_and(|invoice| invoice.jit_open_fee().is_some())
         {
             let Some(provider) = invoice
                 .as_ref()
@@ -1232,6 +1236,20 @@ pub struct PaymentActorState {
     probe_jit_routing_fee_at_cap: bool,
 }
 
+/// In-memory payer JIT fee-probing flags preserved across idle `PaymentActor` stops.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JitFeeProbeState {
+    pub charge_jit_open_fee: bool,
+    pub probe_jit_routing_fee: bool,
+    pub probe_jit_routing_fee_at_cap: bool,
+}
+
+impl JitFeeProbeState {
+    pub fn any(self) -> bool {
+        self.charge_jit_open_fee || self.probe_jit_routing_fee || self.probe_jit_routing_fee_at_cap
+    }
+}
+
 impl PaymentActorState {
     pub fn new(args: PaymentActorArguments) -> Self {
         let PaymentActorArguments {
@@ -1253,6 +1271,20 @@ impl PaymentActorState {
             probe_jit_routing_fee: false,
             probe_jit_routing_fee_at_cap: false,
         }
+    }
+
+    pub fn jit_fee_probe_state(&self) -> JitFeeProbeState {
+        JitFeeProbeState {
+            charge_jit_open_fee: self.charge_jit_open_fee,
+            probe_jit_routing_fee: self.probe_jit_routing_fee,
+            probe_jit_routing_fee_at_cap: self.probe_jit_routing_fee_at_cap,
+        }
+    }
+
+    pub fn apply_jit_fee_probe_state(&mut self, probe: JitFeeProbeState) {
+        self.charge_jit_open_fee = probe.charge_jit_open_fee;
+        self.probe_jit_routing_fee = probe.probe_jit_routing_fee;
+        self.probe_jit_routing_fee_at_cap = probe.probe_jit_routing_fee_at_cap;
     }
 }
 
@@ -1329,6 +1361,7 @@ pub struct PaymentActor<S> {
     store: S,
     network_graph: Arc<RwLock<NetworkGraph<S>>>,
     network: FiberActorRef,
+    initial_jit_fee_probe_state: JitFeeProbeState,
 }
 
 #[async_trait::async_trait]
@@ -1354,7 +1387,8 @@ where
         _myself: ActorRef<Self::Msg>,
         args: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
-        let state = PaymentActorState::new(args);
+        let mut state = PaymentActorState::new(args);
+        state.apply_jit_fee_probe_state(self.initial_jit_fee_probe_state);
         Ok(state)
     }
 
@@ -1389,6 +1423,7 @@ where
                     state.session_key,
                     myself.get_id(),
                     state.last_error_packet.clone(),
+                    state.jit_fee_probe_state(),
                 ),
             ))
             .map_err(Into::into)
@@ -1438,10 +1473,20 @@ where
         network_graph: Arc<RwLock<NetworkGraph<S>>>,
         network: FiberActorRef,
     ) -> Self {
+        Self::new_with_jit_fee_probe_state(store, network_graph, network, Default::default())
+    }
+
+    pub fn new_with_jit_fee_probe_state(
+        store: S,
+        network_graph: Arc<RwLock<NetworkGraph<S>>>,
+        network: FiberActorRef,
+        initial_jit_fee_probe_state: JitFeeProbeState,
+    ) -> Self {
         Self {
             store: store.clone(),
             network_graph,
             network,
+            initial_jit_fee_probe_state,
         }
     }
 
@@ -1456,17 +1501,17 @@ where
     /// Spawn a blocking task to build route
     /// NOTE: build route is a CPU intensive task
     #[cfg(not(target_arch = "wasm32"))]
-    async fn build_route(
+    async fn build_route_with_jit_meta(
         &self,
         amount: u128,
         amount_low_bound: Option<u128>,
         max_fee_amount: Option<u128>,
         request: SendPaymentState,
-    ) -> Result<Vec<PaymentHopData>, PathFindError> {
+    ) -> Result<(Vec<PaymentHopData>, bool), PathFindError> {
         let network_graph = self.network_graph.clone();
         tokio::task::spawn_blocking(move || {
             let graph = network_graph.blocking_read();
-            graph.build_route(amount, amount_low_bound, max_fee_amount, &request)
+            graph.build_route_with_jit_meta(amount, amount_low_bound, max_fee_amount, &request)
         })
         .await
         .map_err(|err| PathFindError::Other(format!("blocking task failed: {}", err)))?
@@ -1474,16 +1519,16 @@ where
 
     /// NOTE: `spawn_blocking` is not supported on wasm, so this original implementation of `build_route` will be used on wasm
     #[cfg(target_arch = "wasm32")]
-    async fn build_route(
+    async fn build_route_with_jit_meta(
         &self,
         amount: u128,
         amount_low_bound: Option<u128>,
         max_fee_amount: Option<u128>,
         request: SendPaymentState,
-    ) -> Result<Vec<PaymentHopData>, PathFindError> {
+    ) -> Result<(Vec<PaymentHopData>, bool), PathFindError> {
         let network_graph = self.network_graph.clone();
         let graph = network_graph.read().await;
-        graph.build_route(amount, amount_low_bound, max_fee_amount, &request)
+        graph.build_route_with_jit_meta(amount, amount_low_bound, max_fee_amount, &request)
     }
 
     #[instrument(
@@ -1943,7 +1988,7 @@ where
         let charge_open_fee = charge_jit_open_fee_on_route(&remaining, state);
         let probe_routing_fee = probe_jit_routing_fee_on_route(&remaining, state);
         let probe_routing_fee_at_cap = probe_jit_routing_fee_at_cap_on_route(&remaining, state);
-        self.build_payment_routes(
+        self.build_payment_routes_with_jit_meta(
             &mut remaining,
             state,
             charge_open_fee,
@@ -1983,8 +2028,11 @@ where
             payment_state.probe_jit_routing_fee = probe_jit_routing_fee_on_route(session, state);
             payment_state.probe_jit_routing_fee_at_cap =
                 probe_jit_routing_fee_at_cap_on_route(session, state);
-            let mut hops = match self.build_route(amount, None, max_fee, payment_state).await {
-                Ok(hops) => hops,
+            let (mut hops, used_jit_fee_cap) = match self
+                .build_route_with_jit_meta(amount, None, max_fee, payment_state)
+                .await
+            {
+                Ok(res) => res,
                 Err(e) => {
                     if matches!(
                         e,
@@ -2000,6 +2048,10 @@ where
                     return Err(Error::BuildPaymentRouteError(e));
                 }
             };
+            if used_jit_fee_cap {
+                state.probe_jit_routing_fee = true;
+                state.probe_jit_routing_fee_at_cap = true;
+            }
 
             if let Some(trampoline) = &session.request.trampoline_context {
                 if let Some(last_hop) = hops.last_mut() {
@@ -2053,6 +2105,7 @@ where
         }
     }
 
+    #[cfg(test)]
     async fn build_payment_routes(
         &self,
         session: &mut PaymentSession,
@@ -2061,6 +2114,26 @@ where
         probe_jit_routing_fee: bool,
         probe_jit_routing_fee_at_cap: bool,
     ) -> Result<Vec<Attempt>, Error> {
+        self.build_payment_routes_with_jit_meta(
+            session,
+            state,
+            charge_jit_open_fee,
+            probe_jit_routing_fee,
+            probe_jit_routing_fee_at_cap,
+        )
+        .await
+        .map(|(attempts, _)| attempts)
+    }
+
+    async fn build_payment_routes_with_jit_meta(
+        &self,
+        session: &mut PaymentSession,
+        state: &PaymentActorState,
+        charge_jit_open_fee: bool,
+        probe_jit_routing_fee: bool,
+        probe_jit_routing_fee_at_cap: bool,
+    ) -> Result<(Vec<Attempt>, bool), Error> {
+        let mut any_used_jit_fee_cap = false;
         let (source, mut channel_stats) = self.routing_stats(state, session).await;
         let active_parts = session.attempts().filter(|a| a.is_active()).count();
         let is_self_pay = source == session.request.target_pubkey;
@@ -2139,7 +2212,7 @@ where
             payment_state.probe_jit_routing_fee = probe_jit_routing_fee;
             payment_state.probe_jit_routing_fee_at_cap = probe_jit_routing_fee_at_cap;
             let build_route_result = self
-                .build_route(target_amount, amount_low_bound, max_fee, payment_state)
+                .build_route_with_jit_meta(target_amount, amount_low_bound, max_fee, payment_state)
                 .await;
 
             match build_route_result {
@@ -2164,7 +2237,8 @@ where
                     }
                     return Err(Error::BuildPaymentRouteError(e));
                 }
-                Ok(mut hops) => {
+                Ok((mut hops, used_jit_fee_cap)) => {
+                    any_used_jit_fee_cap |= used_jit_fee_cap;
                     assert_ne!(hops[0].funding_tx_hash, Hash256::default());
 
                     // Embed trampoline onion in the last hop if available
@@ -2258,7 +2332,7 @@ where
             return Err(Error::SendPaymentError(error));
         }
 
-        Ok(result)
+        Ok((result, any_used_jit_fee_cap))
     }
 
     async fn apply_trampoline_forwarding_fee(
@@ -2650,8 +2724,8 @@ where
         let charge_open_fee = charge_jit_open_fee_on_route(&session, state);
         let probe_routing_fee = probe_jit_routing_fee_on_route(&session, state);
         let probe_routing_fee_at_cap = probe_jit_routing_fee_at_cap_on_route(&session, state);
-        let mut attempts = match self
-            .build_payment_routes(
+        let (mut attempts, used_jit_fee_cap) = match self
+            .build_payment_routes_with_jit_meta(
                 &mut session,
                 state,
                 charge_open_fee,
@@ -2660,7 +2734,7 @@ where
             )
             .await
         {
-            Ok(attempts) => attempts,
+            Ok(res) => res,
             Err(Error::NeedJitChannel) => {
                 self.network
                     .send_message(FiberActorMessage::new_command(
@@ -2698,6 +2772,10 @@ where
                 return Err(error);
             }
         };
+        if used_jit_fee_cap {
+            state.probe_jit_routing_fee = true;
+            state.probe_jit_routing_fee_at_cap = true;
+        }
 
         for attempt in attempts.iter_mut() {
             // A dispatch error can end this loop. Later planned shards must not
@@ -3524,8 +3602,8 @@ where
             let probe_routing_fee = probe_jit_routing_fee_on_route(&payment_session, state);
             let probe_routing_fee_at_cap =
                 probe_jit_routing_fee_at_cap_on_route(&payment_session, state);
-            let routes = self
-                .build_payment_routes(
+            let (routes, _used_jit_fee_cap) = self
+                .build_payment_routes_with_jit_meta(
                     &mut payment_session,
                     state,
                     charge_open_fee,

@@ -668,6 +668,35 @@ fn test_invoice_jit_open_fee_roundtrip() {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
+fn test_invoice_data_try_from_rejects_duplicate_jit_open_fee_and_route_hint() {
+    use fiber_types::gen::invoice as gen_invoice;
+    use fiber_types::InvoiceData;
+
+    let lsp: secp256k1::PublicKey = gen_rand_fiber_public_key().into();
+    let base_data = InvoiceData {
+        timestamp: 1,
+        payment_hash: gen_rand_sha256_hash(),
+        attrs: vec![Attribute::JitOpenFee(10_000), Attribute::JitOpenFee(0)],
+    };
+    let raw: gen_invoice::RawInvoiceData = base_data.into();
+    let err = InvoiceData::try_from(raw).expect_err("duplicate JitOpenFee must fail");
+    assert!(matches!(err, InvoiceError::DuplicatedAttributeKey(_)));
+
+    let hint_data = InvoiceData {
+        timestamp: 1,
+        payment_hash: gen_rand_sha256_hash(),
+        attrs: vec![
+            Attribute::TrampolineRouteHint(lsp),
+            Attribute::TrampolineRouteHint(lsp),
+        ],
+    };
+    let raw_hint: gen_invoice::RawInvoiceData = hint_data.into();
+    let err = InvoiceData::try_from(raw_hint).expect_err("duplicate TrampolineRouteHint must fail");
+    assert!(matches!(err, InvoiceError::DuplicatedAttributeKey(_)));
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
 fn test_invoice_rejects_oversized_fallback_address_and_raw_data() {
     use ckb_types::prelude::{Builder, Entity, Pack};
     use fiber_types::{MAX_FALLBACK_ADDRESS_LENGTH, MAX_INVOICE_DATA_LENGTH};

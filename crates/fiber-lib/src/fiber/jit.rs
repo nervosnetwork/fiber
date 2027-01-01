@@ -1373,6 +1373,32 @@ impl JitSession {
         self.restored_forwards.remove(&payment_hash);
     }
 
+    pub(crate) fn release_reserved_channel(
+        &mut self,
+        channel_id: &Hash256,
+    ) -> Option<(Pubkey, Hash256)> {
+        let removed = self.reserved.remove(channel_id)?;
+        if !self.reserved.values().any(|(_, owner)| *owner == removed.1) {
+            self.restored_forwards.remove(&removed.1);
+        }
+        Some(removed)
+    }
+
+    pub(crate) fn reserved_channels_for_payment(&self, payment_hash: Hash256) -> Vec<Hash256> {
+        self.reserved
+            .iter()
+            .filter_map(|(channel_id, (_, owner))| (*owner == payment_hash).then_some(*channel_id))
+            .collect()
+    }
+
+    pub(crate) fn is_channel_reserved_or_opening(&self, channel_id: Hash256) -> bool {
+        self.reserved.contains_key(&channel_id)
+            || self
+                .opens
+                .values()
+                .any(|open| open.channel_id == Some(channel_id))
+    }
+
     // An in-flight open keeps this peer's slot. A ready channel on another id is
     // reserved and woken once. An empty slot is claimed so that reservation is
     // forwarded with the open.
@@ -1570,6 +1596,16 @@ impl JitSession {
             .remove(peer)
             .map(|queue| queue.into_iter().collect())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn queued_peers(&self) -> Vec<Pubkey> {
+        let mut peers: Vec<Pubkey> = self
+            .queued
+            .iter()
+            .filter_map(|(peer, queue)| (!queue.is_empty()).then_some(*peer))
+            .collect();
+        peers.sort();
+        peers
     }
 
     pub(crate) fn take_funded_payment(&mut self, peer: &Pubkey) -> Option<Hash256> {

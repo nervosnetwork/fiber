@@ -1757,3 +1757,59 @@ async fn test_closed_local_add_payment_tlc_updated_triggers_mpp_recovery() {
     b.stop().await;
     c.stop().await;
 }
+
+#[test]
+fn test_explicit_router_self_pay_ignores_jit_trampoline_hint() {
+    use crate::fiber::payment::SendPaymentWithRouterCommand;
+    use crate::invoice::{Currency, InvoiceBuilder};
+    use fiber_types::payment::RouterHop;
+    use secp256k1::Secp256k1;
+
+    let sk = Privkey::from(&[7u8; 32]);
+    let pk = sk.pubkey();
+    let lsp = Privkey::from(&[8u8; 32]).pubkey();
+    let invoice = InvoiceBuilder::new(Currency::Fibb)
+        .amount(Some(10_000))
+        .payment_hash(crate::gen_rand_sha256_hash())
+        .payee_pub_key(pk.into())
+        .trampoline_route_hint(lsp.into())
+        .allow_trampoline_routing(true)
+        .jit_open_fee(500)
+        .build_with_sign(|hash| Secp256k1::new().sign_ecdsa_recoverable(hash, &sk.0))
+        .expect("build invoice");
+    let cmd = SendPaymentWithRouterCommand {
+        invoice: Some(invoice.to_string()),
+        router: vec![RouterHop {
+            target: pk,
+            channel_outpoint: OutPoint::default(),
+            amount_received: 10_000,
+            incoming_tlc_expiry: 100_000,
+        }],
+        ..Default::default()
+    };
+    let data = cmd
+        .build_send_payment_data(pk, Currency::Fibb)
+        .expect("explicit-router self-payment on JIT invoice must succeed");
+    assert!(data.trampoline_hops.is_none());
+    assert!(data.allow_self_payment);
+}
+
+#[test]
+fn test_jit_fee_probe_state_roundtrip() {
+    let mut state = PaymentActorState::new(PaymentActorArguments {
+        session_key: Hash256::default().into(),
+        init_command: PaymentActorMessage::CheckPaymentStatus,
+    });
+    assert!(!state.jit_fee_probe_state().any());
+    let saved = super::JitFeeProbeState {
+        charge_jit_open_fee: true,
+        probe_jit_routing_fee: true,
+        probe_jit_routing_fee_at_cap: false,
+    };
+    assert!(saved.any());
+    state.apply_jit_fee_probe_state(saved);
+    assert_eq!(state.jit_fee_probe_state(), saved);
+    assert!(state.charge_jit_open_fee);
+    assert!(state.probe_jit_routing_fee);
+    assert!(!state.probe_jit_routing_fee_at_cap);
+}

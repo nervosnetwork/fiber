@@ -1098,19 +1098,19 @@ pub struct JitUdtPolicy {
 pub fn udt_script_to_exact_packed_script(
     script: &fiber_types::UdtScript,
 ) -> std::result::Result<PackedScript, String> {
-    let raw_args = script
-        .args
-        .strip_prefix("0x")
-        .or_else(|| script.args.strip_prefix("0X"))
-        .ok_or_else(|| {
-            format!(
-                "script args '{}' must be concrete hex starting with 0x (regex patterns are not supported for JIT)",
-                script.args
-            )
-        })?;
-    if !raw_args.len().is_multiple_of(2) || !raw_args.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let raw_args = script.args.strip_prefix("0x").ok_or_else(|| {
+        format!(
+            "script args '{}' must be concrete lowercase hex starting with 0x (regex patterns and uppercase hex are not supported for JIT)",
+            script.args
+        )
+    })?;
+    if !raw_args.len().is_multiple_of(2)
+        || !raw_args
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
         return Err(format!(
-            "script args '{}' must be concrete even-length hex (regex patterns are not supported for JIT)",
+            "script args '{}' must be concrete even-length lowercase hex (regex patterns and uppercase hex are not supported for JIT)",
             script.args
         ));
     }
@@ -1154,6 +1154,12 @@ impl JitConfig {
         };
         let script = udt_script_to_exact_packed_script(&matched.script)
             .map_err(|err| format!("invalid fiber.jit.udts entry '{}': {err}", entry.name))?;
+        if crate::ckb::config::UdtCfgInfosExt::find_matching_udt(whitelist, &script).is_none() {
+            return Err(format!(
+                "invalid fiber.jit.udts entry '{}': script does not match ckb.udt_whitelist at runtime",
+                entry.name
+            ));
+        }
         let policy = JitUdtPolicy {
             min_amount: entry.min_amount.unwrap_or(0),
             max_funding: entry.max_funding.unwrap_or(0),
@@ -1281,7 +1287,7 @@ impl JitChannelConfig {
     }
 
     pub fn serves_ckb(&self) -> bool {
-        self.service_enabled && (!self.has_udt_config() || self.max_funding > 0)
+        self.service_enabled && self.max_funding > 0
     }
 
     pub fn receiver_max_amount(&self, asset: &Option<PackedScript>) -> Option<u128> {

@@ -12,7 +12,6 @@ pub struct PersistedJit {
     pub reserved: Vec<PersistedJitReservation>,
     pub sponsored_opens: Vec<PersistedJitSponsoredOpen>,
     pub sponsored_total_ckb: u64,
-    #[serde(default)]
     pub carve_outs: Vec<PersistedJitCarveOut>,
 }
 
@@ -65,9 +64,7 @@ pub struct PersistedPreBroadcastJit {
     pub payment_hash: Hash256,
     pub reserve_ckb: u64,
     pub broadcast_authorized: bool,
-    #[serde(default)]
     pub broadcast_started: bool,
-    #[serde(default)]
     pub open_fee_carve_out: u128,
 }
 
@@ -77,9 +74,7 @@ pub struct PersistedJitReserveCredit {
     pub channel_id: Hash256,
     pub reserve_credit_remaining: u64,
     pub awaiting_funding_confirmation: bool,
-    #[serde(default)]
     pub reserved_tlc: Option<(u64, Hash256)>,
-    #[serde(default)]
     pub applied_credit: Option<(u64, Hash256, u64)>,
 }
 
@@ -95,7 +90,6 @@ pub struct PersistedJitAssetRegistration {
     pub self_funded_reserve: bool,
     pub receiver_pays_open_fee: bool,
     /// Per-asset TTL expiry timestamp in milliseconds so un-refreshed assets expire independently.
-    #[serde(default)]
     pub expires_at_ms: u64,
 }
 

@@ -1064,14 +1064,34 @@ impl TryFrom<gen_invoice::RawInvoiceData> for InvoiceData {
     type Error = InvoiceError;
 
     fn try_from(data: gen_invoice::RawInvoiceData) -> Result<Self, Self::Error> {
+        let attrs = data
+            .attrs()
+            .into_iter()
+            .map(Attribute::try_from)
+            .collect::<Result<Vec<Attribute>, InvoiceError>>()?;
+        let mut seen_jit_open_fee = false;
+        let mut seen_trampoline_route_hint = false;
+        for attr in &attrs {
+            match attr {
+                Attribute::JitOpenFee(_) => {
+                    if seen_jit_open_fee {
+                        return Err(InvoiceError::DuplicatedAttributeKey(format!("{attr:?}")));
+                    }
+                    seen_jit_open_fee = true;
+                }
+                Attribute::TrampolineRouteHint(_) => {
+                    if seen_trampoline_route_hint {
+                        return Err(InvoiceError::DuplicatedAttributeKey(format!("{attr:?}")));
+                    }
+                    seen_trampoline_route_hint = true;
+                }
+                _ => {}
+            }
+        }
         Ok(InvoiceData {
             timestamp: data.timestamp().unpack(),
             payment_hash: bytes_to_u8_array(&data.payment_hash().as_bytes()).into(),
-            attrs: data
-                .attrs()
-                .into_iter()
-                .map(Attribute::try_from)
-                .collect::<Result<Vec<Attribute>, InvoiceError>>()?,
+            attrs,
         })
     }
 }

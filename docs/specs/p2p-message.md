@@ -94,9 +94,11 @@ that peer at a time, only after that asset's acknowledgement, and only when the
 asset's `max_amount` is set, the funder's inbound amount is at least
 `tlc_min_value` (for CKB) / `1` (for UDT) and within `max_amount`,
 `max_tlc_number_in_flight` and `max_tlc_value_in_flight` are both positive, and
-the receiver holds an active (open, unexpired, non-MPP, non-hold) JIT invoice
+the receiver holds an active (open, unexpired, non-MPP) JIT invoice
 naming that liquidity node for that asset whose amount exceeds any expected
-reserve/open-fee credit and existing ready-channel inbound liquidity. For CKB
+reserve/open-fee credit and existing ready-channel inbound liquidity; for CKB
+carve-out opens (self-funded reserve or receiver-paid open fee), hold invoices
+(invoices without a local preimage) are rejected. For CKB
 that amount is the funding amount above reserved cell capacity. For UDT,
 `OpenChannelV2.funding_amount` is the token amount and `reserved_ckb_amount`
 is the CKB locked for the cell. The receiver contributes no tokens and only

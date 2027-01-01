@@ -1055,7 +1055,7 @@ where
                             .expect(ASSUME_NETWORK_ACTOR_ALIVE);
                         return Ok(());
                     }
-                    ChannelState::ChannelReady
+                    ChannelState::ChannelReady | ChannelState::ShuttingDown(_)
                         if state.is_acceptor && state.funding_tx_confirmed_at.is_some() =>
                     {
                         return Ok(());
@@ -1364,13 +1364,20 @@ where
                 let has_complete_funding_witnesses = state.funding_tx.as_ref().is_some_and(|tx| {
                     !tx.raw().inputs().is_empty() && funding_tx_witnesses_complete(tx)
                 });
+                let has_active_or_fulfilled_received_tlc =
+                    state.tlc_state.received_tlcs.tlcs.iter().any(|tlc| {
+                        !matches!(tlc.removed_reason, Some(RemoveTlcReason::RemoveTlcFail(_)))
+                    });
                 let pre_broadcast_abortable = state.is_acceptor
                     && state.awaiting_funding_confirmation
                     && state.jit_reserve_credit_remaining > 0
                     && state.funding_tx_confirmed_at.is_none()
                     && state.to_local_amount == 0
                     && !state.local_funding_inputs_added
-                    && !has_complete_funding_witnesses;
+                    && !has_complete_funding_witnesses
+                    && !has_active_or_fulfilled_received_tlc
+                    && state.jit_credit_reserved_tlc.is_none()
+                    && state.jit_applied_credit.is_none();
                 if (state.state.can_abort_funding() || pre_broadcast_abortable)
                     && !state.has_submitted_local_external_funding()
                     && state.funding_tx_confirmed_at.is_none()
@@ -2231,11 +2238,6 @@ where
                 // single path payment with keysend
             }
         }
-        if needs_credit_reservation {
-            state.jit_credit_reserved_tlc = Some((add_tlc.id(), payment_hash));
-            state.jit_reserve_credit_dirty = true;
-        }
-
         if invoice.is_some() && final_payment_preimage.is_some() {
             error!(
                 "onion-supplied preimage is not allowed for invoice payment: {:?}",
@@ -2284,6 +2286,11 @@ where
             // Preimage is required for TLC without associated invoice.
             error!("preimage is not found for payment hash: {:?}", payment_hash);
             return Err(ProcessingChannelError::FinalIncorrectPaymentHash);
+        }
+
+        if needs_credit_reservation {
+            state.jit_credit_reserved_tlc = Some((add_tlc.id(), payment_hash));
+            state.jit_reserve_credit_dirty = true;
         }
 
         Ok(())
@@ -3567,6 +3574,19 @@ where
                 reply,
             } => {
                 let result = (|| -> ProcessingChannelResult {
+                    if matches!(
+                        state.state,
+                        ChannelState::AwaitingChannelReady(_) | ChannelState::ChannelReady
+                    ) && state.pre_broadcast_jit_payment_hash == Some(payment_hash)
+                    {
+                        debug!(
+                            channel_id = ?state.get_id(),
+                            payment_hash = ?payment_hash,
+                            state = ?state.state,
+                            "Ignoring duplicate EnterPreBroadcastJitReady on already-ready channel"
+                        );
+                        return Ok(());
+                    }
                     let ChannelState::AwaitingTxSignatures(flags) = state.state else {
                         return Err(ProcessingChannelError::InvalidState(format!(
                             "Expected AwaitingTxSignatures for EnterPreBroadcastJitReady, got {:?}",
@@ -6087,7 +6107,7 @@ where
             channel.jit_credit_reserved_tlc = credit.reserved_tlc;
             channel.jit_applied_credit = credit.applied_credit;
         }
-        if channel.is_acceptor
+        if (channel.is_acceptor || channel.pre_broadcast_jit_authorized)
             && channel.funding_tx.as_ref().is_some_and(|tx| {
                 !tx.raw().inputs().is_empty() && funding_tx_witnesses_complete(tx)
             })
@@ -7527,6 +7547,7 @@ impl ChannelActorState {
             ChannelState::ChannelReady
             | ChannelState::AwaitingChannelReady(_)
             | ChannelState::ShuttingDown(_)
+            | ChannelState::Stale
                 if self.pre_broadcast_jit_authorized && self.funding_tx_confirmed_at.is_none() =>
             {
                 self.funding_tx = Some(tx);

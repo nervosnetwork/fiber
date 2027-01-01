@@ -140,7 +140,8 @@ pub const JIT_REGISTER_FLAG_RECEIVER_PAYS_OPEN_FEE: u8 = 0x02;
 /// Session-scoped JIT registration sent after `Init`.
 ///
 /// An empty `funding_udt_type_script` requests a CKB channel. A set script
-/// requests that UDT. A receiver registers one asset for the session.
+/// requests that UDT. A receiver may send one message per asset it wishes to
+/// register for the session.
 /// `max_amount` is the largest inbound amount the receiver wants, in shannons
 /// for CKB and in the UDT's units for a UDT. The receiver sends `open_fee` and
 /// `min_amount` as 0. The acknowledgement echoes the script; its `open_fee` is
