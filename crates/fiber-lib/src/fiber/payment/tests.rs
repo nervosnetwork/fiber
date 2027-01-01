@@ -54,7 +54,7 @@ async fn test_full_tlc_slot_does_not_reuse_pending_sibling_capacity() {
     let (actor, mut session) = two_part_payment(&payer, &payee);
     let mut state = routing_state(&session);
     let [pending, refused] = actor
-        .build_payment_routes(&mut session, &state)
+        .build_payment_routes(&mut session, &state, false, false, false)
         .await
         .unwrap()
         .try_into()
@@ -87,7 +87,7 @@ async fn test_full_tlc_slot_retries_must_fit_on_the_remaining_channels() {
     let (actor, mut session) = two_part_payment(&payer, &payee);
     let mut state = routing_state(&session);
     let parts = actor
-        .build_payment_routes(&mut session, &state)
+        .build_payment_routes(&mut session, &state, false, false, false)
         .await
         .unwrap();
     assert_eq!(parts.len(), 2);
@@ -172,7 +172,7 @@ async fn test_restart_replaces_failed_mpp_part_with_original_first_hop_offline()
     );
     let state = routing_state(&session);
     let mut attempt = actor
-        .build_payment_routes(&mut session, &state)
+        .build_payment_routes(&mut session, &state, false, false, false)
         .await
         .unwrap()
         .pop()
@@ -829,6 +829,76 @@ async fn test_retrying_add_respects_live_owner_but_not_closed_failure_queue() {
     );
     mailbox.stop(None);
     task.await.unwrap();
+}
+
+#[test]
+fn test_jit_provider_fee_refusal_multihop_and_channel_failed() {
+    use super::{SendPaymentCommand, SendPaymentData, SendPaymentDataExt};
+    use crate::invoice::{Currency, InvoiceBuilder};
+    use ckb_types::packed::OutPoint;
+    use fiber_types::{PaymentSession, SessionRouteNode, TlcErr, TlcErrData, TlcErrorCode};
+    use secp256k1::Secp256k1;
+
+    let (payee_sk, payee_pk) = crate::gen_rand_secp256k1_keypair_tuple();
+    let local_lsp = crate::gen_rand_fiber_public_key();
+    let provider = crate::gen_rand_fiber_public_key();
+    let invoice = InvoiceBuilder::new(Currency::Fibb)
+        .amount(Some(1_000))
+        .payment_preimage(crate::gen_rand_sha256_hash())
+        .payee_pub_key(payee_pk)
+        .trampoline_route_hint(provider.into())
+        .allow_trampoline_routing(true)
+        .jit_open_fee(100)
+        .build_with_sign(|hash| Secp256k1::new().sign_ecdsa_recoverable(hash, &payee_sk))
+        .expect("build invoice");
+    let command = SendPaymentCommand {
+        invoice: Some(invoice.to_string()),
+        trampoline_hops: Some(vec![local_lsp, provider]),
+        max_fee_amount: Some(500),
+        ..Default::default()
+    };
+    let data = SendPaymentData::new(command, Currency::Fibb).expect("send data");
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let session = PaymentSession::new_session(&store, data, 5);
+    let nodes = vec![SessionRouteNode {
+        pubkey: local_lsp,
+        amount: 1_000,
+        channel_outpoint: OutPoint::default(),
+    }];
+    let wrapped_provider_err = TlcErr {
+        error_code: TlcErrorCode::FeeInsufficient,
+        extra_data: Some(TlcErrData::TrampolineFailed {
+            node_id: provider,
+            inner_error_packet: vec![],
+        }),
+    };
+    assert!(
+        super::jit_provider_fee_refusal(&session, &wrapped_provider_err, Some(0), &nodes),
+        "2-hop TrampolineFailed wrapping provider must be recognized"
+    );
+
+    let channel_err = TlcErr::new_channel_fail(
+        TlcErrorCode::FeeInsufficient,
+        provider,
+        OutPoint::default(),
+        None,
+    );
+    let two_nodes = vec![
+        SessionRouteNode {
+            pubkey: provider,
+            amount: 1_000,
+            channel_outpoint: OutPoint::default(),
+        },
+        SessionRouteNode {
+            pubkey: local_lsp,
+            amount: 1_000,
+            channel_outpoint: OutPoint::default(),
+        },
+    ];
+    assert!(
+        !super::jit_provider_fee_refusal(&session, &channel_err, Some(0), &two_nodes),
+        "intermediate ChannelFailed must not be treated as provider fee refusal"
+    );
 }
 
 #[tokio::test]
@@ -1540,7 +1610,7 @@ async fn test_new_channel_ready_recovers_persisted_failed_mpp_part() {
     );
     let state = routing_state(&session);
     let mut attempt = actor
-        .build_payment_routes(&mut session, &state)
+        .build_payment_routes(&mut session, &state, false, false, false)
         .await
         .unwrap()
         .pop()
@@ -1686,4 +1756,60 @@ async fn test_closed_local_add_payment_tlc_updated_triggers_mpp_recovery() {
     a.stop().await;
     b.stop().await;
     c.stop().await;
+}
+
+#[test]
+fn test_explicit_router_self_pay_ignores_jit_trampoline_hint() {
+    use crate::fiber::payment::SendPaymentWithRouterCommand;
+    use crate::invoice::{Currency, InvoiceBuilder};
+    use fiber_types::payment::RouterHop;
+    use secp256k1::Secp256k1;
+
+    let sk = Privkey::from(&[7u8; 32]);
+    let pk = sk.pubkey();
+    let lsp = Privkey::from(&[8u8; 32]).pubkey();
+    let invoice = InvoiceBuilder::new(Currency::Fibb)
+        .amount(Some(10_000))
+        .payment_hash(crate::gen_rand_sha256_hash())
+        .payee_pub_key(pk.into())
+        .trampoline_route_hint(lsp.into())
+        .allow_trampoline_routing(true)
+        .jit_open_fee(500)
+        .build_with_sign(|hash| Secp256k1::new().sign_ecdsa_recoverable(hash, &sk.0))
+        .expect("build invoice");
+    let cmd = SendPaymentWithRouterCommand {
+        invoice: Some(invoice.to_string()),
+        router: vec![RouterHop {
+            target: pk,
+            channel_outpoint: OutPoint::default(),
+            amount_received: 10_000,
+            incoming_tlc_expiry: 100_000,
+        }],
+        ..Default::default()
+    };
+    let data = cmd
+        .build_send_payment_data(pk, Currency::Fibb)
+        .expect("explicit-router self-payment on JIT invoice must succeed");
+    assert!(data.trampoline_hops.is_none());
+    assert!(data.allow_self_payment);
+}
+
+#[test]
+fn test_jit_fee_probe_state_roundtrip() {
+    let mut state = PaymentActorState::new(PaymentActorArguments {
+        session_key: Hash256::default().into(),
+        init_command: PaymentActorMessage::CheckPaymentStatus,
+    });
+    assert!(!state.jit_fee_probe_state().any());
+    let saved = super::JitFeeProbeState {
+        charge_jit_open_fee: true,
+        probe_jit_routing_fee: true,
+        probe_jit_routing_fee_at_cap: false,
+    };
+    assert!(saved.any());
+    state.apply_jit_fee_probe_state(saved);
+    assert_eq!(state.jit_fee_probe_state(), saved);
+    assert!(state.charge_jit_open_fee);
+    assert!(state.probe_jit_routing_fee);
+    assert!(!state.probe_jit_routing_fee_at_cap);
 }

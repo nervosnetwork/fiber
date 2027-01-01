@@ -19,7 +19,7 @@ use crate::fiber::{
     Hash256, HopHint, HopRequire, NodeAnnouncement, Privkey, Pubkey, RouterHop, SendPaymentData,
     SessionRoute,
 };
-use crate::invoice::Currency;
+use crate::invoice::{Currency, InvoiceBuilder};
 use crate::store::Store;
 use ckb_types::{
     packed::{OutPoint, Script},
@@ -553,6 +553,32 @@ fn test_graph_find_path_with_private_hop_hint() {
     assert_eq!(route[0].channel_outpoint, network.edges[0].2);
     assert_eq!(route[1].target, target.into());
     assert_eq!(route[1].channel_outpoint, private_channel_outpoint);
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_graph_find_path_skips_a_channel_reserved_for_another_payment() {
+    let mut network = MockNetworkGraph::new(2);
+    network.add_edge(1, 2, Some(1_000), Some(0));
+    let open = network.find_path(1, 2, 100, 1_000).expect("open channel");
+    assert_eq!(open.len(), 1);
+
+    let mut reserved = GraphChannelStat::default();
+    reserved.block_channel(network.edges[0].2.clone());
+    let blocked = network.graph.find_path(
+        network.keys[1].into(),
+        network.keys[2].into(),
+        Some(100),
+        Some(1_000),
+        None,
+        FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+        MAX_PAYMENT_TLC_EXPIRY_LIMIT,
+        false,
+        &[],
+        &reserved,
+        true,
+    );
+    assert!(matches!(blocked, Err(PathFindError::NoPathFound)));
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), test)]
@@ -1664,6 +1690,587 @@ fn test_graph_trampoline_routing_fee_fields_match_precompute() {
             assert_eq!(build_max_fee_amount, exp_build_max_fee_amounts[2]);
         }
         other => panic!("unexpected payload at t3: {other:?}"),
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_graph_jit_open_fee_is_reserved_for_the_liquidity_node() {
+    init_tracing();
+
+    // sender -> router -> liquidity node, with a fee on the forwarding hop.
+    // The quoted open fee must still arrive intact. The payer pays that fee plus
+    // the real forwarding fee, not the whole fee cap.
+    let mut network = MockNetworkGraph::new(4);
+    network.graph.set_fixed_rand_expiry_delta(0);
+    let sender = network.keys[1];
+    network.set_source(sender);
+    let lsp = network.keys[3];
+    let recipient = network.keys[4];
+    network.add_edge_with_config(
+        1,
+        2,
+        Some(1_000_000_000),
+        Some(1_000),
+        Some(0),
+        None,
+        Some(1_000),
+        None,
+    );
+    network.add_edge_with_config(
+        2,
+        3,
+        Some(1_000_000_000),
+        Some(1_000),
+        Some(0),
+        None,
+        Some(1_000),
+        None,
+    );
+
+    let open_fee = 50_000u128;
+    let amount = 1_000u128;
+    let invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(amount))
+        .payment_preimage(Hash256::default())
+        .payee_pub_key(recipient)
+        .final_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .trampoline_route_hint(lsp)
+        .jit_open_fee(open_fee)
+        .allow_trampoline_routing(true)
+        .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &network.secret_keys[4]))
+        .expect("build jit invoice");
+    let payment = SendPaymentData::new(
+        SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_fee_amount: Some(100_000),
+            ..Default::default()
+        },
+        Currency::Fibd,
+    )
+    .expect("build payment");
+    assert_eq!(payment.max_fee_amount, Some(50_255));
+    let payment_state: SendPaymentState = payment.into();
+
+    let route = network
+        .graph
+        .build_route(payment_state.amount, None, None, &payment_state)
+        .expect("jit trampoline route");
+    assert!(route.len() >= 2);
+    let lsp_amount = route[route.len() - 2].amount;
+    assert_eq!(lsp_amount, amount + open_fee);
+    let sender_amount = route[0].amount;
+    assert!(sender_amount > lsp_amount);
+    assert!(sender_amount - amount < payment_state.max_fee_amount.unwrap());
+
+    let peeled = TrampolineOnionPacket::new(route.last().unwrap().trampoline_onion().unwrap())
+        .peel(
+            &Privkey(network.secret_keys[3]),
+            Some(payment_state.payment_hash.as_ref()),
+            SECP256K1,
+        )
+        .expect("peel liquidity node");
+    match peeled.current {
+        crate::fiber::types::TrampolineHopPayload::Forward {
+            next_node_id,
+            amount_to_forward,
+            build_max_fee_amount,
+            ..
+        } => {
+            assert_eq!(next_node_id, recipient.into());
+            assert_eq!(amount_to_forward, amount);
+            assert_eq!(build_max_fee_amount, open_fee);
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    let mut probe_state = payment_state.clone();
+    probe_state.charge_jit_open_fee = false;
+    let probe = network
+        .graph
+        .build_route(probe_state.amount, None, None, &probe_state)
+        .expect("probe route leaves the open fee uncharged");
+    let probed = TrampolineOnionPacket::new(probe.last().unwrap().trampoline_onion().unwrap())
+        .peel(
+            &Privkey(network.secret_keys[3]),
+            Some(probe_state.payment_hash.as_ref()),
+            SECP256K1,
+        )
+        .expect("peel probe");
+    match probed.current {
+        crate::fiber::types::TrampolineHopPayload::Forward {
+            amount_to_forward,
+            build_max_fee_amount,
+            ..
+        } => {
+            assert_eq!(amount_to_forward, amount);
+            assert!(build_max_fee_amount < open_fee);
+            assert!(build_max_fee_amount > 0);
+        }
+        other => panic!("unexpected probe payload: {other:?}"),
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_graph_jit_open_fee_zero_is_not_replaced_by_the_fee_cap() {
+    init_tracing();
+
+    // An explicit open fee of 0 must arrive as 0. The payer's fee cap pays the
+    // route to the liquidity node and does not become the liquidity node's fee.
+    let mut network = MockNetworkGraph::new(4);
+    network.graph.set_fixed_rand_expiry_delta(0);
+    let sender = network.keys[1];
+    network.set_source(sender);
+    let lsp = network.keys[3];
+    let recipient = network.keys[4];
+    network.add_edge_with_config(
+        1,
+        2,
+        Some(1_000_000_000),
+        Some(1_000),
+        Some(0),
+        None,
+        Some(1_000),
+        None,
+    );
+    network.add_edge_with_config(
+        2,
+        3,
+        Some(1_000_000_000),
+        Some(1_000),
+        Some(0),
+        None,
+        Some(1_000),
+        None,
+    );
+
+    let amount = 1_000u128;
+    let invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(amount))
+        .payment_preimage(Hash256::default())
+        .payee_pub_key(recipient)
+        .final_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .trampoline_route_hint(lsp)
+        .jit_open_fee(0)
+        .allow_trampoline_routing(true)
+        .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &network.secret_keys[4]))
+        .expect("build jit invoice");
+    let payment = SendPaymentData::new(
+        SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_fee_amount: Some(1_000_000),
+            max_fee_rate: Some(10_000),
+            ..Default::default()
+        },
+        Currency::Fibd,
+    )
+    .expect("build payment");
+    assert!(payment.max_fee_amount.unwrap() > amount);
+    let payment_state: SendPaymentState = payment.into();
+
+    let route = network
+        .graph
+        .build_route(payment_state.amount, None, None, &payment_state)
+        .expect("jit trampoline route");
+    assert!(route.len() >= 2);
+    let lsp_amount = route[route.len() - 2].amount;
+    assert_eq!(lsp_amount, amount);
+    let sender_amount = route[0].amount;
+    let routing_fee = sender_amount - amount;
+    assert!(routing_fee < payment_state.max_fee_amount.unwrap());
+
+    let peeled = TrampolineOnionPacket::new(route.last().unwrap().trampoline_onion().unwrap())
+        .peel(
+            &Privkey(network.secret_keys[3]),
+            Some(payment_state.payment_hash.as_ref()),
+            SECP256K1,
+        )
+        .expect("peel liquidity node");
+    match peeled.current {
+        crate::fiber::types::TrampolineHopPayload::Forward {
+            next_node_id,
+            amount_to_forward,
+            build_max_fee_amount,
+            ..
+        } => {
+            assert_eq!(next_node_id, recipient.into());
+            assert_eq!(amount_to_forward, amount);
+            assert_eq!(build_max_fee_amount, 0);
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_graph_jit_open_fee_zero_probes_bounded_routing_fee_on_retry() {
+    init_tracing();
+
+    let mut network = MockNetworkGraph::new(4);
+    network.graph.set_fixed_rand_expiry_delta(0);
+    let sender = network.keys[1];
+    network.set_source(sender);
+    let lsp = network.keys[3];
+    let recipient = network.keys[4];
+    network.add_edge_with_config(
+        1,
+        2,
+        Some(1_000_000_000),
+        Some(1_000),
+        Some(0),
+        None,
+        Some(1_000),
+        None,
+    );
+    network.add_edge_with_config(
+        2,
+        3,
+        Some(1_000_000_000),
+        Some(1_000),
+        Some(0),
+        None,
+        Some(1_000),
+        None,
+    );
+
+    let amount = 1_000u128;
+    let invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(amount))
+        .payment_preimage(Hash256::default())
+        .payee_pub_key(recipient)
+        .final_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .trampoline_route_hint(lsp)
+        .jit_open_fee(0)
+        .allow_trampoline_routing(true)
+        .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &network.secret_keys[4]))
+        .expect("build jit invoice");
+
+    // With a generous cap, probing attaches a bounded routing fee (< max_fee_amount).
+    let generous_payment = SendPaymentData::new(
+        SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_fee_amount: Some(1_000_000),
+            max_fee_rate: Some(10_000),
+            ..Default::default()
+        },
+        Currency::Fibd,
+    )
+    .expect("build generous payment");
+    let mut generous_state: SendPaymentState = generous_payment.into();
+    generous_state.probe_jit_routing_fee = true;
+    let route = network
+        .graph
+        .build_route(generous_state.amount, None, None, &generous_state)
+        .expect("probed jit route");
+    let peeled = TrampolineOnionPacket::new(route.last().unwrap().trampoline_onion().unwrap())
+        .peel(
+            &Privkey(network.secret_keys[3]),
+            Some(generous_state.payment_hash.as_ref()),
+            SECP256K1,
+        )
+        .expect("peel liquidity node");
+    let probed_fee = match peeled.current {
+        crate::fiber::types::TrampolineHopPayload::Forward {
+            amount_to_forward,
+            build_max_fee_amount,
+            ..
+        } => {
+            assert_eq!(amount_to_forward, amount);
+            assert!(build_max_fee_amount > 0);
+            assert!(build_max_fee_amount < generous_state.max_fee_amount.unwrap());
+            build_max_fee_amount
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    };
+
+    // With a tight cap (default 0.5% = 5 on amount 1_000), probing falls back to 1x default rate.
+    let tight_payment = SendPaymentData::new(
+        SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            ..Default::default()
+        },
+        Currency::Fibd,
+    )
+    .expect("build tight payment");
+    assert_eq!(tight_payment.max_fee_amount, Some(5));
+    let mut tight_state: SendPaymentState = tight_payment.into();
+    tight_state.probe_jit_routing_fee = true;
+    let tight_route = network
+        .graph
+        .build_route(tight_state.amount, None, None, &tight_state)
+        .expect("tight probed jit route");
+    let tight_peeled =
+        TrampolineOnionPacket::new(tight_route.last().unwrap().trampoline_onion().unwrap())
+            .peel(
+                &Privkey(network.secret_keys[3]),
+                Some(tight_state.payment_hash.as_ref()),
+                SECP256K1,
+            )
+            .expect("peel tight liquidity node");
+    match tight_peeled.current {
+        crate::fiber::types::TrampolineHopPayload::Forward {
+            amount_to_forward,
+            build_max_fee_amount,
+            ..
+        } => {
+            assert_eq!(amount_to_forward, amount);
+            assert_eq!(build_max_fee_amount, 1);
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    // A second refusal spends the fee cap on the liquidity node, after earlier hops.
+    let mut cap_state = SendPaymentState::new(generous_state.request.clone());
+    cap_state.probe_jit_routing_fee_at_cap = true;
+    let cap_route = network
+        .graph
+        .build_route(cap_state.amount, None, None, &cap_state)
+        .expect("capped jit route");
+    let cap_peeled =
+        TrampolineOnionPacket::new(cap_route.last().unwrap().trampoline_onion().unwrap())
+            .peel(
+                &Privkey(network.secret_keys[3]),
+                Some(cap_state.payment_hash.as_ref()),
+                SECP256K1,
+            )
+            .expect("peel capped liquidity node");
+    match cap_peeled.current {
+        crate::fiber::types::TrampolineHopPayload::Forward {
+            amount_to_forward,
+            build_max_fee_amount,
+            ..
+        } => {
+            assert_eq!(amount_to_forward, amount);
+            assert!(build_max_fee_amount > probed_fee);
+            assert!(build_max_fee_amount <= cap_state.max_fee_amount.unwrap());
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+}
+
+#[test]
+fn test_jit_fee_cap_search_handles_large_cap_within_step_bound() {
+    let mut network = MockNetworkGraph::new(5);
+    let source = network.keys[0];
+    let hop = network.keys[1];
+    let lsp = network.keys[3];
+    let recipient = network.keys[4];
+
+    network.add_edge_with_config(
+        0,
+        1,
+        Some(1_000_000_000),
+        Some(1_000),
+        Some(0),
+        None,
+        Some(100),
+        None,
+    );
+    network.add_edge_with_config(
+        1,
+        3,
+        Some(1_000_000_000),
+        Some(1_000),
+        Some(0),
+        None,
+        Some(100),
+        None,
+    );
+    network.add_edge_with_config(
+        3,
+        4,
+        Some(1_000_000_000),
+        Some(1_000),
+        Some(0),
+        None,
+        Some(100),
+        None,
+    );
+
+    let amount = 1_000u128;
+    let invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(amount))
+        .payment_preimage(Hash256::default())
+        .payee_pub_key(recipient)
+        .final_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .trampoline_route_hint(lsp)
+        .jit_open_fee(0)
+        .allow_trampoline_routing(true)
+        .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &network.secret_keys[4]))
+        .expect("build jit invoice");
+
+    let mut payment_data = SendPaymentData::new(
+        SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_fee_amount: Some(1_000_000),
+            max_fee_rate: Some(10_000),
+            ..Default::default()
+        },
+        Currency::Fibd,
+    )
+    .expect("build payment data");
+    payment_data.max_fee_amount = Some(u128::MAX / 4);
+
+    let mut cap_state = SendPaymentState::new(payment_data);
+    cap_state.probe_jit_routing_fee_at_cap = true;
+    let route = network
+        .graph
+        .build_route(cap_state.amount, None, None, &cap_state)
+        .expect("bounded fee-cap search must still succeed on huge max_fee_amount");
+    assert_eq!(route.first().unwrap().next_hop, Some(hop.into()));
+    let peeled = TrampolineOnionPacket::new(route.last().unwrap().trampoline_onion().unwrap())
+        .peel(
+            &Privkey(network.secret_keys[3]),
+            Some(cap_state.payment_hash.as_ref()),
+            SECP256K1,
+        )
+        .expect("peel liquidity node");
+    match peeled.current {
+        crate::fiber::types::TrampolineHopPayload::Forward {
+            amount_to_forward,
+            build_max_fee_amount,
+            ..
+        } => {
+            assert_eq!(amount_to_forward, amount);
+            assert!(
+                build_max_fee_amount > 100_000,
+                "128-step search must reach large feasible fee, got {build_max_fee_amount}"
+            );
+            assert!(source != lsp);
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_graph_jit_probe_falls_back_to_cap_when_below_minimal_and_escalates_above_nonzero_open_fee()
+{
+    init_tracing();
+
+    let mut network = MockNetworkGraph::new(4);
+    network.graph.set_fixed_rand_expiry_delta(0);
+    let sender = network.keys[1];
+    network.set_source(sender);
+    let lsp = network.keys[3];
+    let recipient = network.keys[4];
+    network.add_edge_with_config(
+        1,
+        2,
+        Some(10_000_000_000),
+        Some(100),
+        Some(0),
+        None,
+        Some(100),
+        None,
+    );
+    network.add_edge_with_config(
+        2,
+        3,
+        Some(10_000_000_000),
+        Some(100),
+        Some(0),
+        None,
+        Some(100),
+        None,
+    );
+
+    // 1. open_fee == 0, probe_jit_routing_fee = true, max_fee_amount < minimal (1000 ppm)
+    //    must still succeed by falling back to the fee-cap search.
+    let amount_small = 1_000_000u128;
+    let zero_invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(amount_small))
+        .payment_preimage(Hash256::default())
+        .payee_pub_key(recipient)
+        .final_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .trampoline_route_hint(lsp)
+        .jit_open_fee(0)
+        .allow_trampoline_routing(true)
+        .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &network.secret_keys[4]))
+        .expect("build zero jit invoice");
+    let tight_payment = SendPaymentData::new(
+        SendPaymentCommand {
+            invoice: Some(zero_invoice.to_string()),
+            max_fee_amount: Some(500),
+            max_fee_rate: Some(1_000),
+            ..Default::default()
+        },
+        Currency::Fibd,
+    )
+    .expect("build tight payment");
+    let mut tight_state: SendPaymentState = tight_payment.into();
+    tight_state.probe_jit_routing_fee = true;
+    let tight_route = network
+        .graph
+        .build_route(tight_state.amount, None, None, &tight_state)
+        .expect("probe must fall back to fee-cap search when max_fee_amount < minimal");
+    let tight_peeled =
+        TrampolineOnionPacket::new(tight_route.last().unwrap().trampoline_onion().unwrap())
+            .peel(
+                &Privkey(network.secret_keys[3]),
+                Some(tight_state.payment_hash.as_ref()),
+                SECP256K1,
+            )
+            .expect("peel tight liquidity node");
+    match tight_peeled.current {
+        crate::fiber::types::TrampolineHopPayload::Forward {
+            build_max_fee_amount,
+            ..
+        } => {
+            assert!((100..=500).contains(&build_max_fee_amount));
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    // 2. open_fee > 0 (1_000) with probe_jit_routing_fee = true must escalate above open_fee.
+    let amount_large = 100_000_000u128;
+    let nonzero_invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(amount_large))
+        .payment_preimage(Hash256::default())
+        .payee_pub_key(recipient)
+        .final_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .trampoline_route_hint(lsp)
+        .jit_open_fee(1_000)
+        .allow_trampoline_routing(true)
+        .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &network.secret_keys[4]))
+        .expect("build nonzero jit invoice");
+    let large_payment = SendPaymentData::new(
+        SendPaymentCommand {
+            invoice: Some(nonzero_invoice.to_string()),
+            max_fee_amount: Some(2_000_000),
+            max_fee_rate: Some(1_000),
+            ..Default::default()
+        },
+        Currency::Fibd,
+    )
+    .expect("build large payment");
+    let mut large_state: SendPaymentState = large_payment.into();
+    large_state.charge_jit_open_fee = true;
+    large_state.probe_jit_routing_fee = true;
+    let large_route = network
+        .graph
+        .build_route(large_state.amount, None, None, &large_state)
+        .expect("probe must escalate above nonzero open_fee");
+    let large_peeled =
+        TrampolineOnionPacket::new(large_route.last().unwrap().trampoline_onion().unwrap())
+            .peel(
+                &Privkey(network.secret_keys[3]),
+                Some(large_state.payment_hash.as_ref()),
+                SECP256K1,
+            )
+            .expect("peel large liquidity node");
+    match large_peeled.current {
+        crate::fiber::types::TrampolineHopPayload::Forward {
+            build_max_fee_amount,
+            ..
+        } => {
+            assert!(
+                build_max_fee_amount > 1_000,
+                "expected routing probe > open_fee (1000), got {build_max_fee_amount}"
+            );
+        }
+        other => panic!("unexpected payload: {other:?}"),
     }
 }
 
@@ -3844,4 +4451,211 @@ fn test_graph_channel_stat_aggregates_bidirectional_pending_count() {
         .expect("channel with 90 bidirectional pending attempts should remain routable");
     assert_eq!(route.len(), 1);
     assert_eq!(route[0].channel_outpoint, channel);
+}
+
+#[test]
+fn test_jit_scale_from_minimal_handles_proportional_outer_fee() {
+    let mut network = MockNetworkGraph::new(5);
+    // Source -> Mid -> LocalLsp -> Provider -> Receiver
+    network.add_edge_with_config(
+        0,
+        1,
+        Some(10_000_000_000),
+        Some(1_000),
+        Some(0),
+        None,
+        Some(100),
+        None,
+    );
+    network.add_edge_with_config(
+        1,
+        2,
+        Some(10_000_000_000),
+        Some(1_000),
+        Some(0),
+        None,
+        Some(100),
+        None,
+    );
+    network.add_edge_with_config(
+        2,
+        3,
+        Some(10_000_000_000),
+        Some(1_000),
+        Some(0),
+        None,
+        Some(100),
+        None,
+    );
+    network.add_edge_with_config(
+        3,
+        4,
+        Some(10_000_000_000),
+        Some(1_000),
+        Some(0),
+        None,
+        Some(100),
+        None,
+    );
+
+    let local_lsp = network.keys[2];
+    let provider = network.keys[3];
+    let recipient = network.keys[4];
+    let amount = 100_000_000u128;
+    let invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(amount))
+        .payment_preimage(Hash256::default())
+        .payee_pub_key(recipient)
+        .final_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .trampoline_route_hint(provider)
+        .allow_trampoline_routing(true)
+        .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &network.secret_keys[4]))
+        .expect("build invoice");
+    let data = SendPaymentData::new(
+        SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            trampoline_hops: Some(vec![local_lsp.into(), provider.into()]),
+            max_fee_amount: Some(500_000),
+            ..Default::default()
+        },
+        Currency::Fibd,
+    )
+    .expect("payment data");
+    let state = SendPaymentState::new(data);
+    let route = network
+        .graph
+        .build_route(amount, None, Some(500_000), &state)
+        .expect("multi-hop trampoline route");
+    let peeled = TrampolineOnionPacket::new(route.last().unwrap().trampoline_onion().unwrap())
+        .peel(
+            &Privkey(network.secret_keys[2]),
+            Some(state.payment_hash.as_ref()),
+            SECP256K1,
+        )
+        .expect("peel local_lsp");
+    match peeled.current {
+        crate::fiber::types::TrampolineHopPayload::Forward {
+            build_max_fee_amount,
+            ..
+        } => {
+            assert!(
+                build_max_fee_amount > 150_000,
+                "scale_from_minimal must scale local_lsp fee above 1x (100_000) despite outer_fee > 0, got {build_max_fee_amount}"
+            );
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+}
+
+#[test]
+fn test_jit_fee_cap_search_preserves_intermediate_trampoline_budget() {
+    let mut network = MockNetworkGraph::new(4);
+    network.add_edge_with_config(
+        0,
+        1,
+        Some(10_000_000_000),
+        Some(0),
+        Some(0),
+        None,
+        Some(100),
+        None,
+    );
+    network.add_edge_with_config(
+        1,
+        2,
+        Some(10_000_000_000),
+        Some(1_000),
+        Some(0),
+        None,
+        Some(100),
+        None,
+    );
+    network.add_edge_with_config(
+        2,
+        3,
+        Some(10_000_000_000),
+        Some(1_000),
+        Some(0),
+        None,
+        Some(100),
+        None,
+    );
+    let local_lsp = network.keys[1];
+    let provider = network.keys[2];
+    let recipient = network.keys[3];
+    let amount = 100_000_000u128;
+    let invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(amount))
+        .payment_preimage(Hash256::default())
+        .payee_pub_key(recipient)
+        .final_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .trampoline_route_hint(provider)
+        .jit_open_fee(0)
+        .allow_trampoline_routing(true)
+        .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &network.secret_keys[3]))
+        .expect("build invoice");
+    let data = SendPaymentData::new(
+        SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            trampoline_hops: Some(vec![local_lsp.into(), provider.into()]),
+            max_fee_amount: Some(2_000_000),
+            ..Default::default()
+        },
+        Currency::Fibd,
+    )
+    .expect("payment data");
+    let mut state = SendPaymentState::new(data);
+    state.probe_jit_routing_fee_at_cap = true;
+    let (route, used_cap) = network
+        .graph
+        .build_route_with_jit_meta(amount, None, Some(2_000_000), &state)
+        .expect("cap route");
+    assert!(used_cap, "cap search route must set used_jit_fee_cap");
+    let peeled_local =
+        TrampolineOnionPacket::new(route.last().unwrap().trampoline_onion().unwrap())
+            .peel(
+                &Privkey(network.secret_keys[1]),
+                Some(state.payment_hash.as_ref()),
+                SECP256K1,
+            )
+            .expect("peel local_lsp");
+    match peeled_local.current {
+        crate::fiber::types::TrampolineHopPayload::Forward {
+            build_max_fee_amount,
+            ..
+        } => {
+            assert!(
+                build_max_fee_amount >= 300_000,
+                "cap search must preserve intermediate trampoline fee headroom instead of crushing to 1x, got {build_max_fee_amount}"
+            );
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+}
+
+#[test]
+fn test_validate_explicit_route_rejects_blocked_channel() {
+    let mut network = MockNetworkGraph::new(2);
+    network.add_edge(0, 1, Some(100_000_000_000), Some(1));
+    let target: Pubkey = network.keys[1].into();
+    let outpoint = network.edges[0].2.clone();
+    let hop = fiber_types::payment::RouterHop {
+        target,
+        channel_outpoint: outpoint.clone(),
+        amount_received: 1_000,
+        incoming_tlc_expiry: FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+    };
+    let mut stats = GraphChannelStat::default();
+    stats.block_channel(outpoint);
+    let data = SendPaymentDataBuilder::new(target, 1_000, Hash256::default())
+        .max_fee_amount(Some(100))
+        .router(vec![hop])
+        .build()
+        .expect("payment data");
+    let state = SendPaymentState::with_channel_stats(data, stats);
+    let err = network
+        .graph
+        .build_route(1_000, None, None, &state)
+        .expect_err("explicit route through blocked channel must be rejected");
+    assert!(matches!(err, PathFindError::NoPathFound));
 }

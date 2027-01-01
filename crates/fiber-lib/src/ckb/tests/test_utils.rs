@@ -175,12 +175,34 @@ impl MockContext {
             script_cell_deps.insert(contract, cell_deps);
         }
 
-        let mock_udt_infos = UdtCfgInfos(vec![UdtArgInfo {
-            name: "Mock UDT".to_string(),
-            script: UdtScript::default(),
-            auto_accept_amount: None,
-            cell_deps: vec![],
-        }]);
+        let mock_udt_infos = UdtCfgInfos(vec![
+            UdtArgInfo {
+                name: "Mock UDT".to_string(),
+                script: UdtScript::default(),
+                auto_accept_amount: None,
+                cell_deps: vec![],
+            },
+            UdtArgInfo {
+                name: "JIT UDT A".to_string(),
+                script: UdtScript {
+                    code_hash: H256::default(),
+                    hash_type: ckb_types::core::ScriptHashType::Data,
+                    args: format!("0x{}", hex::encode([9u8; 32])),
+                },
+                auto_accept_amount: None,
+                cell_deps: vec![],
+            },
+            UdtArgInfo {
+                name: "JIT UDT B".to_string(),
+                script: UdtScript {
+                    code_hash: H256::default(),
+                    hash_type: ckb_types::core::ScriptHashType::Data,
+                    args: format!("0x{}", hex::encode([8u8; 32])),
+                },
+                auto_accept_amount: None,
+                cell_deps: vec![],
+            },
+        ]);
 
         let contracts = ContractsInfo {
             contract_default_scripts,
@@ -315,6 +337,7 @@ pub struct MockChainState {
     pub tx_notifications: Arc<OutputPort<MockTxNotification>>,
     pub cell_status: HashMap<OutPoint, CellStatus>,
     pub indexer_cells: Vec<ckb_sdk::rpc::ckb_indexer::Cell>,
+    pub funded_outpoints: std::collections::HashSet<OutPoint>,
 }
 
 impl Default for MockChainState {
@@ -331,6 +354,7 @@ impl MockChainState {
             tx_notifications: Arc::new(OutputPort::default()),
             cell_status: HashMap::new(),
             indexer_cells: Vec::new(),
+            funded_outpoints: std::collections::HashSet::new(),
         }
     }
 
@@ -418,7 +442,7 @@ fn append_mock_funding_input_and_deps(
     input_capacity: u64,
     udt_type_script: Option<&Script>,
     input_udt_amount: u128,
-) -> ckb_types::core::TransactionBuilder {
+) -> (ckb_types::core::TransactionBuilder, OutPoint) {
     let mut mock_ctx = MOCK_CONTEXT.write().unwrap();
     let lock_script = mock_ctx
         .contracts_context
@@ -459,7 +483,7 @@ fn append_mock_funding_input_and_deps(
 
     let out_point = mock_ctx.context.create_cell(input_cell, input_data);
     let cell_input = packed::CellInput::new_builder()
-        .previous_output(out_point)
+        .previous_output(out_point.clone())
         .build();
 
     let mut needed_deps: Vec<CellDep> = Vec::new();
@@ -489,7 +513,7 @@ fn append_mock_funding_input_and_deps(
             builder = builder.cell_dep(dep);
         }
     }
-    builder
+    (builder, out_point)
 }
 
 #[async_trait::async_trait]
@@ -606,11 +630,19 @@ impl Actor for MockChainActor {
                             }
                         }
                         None => {
+                            let sponsored_remote_reserve = if request.sponsor_remote_reserve {
+                                request.remote_reserved_ckb_amount
+                            } else {
+                                0
+                            };
                             if let Some(ref udt_script) = request.udt_type_script {
                                 let outputs: packed::CellOutputVec = [CellOutput::new_builder()
                                     .capacity(
-                                        Capacity::shannons(request.local_reserved_ckb_amount)
-                                            .pack(),
+                                        Capacity::shannons(
+                                            request.local_reserved_ckb_amount
+                                                + sponsored_remote_reserve,
+                                        )
+                                        .pack(),
                                     )
                                     .lock(request.script.clone())
                                     .type_(Some(udt_script.clone()).pack())
@@ -628,7 +660,8 @@ impl Actor for MockChainActor {
                                 let outputs: packed::CellOutputVec = [CellOutput::new_builder()
                                     .capacity(
                                         request.local_amount as u64
-                                            + request.local_reserved_ckb_amount,
+                                            + request.local_reserved_ckb_amount
+                                            + sponsored_remote_reserve,
                                     )
                                     .lock(request.script.clone())
                                     .build()]
@@ -654,13 +687,19 @@ impl Actor for MockChainActor {
                 } else {
                     (request.local_amount as u64).saturating_add(request.local_reserved_ckb_amount)
                 };
-                let tx_builder = append_mock_funding_input_and_deps(
+                let (tx_builder, funded_outpoint) = append_mock_funding_input_and_deps(
                     tx_builder,
                     &existing_cell_deps,
                     input_capacity,
                     request.udt_type_script.as_ref(),
                     request.local_amount,
                 );
+                state
+                    .shared
+                    .write()
+                    .unwrap()
+                    .funded_outpoints
+                    .insert(funded_outpoint);
 
                 fulfilled_tx.update_for_self(
                     tx_builder
@@ -688,16 +727,58 @@ impl Actor for MockChainActor {
             GetFundingSourceLockScript(reply) => {
                 let _ = reply.send(None);
             }
+            GetSpendableCkbBalance {
+                min_capacity,
+                reply,
+            } => {
+                let _ = reply.send(Ok(min_capacity));
+            }
             AddFundingTx(_) | RemoveFundingTx(_) | CommitFundingTx(..) => {
                 // ignore
             }
 
             Sign(tx, reply_port) => {
-                // We don't need to sign the funding transaction in mock chain actor,
-                // as any funding transaction is considered correct if we can successfully
-                // run the scripts of transaction inputs, and we don't have inputs in the
-                // funding transaction.
-                let signed_tx = tx.clone();
+                // Populate deterministic non-placeholder mock witnesses only for inputs funded
+                // by this MockChainActor, matching real FundingTx::sign behavior where each party
+                // only signs its own inputs and leaves peer input witnesses untouched.
+                let mut signed_tx = tx.clone();
+                if let Some(view) = signed_tx.as_ref() {
+                    let input_count = view.inputs().len();
+                    if input_count > 0 {
+                        let funded_outpoints =
+                            state.shared.read().unwrap().funded_outpoints.clone();
+                        let owned_indices: Vec<usize> = view
+                            .input_pts_iter()
+                            .enumerate()
+                            .filter_map(|(idx, out_point)| {
+                                funded_outpoints.contains(&out_point).then_some(idx)
+                            })
+                            .collect();
+                        if !owned_indices.is_empty() {
+                            let mock_witness = packed::WitnessArgs::new_builder()
+                                .lock(Some(Bytes::from(vec![0x55u8; 65])).pack())
+                                .build()
+                                .as_bytes()
+                                .pack();
+                            let mut witnesses: Vec<packed::Bytes> =
+                                view.witnesses().into_iter().collect();
+                            if witnesses.len() < input_count {
+                                witnesses.resize(input_count, packed::Bytes::default());
+                            }
+                            for idx in owned_indices {
+                                let raw = witnesses[idx].raw_data();
+                                if raw.is_empty()
+                                    || crate::ckb::is_secp_sighash_placeholder_witness(&raw)
+                                {
+                                    witnesses[idx] = mock_witness.clone();
+                                }
+                            }
+                            let updated_view =
+                                view.as_advanced_builder().set_witnesses(witnesses).build();
+                            signed_tx.update_for_self(updated_view);
+                        }
+                    }
+                }
                 debug!(
                     "Signing transaction: original tx: {:?}, signed tx: {:?}",
                     &tx, &signed_tx
@@ -996,13 +1077,19 @@ impl Actor for MockChainActor {
                 } else {
                     0
                 };
-                let tx_builder = append_mock_funding_input_and_deps(
+                let (tx_builder, funded_outpoint) = append_mock_funding_input_and_deps(
                     tx_builder,
                     &existing_cell_deps,
                     input_capacity,
                     request.udt_type_script.as_ref(),
                     input_udt_amount,
                 );
+                state
+                    .shared
+                    .write()
+                    .unwrap()
+                    .funded_outpoints
+                    .insert(funded_outpoint);
 
                 fulfilled_tx.update_for_self(
                     tx_builder

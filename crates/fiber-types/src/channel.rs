@@ -35,6 +35,7 @@ bitflags! {
         const PUBLIC = 1;
         const ONE_WAY = 1 << 1;
         const EXTERNAL_FUNDING = 1 << 2;
+        const JIT_RESERVE_CARVE_OUT = 1 << 3;
     }
 
     #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

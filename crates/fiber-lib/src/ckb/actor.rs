@@ -81,6 +81,11 @@ pub enum CkbChainMessage {
     },
     /// Query the node's own local funding source lock script, if configured.
     GetFundingSourceLockScript(RpcReplyPort<Option<packed::Script>>),
+    /// Check how much spendable plain CKB capacity is available up to `min_capacity`.
+    GetSpendableCkbBalance {
+        min_capacity: u64,
+        reply: RpcReplyPort<Result<u64, FundingError>>,
+    },
     /// Add funding tx. This is used to reestablish a channel that is not ready yet.
     /// Adding a funding tx will add its used input cells to the exclusion list.
     AddFundingTx(FundingTx),
@@ -327,6 +332,58 @@ impl Actor for CkbChainActor {
             }
             CkbChainMessage::GetFundingSourceLockScript(reply) => {
                 let _ = reply.send(Some(state.funding_source_lock_script.clone()));
+            }
+            CkbChainMessage::GetSpendableCkbBalance {
+                min_capacity,
+                reply,
+            } => {
+                // Offload the RPC balance scan off the actor loop so slow indexers
+                // cannot stall funding/signing requests, and account for both
+                // LiveCellsExclusionMap and watchtower/funding held_cells.
+                let rpc_url = state.config.rpc_url.clone();
+                let lock_script = state.funding_source_lock_script.clone();
+                let exclusion_map = state.live_cells_exclusion_map.clone();
+                crate::tasks::spawn(async move {
+                    let mut collector = super::config::new_default_cell_collector(&rpc_url);
+                    let result = async {
+                        if let Err(err) = exclusion_map.apply(&mut collector) {
+                            return Err(FundingError::CkbTxBuilderError(
+                                ckb_sdk::tx_builder::TxBuilderError::Other(err.into()),
+                            ));
+                        }
+                        if let Err(err) = super::held_cells::lock_held(
+                            &mut collector,
+                            crate::now_timestamp_as_millis_u64(),
+                        ) {
+                            return Err(FundingError::CkbTxBuilderError(
+                                ckb_sdk::tx_builder::TxBuilderError::Other(err.into()),
+                            ));
+                        }
+                        let mut query = ckb_sdk::traits::CellQueryOptions::new_lock(lock_script);
+                        query.script_search_mode =
+                            Some(ckb_sdk::rpc::ckb_indexer::SearchMode::Exact);
+                        query.secondary_script_len_range =
+                            Some(ckb_sdk::traits::ValueRangeOption::new_exact(0));
+                        query.data_len_range =
+                            Some(ckb_sdk::traits::ValueRangeOption::new_exact(0));
+                        query.min_total_capacity = min_capacity;
+                        let (_cells, total_capacity) =
+                            ckb_sdk::traits::CellCollector::collect_live_cells_async(
+                                &mut collector,
+                                &query,
+                                false,
+                            )
+                            .await
+                            .map_err(|err| {
+                                FundingError::CkbTxBuilderError(
+                                    ckb_sdk::tx_builder::TxBuilderError::Other(err.into()),
+                                )
+                            })?;
+                        Ok(total_capacity)
+                    }
+                    .await;
+                    let _ = reply.send(result);
+                });
             }
             CkbChainMessage::AddFundingTx(tx) => {
                 state.live_cells_exclusion_map.add_funding_tx(&tx);

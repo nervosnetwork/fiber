@@ -71,6 +71,165 @@ pub(crate) fn is_secp_sighash_placeholder_witness(witness: &[u8]) -> bool {
     witness == secp_sighash_placeholder_witness().as_slice()
 }
 
+/// Returns the leading witness index of each distinct CKB input lock-script group.
+///
+/// In a valid CKB transaction, multiple inputs that share the same lock script form one
+/// lock group whose signature lives in the first input's witness slot; subsequent slots
+/// in that group may be empty or omitted.
+pub(crate) fn lock_group_leading_witness_indices(
+    input_lock_scripts: &[packed::Script],
+) -> Vec<usize> {
+    let mut seen_lock_hashes = HashSet::with_capacity(input_lock_scripts.len());
+    let mut leaders = Vec::new();
+    for (idx, script) in input_lock_scripts.iter().enumerate() {
+        if seen_lock_hashes.insert(script.calc_script_hash()) {
+            leaders.push(idx);
+        }
+    }
+    leaders
+}
+
+/// Infers required lock-group leader witness indices from a funding transaction template
+/// when input lock scripts are not available locally (e.g., inside `ChannelActor`).
+///
+/// Index `0` always leads its lock group. Any subsequent index that already holds a
+/// sighash placeholder witness is also treated as a leader.
+pub(crate) fn inferred_funding_tx_required_witness_indices(
+    funding_tx: &packed::Transaction,
+) -> Vec<usize> {
+    let input_count = funding_tx.raw().inputs().len();
+    if input_count == 0 {
+        return Vec::new();
+    }
+    let mut required = vec![0];
+    for idx in 1..input_count {
+        if funding_tx
+            .witnesses()
+            .get(idx)
+            .is_some_and(|w| is_secp_sighash_placeholder_witness(&w.raw_data()))
+        {
+            required.push(idx);
+        }
+    }
+    required
+}
+
+/// Checks whether `witnesses` satisfies completeness for all `required_indices` lock groups
+/// of a transaction with `input_count` inputs and `output_count` outputs, with no sighash
+/// placeholder remaining.
+pub(crate) fn funding_tx_witnesses_complete_for_lock_groups(
+    input_count: usize,
+    output_count: usize,
+    witnesses: &[Vec<u8>],
+    required_indices: &[usize],
+) -> bool {
+    if input_count == 0 {
+        return witnesses.is_empty();
+    }
+    let max_witnesses = input_count.saturating_add(output_count);
+    if witnesses.is_empty() || witnesses.len() > max_witnesses || required_indices.is_empty() {
+        return false;
+    }
+    if witnesses
+        .iter()
+        .any(|w| is_secp_sighash_placeholder_witness(w))
+    {
+        return false;
+    }
+    required_indices.iter().all(|&idx| {
+        witnesses
+            .get(idx)
+            .is_some_and(|w| !w.is_empty() && !is_secp_sighash_placeholder_witness(w))
+    })
+}
+
+/// Checks whether `funding_tx` has complete witnesses for every lock group.
+///
+/// Uses `required_indices` when resolved from input cells, falling back to
+/// [`inferred_funding_tx_required_witness_indices`] otherwise.
+pub(crate) fn funding_tx_witnesses_complete_with_lock_groups(
+    funding_tx: &packed::Transaction,
+    required_indices: Option<&[usize]>,
+) -> bool {
+    let input_count = funding_tx.raw().inputs().len();
+    let output_count = funding_tx.raw().outputs().len();
+    let witnesses: Vec<Vec<u8>> = funding_tx
+        .witnesses()
+        .into_iter()
+        .map(|w| w.unpack())
+        .collect();
+    if input_count == 0 {
+        return funding_tx_witnesses_complete_for_lock_groups(0, output_count, &witnesses, &[]);
+    }
+    let inferred;
+    let req = match required_indices {
+        Some(r) => r,
+        None => {
+            inferred = inferred_funding_tx_required_witness_indices(funding_tx);
+            &inferred
+        }
+    };
+    funding_tx_witnesses_complete_for_lock_groups(input_count, output_count, &witnesses, req)
+}
+
+/// Checks whether `funding_tx` has complete witnesses using inferred lock-group leaders.
+pub(crate) fn funding_tx_witnesses_complete(funding_tx: &packed::Transaction) -> bool {
+    funding_tx_witnesses_complete_with_lock_groups(funding_tx, None)
+}
+
+/// Validates peer-supplied witnesses received in a post-broadcast `TxSignatures` message
+/// using CKB lock-group rules rather than requiring one non-empty witness per input.
+pub(crate) fn validate_post_broadcast_funding_witnesses(
+    funding_tx: &packed::Transaction,
+    candidate_witnesses: &[Vec<u8>],
+    required_indices: Option<&[usize]>,
+) -> Result<(), String> {
+    let input_count = funding_tx.raw().inputs().len();
+    let output_count = funding_tx.raw().outputs().len();
+    if input_count == 0 {
+        return if candidate_witnesses.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Invalid TxSignatures witness count: expected 0, got {}",
+                candidate_witnesses.len()
+            ))
+        };
+    }
+    let max_witnesses = input_count.saturating_add(output_count);
+    if candidate_witnesses.is_empty() || candidate_witnesses.len() > max_witnesses {
+        return Err(format!(
+            "Invalid TxSignatures witness count: expected 1..={max_witnesses}, got {}",
+            candidate_witnesses.len()
+        ));
+    }
+    if candidate_witnesses
+        .iter()
+        .any(|w| is_secp_sighash_placeholder_witness(w))
+    {
+        return Err(
+            "Post-broadcast TxSignatures must not contain placeholder witnesses".to_string(),
+        );
+    }
+    let inferred;
+    let req = match required_indices {
+        Some(r) => r,
+        None => {
+            inferred = inferred_funding_tx_required_witness_indices(funding_tx);
+            &inferred
+        }
+    };
+    if !funding_tx_witnesses_complete_for_lock_groups(
+        input_count,
+        output_count,
+        candidate_witnesses,
+        req,
+    ) {
+        return Err("Post-broadcast TxSignatures missing required lock-group witness".to_string());
+    }
+    Ok(())
+}
+
 /// Funding transaction wrapper.
 ///
 /// It includes extra fields to verify the transaction.
@@ -220,6 +379,10 @@ pub struct FundingRequest {
     pub local_reserved_ckb_amount: u64,
     /// CKB amount to be provided by the remote party.
     pub remote_reserved_ckb_amount: u64,
+    /// Whether the local party sponsors the remote party's reserved CKB amount
+    /// when building the initial funding cell.
+    #[serde(default)]
+    pub sponsor_remote_reserve: bool,
 }
 
 // TODO: trace locked cells
@@ -335,6 +498,17 @@ impl FundingTxBuilder {
                             );
                             FundingError::OverflowError
                         })?;
+                } else if self.request.sponsor_remote_reserve {
+                    ckb_amount = ckb_amount
+                        .checked_add(self.request.remote_reserved_ckb_amount)
+                        .ok_or_else(|| {
+                            debug!(
+                                "Overflow sponsoring remote reserved CKB: local={} + remote={}",
+                                self.request.local_reserved_ckb_amount,
+                                self.request.remote_reserved_ckb_amount
+                            );
+                            FundingError::OverflowError
+                        })?;
                 }
 
                 let udt_output = packed::CellOutput::new_builder()
@@ -388,6 +562,17 @@ impl FundingTxBuilder {
                                 "Overflow combining CKB amounts: local_total={} + remote={} + remote_reserved={}",
                                 ckb_amount,
                                 remote_amount,
+                                self.request.remote_reserved_ckb_amount
+                            );
+                            FundingError::OverflowError
+                        })?;
+                } else if self.request.sponsor_remote_reserve {
+                    ckb_amount = ckb_amount
+                        .checked_add(self.request.remote_reserved_ckb_amount)
+                        .ok_or_else(|| {
+                            debug!(
+                                "Overflow sponsoring remote reserved CKB: local_total={} + remote_reserved={}",
+                                ckb_amount,
                                 self.request.remote_reserved_ckb_amount
                             );
                             FundingError::OverflowError

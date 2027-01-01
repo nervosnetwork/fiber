@@ -622,6 +622,81 @@ fn test_invoice_with_mpp_option() {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
+fn test_invoice_trampoline_route_hint_roundtrip() {
+    let (private_key, public_key) = gen_rand_secp256k1_keypair_tuple();
+    let invoice = InvoiceBuilder::new(Currency::Fibb)
+        .amount(Some(1280))
+        .payment_hash(gen_rand_sha256_hash())
+        .trampoline_route_hint(public_key)
+        .allow_trampoline_routing(true)
+        .build_with_sign(|hash| Secp256k1::new().sign_ecdsa_recoverable(hash, &private_key))
+        .unwrap();
+
+    assert_eq!(invoice.trampoline_route_hint(), Some(&public_key));
+    assert!(invoice.allow_trampoline_routing());
+
+    let encoded = invoice.to_string();
+    let decoded = encoded.parse::<CkbInvoice>().unwrap();
+    assert_eq!(decoded, invoice);
+    assert_eq!(decoded.trampoline_route_hint(), Some(&public_key));
+    assert!(decoded.allow_trampoline_routing());
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn test_invoice_jit_open_fee_roundtrip() {
+    let (private_key, public_key) = gen_rand_secp256k1_keypair_tuple();
+    let lsp: secp256k1::PublicKey = gen_rand_fiber_public_key().into();
+    let invoice = InvoiceBuilder::new(Currency::Fibb)
+        .amount(Some(1280))
+        .payment_hash(gen_rand_sha256_hash())
+        .payee_pub_key(public_key)
+        .trampoline_route_hint(lsp)
+        .jit_open_fee(2_500)
+        .build_with_sign(|hash| Secp256k1::new().sign_ecdsa_recoverable(hash, &private_key))
+        .unwrap();
+
+    assert_eq!(invoice.jit_open_fee(), Some(2_500));
+    assert_eq!(invoice.trampoline_route_hint(), Some(&lsp));
+    let decoded = invoice.to_string().parse::<CkbInvoice>().unwrap();
+    assert_eq!(decoded.jit_open_fee(), Some(2_500));
+    assert_eq!(
+        decoded.trampoline_route_hint(),
+        invoice.trampoline_route_hint()
+    );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn test_invoice_data_try_from_rejects_duplicate_jit_open_fee_and_route_hint() {
+    use fiber_types::gen::invoice as gen_invoice;
+    use fiber_types::InvoiceData;
+
+    let lsp: secp256k1::PublicKey = gen_rand_fiber_public_key().into();
+    let base_data = InvoiceData {
+        timestamp: 1,
+        payment_hash: gen_rand_sha256_hash(),
+        attrs: vec![Attribute::JitOpenFee(10_000), Attribute::JitOpenFee(0)],
+    };
+    let raw: gen_invoice::RawInvoiceData = base_data.into();
+    let err = InvoiceData::try_from(raw).expect_err("duplicate JitOpenFee must fail");
+    assert!(matches!(err, InvoiceError::DuplicatedAttributeKey(_)));
+
+    let hint_data = InvoiceData {
+        timestamp: 1,
+        payment_hash: gen_rand_sha256_hash(),
+        attrs: vec![
+            Attribute::TrampolineRouteHint(lsp),
+            Attribute::TrampolineRouteHint(lsp),
+        ],
+    };
+    let raw_hint: gen_invoice::RawInvoiceData = hint_data.into();
+    let err = InvoiceData::try_from(raw_hint).expect_err("duplicate TrampolineRouteHint must fail");
+    assert!(matches!(err, InvoiceError::DuplicatedAttributeKey(_)));
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
 fn test_invoice_rejects_oversized_fallback_address_and_raw_data() {
     use ckb_types::prelude::{Builder, Entity, Pack};
     use fiber_types::{MAX_FALLBACK_ADDRESS_LENGTH, MAX_INVOICE_DATA_LENGTH};

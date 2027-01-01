@@ -97,6 +97,7 @@ pub struct InvoiceBackend<S> {
     keypair: Option<(PublicKey, SecretKey)>,
     currency: Option<Currency>,
     node_features: Option<FeatureVector>,
+    jit_lsp_pubkey: Option<PublicKey>,
     trampoline_route_hint: Option<PublicKey>,
     /// Hosted tenants must supply `payment_hash` or `payment_preimage` so the
     /// LSP does not generate and store a settle secret.
@@ -123,7 +124,7 @@ impl<S> InvoiceBackend<S> {
         fiber_actor: Option<FiberActorRef>,
         config: Option<FiberConfig>,
     ) -> Self {
-        let (keypair, currency, node_features) = if let Some(config) = config {
+        let (keypair, currency, node_features, jit_lsp_pubkey) = if let Some(config) = config {
             let kp = config
                 .read_or_generate_secret_key()
                 .expect("read or generate secret key");
@@ -143,9 +144,10 @@ impl<S> InvoiceBackend<S> {
                 Some(keypair),
                 Some(currency),
                 Some(config.gen_node_features()),
+                config.jit_lsp_pubkey().map(Into::into),
             )
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
         Self {
             store,
@@ -153,6 +155,7 @@ impl<S> InvoiceBackend<S> {
             keypair,
             currency,
             node_features,
+            jit_lsp_pubkey,
             trampoline_route_hint: None,
             require_client_payment_lock: false,
             _runtime_lease: None,
@@ -293,7 +296,7 @@ where
                     .lsp()
                     .as_ref()
                     .ok_or_else(|| rpc_error("hosted LSP service is not enabled"))?;
-                let (invoice, preimage_opt) = backend.build_invoice(params)?;
+                let (invoice, preimage_opt) = backend.build_invoice(params).await?;
                 crate::lsp::LspInvoiceRegistration::validate_invoice_terms(
                     &invoice,
                     tenant.public_node_id,
@@ -427,7 +430,7 @@ impl<S> InvoiceBackend<S>
 where
     S: InvoiceStore + Send + Sync + 'static,
 {
-    fn build_invoice(
+    async fn build_invoice(
         &self,
         params: NewInvoiceParams,
     ) -> Result<(InternalCkbInvoice, Option<fiber_types::Hash256>), ErrorObjectOwned> {
@@ -508,7 +511,154 @@ where
         };
 
         if let Some(node_id) = self.trampoline_route_hint {
+            // Hosted invoices name Public T and do not quote a JIT open fee.
             invoice_builder = invoice_builder.trampoline_route_hint(node_id);
+        } else {
+            let invoice_udt = params
+                .udt_type_script
+                .clone()
+                .map(ckb_types::packed::Script::from);
+            if params.allow_trampoline_routing != Some(false) {
+                if let Some(lsp_pubkey) = self.jit_lsp_pubkey {
+                    let terms_opt = match &self.fiber_actor {
+                        Some(fiber_actor) => {
+                            let requested_udt = invoice_udt.clone();
+                            let amount = params.amount;
+                            let allow_mpp = params.allow_mpp == Some(true);
+                            let message = |rpc_reply| {
+                                FiberActorMessage::new_command(
+                                    FiberActorCommand::GetJitInvoiceTerms(
+                                        requested_udt,
+                                        amount,
+                                        allow_mpp,
+                                        rpc_reply,
+                                    ),
+                                )
+                            };
+                            handle_actor_call!(fiber_actor, message, params)?
+                        }
+                        None => return error("network actor not initialized"),
+                    };
+                    if let Some(terms) = terms_opt {
+                        if params.allow_mpp == Some(true) {
+                            if !terms.has_ready_channel {
+                                return error(
+                                    "JIT channel invoices do not support multi-part payments",
+                                );
+                            }
+                            if !self
+                                .node_features
+                                .as_ref()
+                                .is_some_and(|features| features.supports_trampoline_routing())
+                            {
+                                return error("Node does not support trampoline routing, please enable trampoline routing feature");
+                            }
+                            invoice_builder = invoice_builder
+                                .trampoline_route_hint(lsp_pubkey)
+                                .allow_trampoline_routing(true);
+                        } else {
+                            if !self
+                                .node_features
+                                .as_ref()
+                                .is_some_and(|features| features.supports_trampoline_routing())
+                            {
+                                return error("Node does not support trampoline routing, please enable trampoline routing feature");
+                            }
+                            if !terms.has_ready_channel {
+                                if let Some(max_amount) = terms.receiver_max_amount {
+                                    if params.amount > max_amount {
+                                        let unit = if invoice_udt.is_some() {
+                                            "units"
+                                        } else {
+                                            "shannons"
+                                        };
+                                        return error(&format!(
+                                            "Invoice amount exceeds the JIT maximum of {} {}",
+                                            max_amount, unit
+                                        ));
+                                    }
+                                }
+                                if invoice_udt.is_none() {
+                                    if terms.self_funded_reserve {
+                                        if params.payment_preimage.is_none()
+                                            && params.payment_hash.is_some()
+                                        {
+                                            return error(
+                                                "Self-funded reserve JIT invoices do not support hold invoices",
+                                            );
+                                        }
+                                        let min_required = terms.min_amount.max(
+                                            u128::from(terms.local_ckb_reserve)
+                                                .saturating_add(if terms.receiver_pays_open_fee {
+                                                    terms.open_fee
+                                                } else {
+                                                    0
+                                                })
+                                                .saturating_add(terms.local_tlc_min_value.max(1)),
+                                        );
+                                        if params.amount < min_required {
+                                            return error(&format!(
+                                                "Invoice amount is below the JIT minimum of {} shannons",
+                                                min_required
+                                            ));
+                                        }
+                                    } else if terms.receiver_pays_open_fee && terms.open_fee > 0 {
+                                        if params.payment_preimage.is_none()
+                                            && params.payment_hash.is_some()
+                                        {
+                                            return error(
+                                                "Receiver-paid open fee JIT invoices do not support hold invoices",
+                                            );
+                                        }
+                                        let min_required = terms.min_amount.max(
+                                            terms
+                                                .open_fee
+                                                .saturating_add(terms.local_tlc_min_value.max(1)),
+                                        );
+                                        if params.amount < min_required {
+                                            return error(&format!(
+                                                "Invoice amount is below the JIT minimum of {} shannons",
+                                                min_required
+                                            ));
+                                        }
+                                    } else if terms.min_amount > 0
+                                        && params.amount < terms.min_amount
+                                    {
+                                        return error(&format!(
+                                            "Invoice amount is below the JIT minimum of {} shannons",
+                                            terms.min_amount
+                                        ));
+                                    }
+                                } else if terms.min_amount > 0 && params.amount < terms.min_amount {
+                                    return error(&format!(
+                                        "Invoice amount is below the JIT minimum of {} units",
+                                        terms.min_amount
+                                    ));
+                                }
+                            }
+                            // A UDT invoice quotes 0. A receiver-paid JIT invoice also omits
+                            // JitOpenFee because the open fee is deducted from the receiver's
+                            // first incoming payment instead of added on the payer side.
+                            // Omit JitOpenFee when open_fee == 0 so standard upstream v0.11.0-rc3 nodes
+                            // can decode and pay via standard TrampolineRouteHint.
+                            let open_fee = if invoice_udt.is_some()
+                                || terms.receiver_pays_open_fee
+                                || terms.has_ready_channel
+                            {
+                                0
+                            } else {
+                                terms.open_fee
+                            };
+                            invoice_builder = invoice_builder
+                                .trampoline_route_hint(lsp_pubkey)
+                                .allow_trampoline_routing(true);
+                            if open_fee > 0 {
+                                invoice_builder = invoice_builder.jit_open_fee(open_fee);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let final_expiry_delta = params.final_expiry_delta.unwrap_or(MIN_TLC_EXPIRY_DELTA);
@@ -568,7 +718,7 @@ where
         &self,
         params: NewInvoiceParams,
     ) -> Result<InvoiceResult, ErrorObjectOwned> {
-        let (invoice, preimage_opt) = self.build_invoice(params)?;
+        let (invoice, preimage_opt) = self.build_invoice(params).await?;
         self.insert_built_invoice(invoice, preimage_opt)
     }
 

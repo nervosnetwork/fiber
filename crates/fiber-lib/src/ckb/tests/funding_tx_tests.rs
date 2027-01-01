@@ -351,6 +351,7 @@ fn test_external_funding_build_ckb_funding_cell() {
         funding_fee_rate: 1000,
         local_reserved_ckb_amount: 6_200_000_000,
         remote_reserved_ckb_amount: 6_200_000_000,
+        sponsor_remote_reserve: false,
     };
 
     let builder = dummy_funding_builder(FundingTx::new(), request.clone(), context.clone());
@@ -380,6 +381,7 @@ fn test_external_funding_build_udt_funding_cell() {
         funding_fee_rate: 1000,
         local_reserved_ckb_amount: 14_200_000_000,
         remote_reserved_ckb_amount: 14_200_000_000,
+        sponsor_remote_reserve: false,
     };
 
     let builder = dummy_funding_builder(FundingTx::new(), request.clone(), context.clone());
@@ -411,6 +413,7 @@ fn test_external_funding_build_ckb_funding_cell_after_remote_added() {
         funding_fee_rate: 1000,
         local_reserved_ckb_amount: 6_200_000_000,
         remote_reserved_ckb_amount: 6_200_000_000,
+        sponsor_remote_reserve: false,
     };
     let existing_funding_output = packed::CellOutput::new_builder()
         .capacity(
@@ -452,6 +455,7 @@ fn test_external_funding_build_udt_funding_cell_after_remote_added() {
         funding_fee_rate: 1000,
         local_reserved_ckb_amount: 14_200_000_000,
         remote_reserved_ckb_amount: 14_200_000_000,
+        sponsor_remote_reserve: false,
     };
     let existing_funding_output = packed::CellOutput::new_builder()
         .capacity(Capacity::shannons(request.local_reserved_ckb_amount).pack())
@@ -495,6 +499,7 @@ fn test_external_funding_build_funding_cell_overflow() {
         funding_fee_rate: 1000,
         local_reserved_ckb_amount: u64::MAX,
         remote_reserved_ckb_amount: u64::MAX,
+        sponsor_remote_reserve: false,
     };
 
     let builder = dummy_funding_builder(FundingTx::new(), request, context);
@@ -522,6 +527,7 @@ fn test_external_funding_build_udt_funding_cell_overflow() {
         funding_fee_rate: 1000,
         local_reserved_ckb_amount: 14_200_000_000,
         remote_reserved_ckb_amount: 14_200_000_000,
+        sponsor_remote_reserve: false,
     };
     let existing_funding_output = packed::CellOutput::new_builder()
         .capacity(Capacity::shannons(request.local_reserved_ckb_amount).pack())
@@ -555,6 +561,7 @@ fn test_external_funding_build_ckb_funding_cell_amount_cast_overflow() {
         funding_fee_rate: 1000,
         local_reserved_ckb_amount: 0,
         remote_reserved_ckb_amount: 0,
+        sponsor_remote_reserve: false,
     };
 
     let builder = dummy_funding_builder(FundingTx::new(), request, context);

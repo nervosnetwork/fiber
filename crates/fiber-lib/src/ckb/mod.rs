@@ -20,7 +20,9 @@ pub use fiber_types::{UdtArgInfo, UdtCellDep, UdtCfgInfos, UdtDep, UdtScript};
 #[cfg(test)]
 pub(crate) use funding::FundingContext;
 pub(crate) use funding::{
-    is_secp_sighash_placeholder_witness, validate_peer_funding_tx_complexity,
+    funding_tx_witnesses_complete, funding_tx_witnesses_complete_with_lock_groups,
+    is_secp_sighash_placeholder_witness, lock_group_leading_witness_indices,
+    validate_peer_funding_tx_complexity, validate_post_broadcast_funding_witnesses,
 };
 pub use funding::{FundingRequest, FundingTx};
 pub use signer::LocalSigner;

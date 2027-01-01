@@ -13,9 +13,13 @@ use ckb_types::prelude::Entity;
 use fiber_store::backend::{BatchWriter, StorageBackend};
 use fiber_types::schema::{
     channel_payment_hashes_key, payment_hash_channel_id_key, CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX,
-    CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX, PUBKEY_CHANNEL_ID_PREFIX,
+    CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX, JIT_PRE_BROADCAST_PREFIX, JIT_RESERVE_CREDIT_PREFIX,
+    PUBKEY_CHANNEL_ID_PREFIX,
 };
-use fiber_types::{ChannelOpeningStatus, ChannelState, Hash256};
+use fiber_types::{
+    ChannelOpeningStatus, ChannelState, Hash256, PersistedJitReserveCredit,
+    PersistedPreBroadcastJit,
+};
 
 use crate::fiber::channel::{ChannelActorState, ChannelOpenRecordStore};
 
@@ -135,11 +139,28 @@ impl<'a> ChannelStates<'a> {
     }
 
     /// Write the channel records without touching the cache.
-    fn write(&self, state: ChannelActorState, write_immutable: bool) {
-        let _index_guard = CHANNEL_INDEX_LOCKS.lock(&state.id);
+    fn write(
+        &self,
+        state: ChannelActorState,
+        write_immutable: bool,
+        credit_update: Option<Option<PersistedJitReserveCredit>>,
+    ) {
+        let channel_id = state.id;
+        let _index_guard = CHANNEL_INDEX_LOCKS.lock(&channel_id);
         let mut batch = self.store.batch();
-        self.stage_payment_hash_index(&mut batch, &state.id, &state.pending_payment_hashes());
+        self.stage_payment_hash_index(&mut batch, &channel_id, &state.pending_payment_hashes());
         stage_channel_actor_state(self.store, &mut batch, state, write_immutable);
+        if let Some(credit_opt) = credit_update {
+            let key = [&[JIT_RESERVE_CREDIT_PREFIX], channel_id.as_ref()].concat();
+            match credit_opt {
+                Some(record) => {
+                    batch.put(key, serialize_to_vec(&record, "JitReserveCredit"));
+                }
+                None => {
+                    batch.delete(key);
+                }
+            }
+        }
         batch.commit();
     }
 
@@ -166,6 +187,7 @@ impl<'a> ChannelStates<'a> {
             batch.delete([&[CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX], outpoint.as_slice()].concat());
         }
         batch.delete([&[CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX], id.as_ref()].concat());
+        batch.delete([&[JIT_RESERVE_CREDIT_PREFIX], id.as_ref()].concat());
         batch.commit();
     }
 
@@ -186,21 +208,48 @@ impl<'a> ChannelStates<'a> {
     /// with one already there: a channel whose first write is already established (a fixture, or a
     /// caller that lost the opening write) would leave a record that cannot be read back.
     pub(super) fn insert(&self, state: ChannelActorState) {
-        self.insert_with(state, false)
+        self.insert_with(state, false, None)
+    }
+
+    /// Persist a channel state and optionally update/delete its JIT reserve credit
+    /// record atomically in the same batch.
+    pub(super) fn insert_with_jit_credit(
+        &self,
+        state: ChannelActorState,
+        credit_update: Option<Option<PersistedJitReserveCredit>>,
+    ) {
+        self.insert_with(state, false, credit_update)
+    }
+
+    /// Persist a channel state after finalizing `funding_tx` witnesses on an established
+    /// pre-broadcast JIT channel, refreshing both the mutable and immutable records atomically.
+    pub(super) fn update_funding_tx(&self, state: ChannelActorState) {
+        #[cfg(debug_assertions)]
+        if state.state.is_established() {
+            super::store_impl::debug_assert_only_funding_tx_witnesses_changed(
+                self.store, &state.id, &state,
+            );
+        }
+        self.insert_with(state, true, None)
     }
 
     /// Test-only write that always refreshes the fixed record, in the same batch as the mutable
     /// one, so a fixture may inject a fixed field of an established channel.
     #[cfg(any(test, feature = "sample", feature = "bench"))]
     pub(super) fn insert_for_test(&self, state: ChannelActorState) {
-        self.insert_with(state, true)
+        self.insert_with(state, true, None)
     }
 
-    fn insert_with(&self, mut state: ChannelActorState, force_immutable: bool) {
+    fn insert_with(
+        &self,
+        mut state: ChannelActorState,
+        force_immutable: bool,
+        credit_update: Option<Option<PersistedJitReserveCredit>>,
+    ) {
         state.clear_local_signer_material();
         let write_immutable = force_immutable || !state.state.is_established();
         let Some(cache) = self.cache else {
-            return self.write(state, write_immutable);
+            return self.write(state, write_immutable, credit_update);
         };
         // Only a ready channel is cached: its id is final (a channel id changes once, during the
         // opening handshake) and its record is what the message path reads back.
@@ -218,13 +267,13 @@ impl<'a> ChannelStates<'a> {
                 let cached = cache
                     .has_room(&slot)
                     .then(|| channel_cache_snapshot(&state));
-                self.write(state, write_immutable);
+                self.write(state, write_immutable, credit_update);
                 if let Some(cached) = cached {
                     cache.install(&mut slot, cached);
                 }
             } else {
                 cache.unpublish(&mut slot);
-                self.write(state, write_immutable);
+                self.write(state, write_immutable, credit_update);
             }
         }
         cache.discard_if_empty(&key);
@@ -302,6 +351,7 @@ impl<'a> ChannelStates<'a> {
         }
         // `new_id` did not exist before this batch, so it needs both records whatever the state is.
         let new_id = state.id;
+        let remote_reserved_ckb_amount = state.remote_reserved_ckb_amount;
         stage_channel_actor_state(self.store, &mut batch, state, true);
         // Atomically re-key any persisted opening records alongside the channel state so a
         // restart between ChannelActor's final-ID write and NetworkActor's event handling
@@ -322,6 +372,18 @@ impl<'a> ChannelStates<'a> {
                 opening
             });
         stage_move_channel_open_records(&mut batch, old_id, open_record, tenant_opening);
+        let old_pb_key = [&[JIT_PRE_BROADCAST_PREFIX], old_id.as_ref()].concat();
+        if let Some(raw_pb) = self.store.get(&old_pb_key) {
+            let mut pb: PersistedPreBroadcastJit =
+                deserialize_from(raw_pb.as_ref(), "PreBroadcastJit");
+            pb.channel_id = new_id;
+            pb.reserve_ckb = pb.reserve_ckb.min(remote_reserved_ckb_amount);
+            batch.delete(old_pb_key);
+            batch.put(
+                [&[JIT_PRE_BROADCAST_PREFIX], new_id.as_ref()].concat(),
+                serialize_to_vec(&pb, "PreBroadcastJit"),
+            );
+        }
         batch.commit();
     }
 

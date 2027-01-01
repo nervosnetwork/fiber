@@ -22,6 +22,11 @@
 //! | 224          | Hash256              | ChannelData                 |
 //! | 201          | Hash256              | ChannelOpenRecord           |
 //! | 202          | (singleton)          | TenantChannelOpening        |
+//! | 203          | (singleton)          | PersistedJit                |
+//! | 204          | Hash256              | PersistedPreBroadcastJit    |
+//! | 205          | Hash256              | PersistedJitReserveCredit   |
+//! | 206          | Pubkey               | PersistedJitPeerRegistrations |
+//! | 207          | Hash256              | PersistedJitOfflineHold     |
 //! | 232          | Payment_hash         | CchOrder                    |
 //! | 233          | Payment_hash         | CchReceiveBtcOrderCreation  |
 //! | 234          | Payment_hash         | CchSendBtcOrderCreation    |
@@ -59,6 +64,16 @@ pub const WATCHTOWER_TLC_SETTLED_PREFIX: u8 = 200;
 pub const CHANNEL_OPEN_RECORD_PREFIX: u8 = 201;
 /// Single pending or frozen opening in a tenant's namespaced store.
 pub const TENANT_CHANNEL_OPENING_PREFIX: u8 = 202;
+/// One blob of in-flight JIT opens, queues, and channel reservations.
+pub const JIT_TRACKING_PREFIX: u8 = 203;
+/// LSP-side pre-broadcast JIT reserve-carve-out state keyed by channel id.
+pub const JIT_PRE_BROADCAST_PREFIX: u8 = 204;
+/// Receiver-side JIT reserve credit and 0-conf confirmation gate keyed by channel id.
+pub const JIT_RESERVE_CREDIT_PREFIX: u8 = 205;
+/// Persisted per-peer JIT registrations with TTL metadata keyed by receiver pubkey.
+pub const JIT_PERSISTED_REGISTRATION_PREFIX: u8 = 206;
+/// Persisted offline hold record for an incoming trampoline payment keyed by payment hash.
+pub const JIT_OFFLINE_HOLD_PREFIX: u8 = 207;
 /// Original keys and bytes of safely retired V1 records; never loaded by the V2 runtime.
 pub const ARCHIVED_V1_PREFIX: u8 = 240;
 #[cfg(feature = "watchtower")]

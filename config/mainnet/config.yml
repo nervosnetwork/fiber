@@ -11,8 +11,8 @@ fiber:
   # Disable automatic peer reconnect backoff after disconnects.
   # enable_peer_reconnect_backoff: true
   # Every store write waits for the disk. Slower, but a power loss cannot lose the last writes.
-  # A node that holds others' funds should turn it on.
-  # store_sync_writes: false
+  # Default is off. Uncomment on a node that holds others' funds, including a JIT liquidity node.
+  # store_sync_writes: true
   # How many channel states to keep in the in-memory read cache. 0 disables the cache.
   # store_channel_cache_capacity: 4096
   bootnode_addrs:
@@ -24,6 +24,34 @@ fiber:
     # Please change the ip to your public ip accordingly, and make sure the port is open and reachable from the internet.
     # - "/ip4/YOUR-FIBER-NODE-PUBLIC-IP/tcp/8228"
   chain: mainnet
+
+  ## Just-in-time (JIT) channels (CKB amounts in shannons; UDT in token units).
+  ## Uncomment one role below. UDT entries reference `ckb.udt_whitelist` by `name`.
+  ##
+  ## Liquidity node (LSP):
+  # jit:
+  #   service_enabled: true
+  #   open_fee: 1000
+  #   min_amount: 100000000
+  #   max_funding: 100000000000
+  #   inbound_cushion: 0
+  #   max_inflight_opens: 8
+  #   self_funded_reserve: false
+  #   ## Ensure `max_inbound_peers` is sized generously for expected concurrent JIT receivers.
+  #   udts:
+  #     - name: USDI
+  #       min_amount: 1000000
+  #       max_funding: 1000000000
+  #       ckb_capacity: 20000000000
+  ##
+  ## Receiver (supports CKB and/or multiple whitelisted UDTs in one session):
+  # jit:
+  #   lsp_pubkey: "PASTE_LIQUIDITY_NODE_PUBKEY"
+  #   max_open_fee: 1000
+  #   max_amount: 100000000000
+  #   udts:
+  #     - name: USDI
+  #       max_amount: 1000000000
 
   ## SOCKS5 proxy settings
   ## Uncomment to route all outbound P2P connections through a SOCKS5 proxy (e.g. Tor).

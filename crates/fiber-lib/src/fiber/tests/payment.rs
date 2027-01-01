@@ -201,7 +201,12 @@ async fn test_review_late_update_preserves_trampoline_error_packet() {
     relay
         .network_actor
         .send_message(NetworkActorMessage::new_event(
-            FiberActorEvent::PaymentActorStopped(hash.into(), old.get_id(), Some(packet)),
+            FiberActorEvent::PaymentActorStopped(
+                hash.into(),
+                old.get_id(),
+                Some(packet),
+                Default::default(),
+            ),
         ))
         .unwrap();
     wait_until(|| {
@@ -295,7 +300,12 @@ async fn test_review_payment_actor_panic_does_not_loop() {
     payer
         .network_actor
         .send_message(NetworkActorMessage::new_event(
-            FiberActorEvent::PaymentActorStopped(hash.into(), old.get_id(), None),
+            FiberActorEvent::PaymentActorStopped(
+                hash.into(),
+                old.get_id(),
+                None,
+                Default::default(),
+            ),
         ))
         .unwrap();
     let current = ractor::call_t!(

@@ -40,11 +40,13 @@ use crate::utils::actor::ActorHandleLogGuard;
 use crate::utils::arithmetic::{
     checked_add_u128, checked_add_u64, checked_sub_u128, checked_sub_u64, ArithmeticError,
 };
-use crate::utils::payment::is_invoice_fulfilled;
+use crate::utils::payment::is_invoice_fulfilled_with_jit_credit;
 use crate::{
     ckb::{
         contracts::{get_cell_deps, get_script_by_contract, Contract},
-        is_secp_sighash_placeholder_witness, validate_peer_funding_tx_complexity, FundingRequest,
+        funding_tx_witnesses_complete, is_secp_sighash_placeholder_witness,
+        validate_peer_funding_tx_complexity, validate_post_broadcast_funding_witnesses,
+        FundingRequest,
     },
     fiber::{
         config::{DEFAULT_MIN_SHUTDOWN_FEE, MAX_PAYMENT_TLC_EXPIRY_LIMIT, MIN_TLC_EXPIRY_DELTA},
@@ -93,11 +95,12 @@ use fiber_types::{
     IncomingCommitmentV2, LastAppliedChannelSignature, Musig2SignableContent, Musig2SigningContent,
     NegotiatingFundingFlags, NoncePurpose, NoncePurposeV2, NonceSlot, OutboundTlcStatus,
     OutgoingCommitmentV2, PaymentCustomRecords, PeeledPaymentOnionPacket, PendingNotifySettleTlc,
-    PrevTlcInfo, Privkey, Pubkey, PublicChannelInfo, RemoveTlcFulfill, RemoveTlcReason,
-    RetryableTlcOperation, RevocationData, SettlementData, SettlementKey, SettlementTlc,
-    ShutdownSettlementRecord, ShuttingDownFlags, SignatureRequestId, SigningCommitmentFlags,
-    SigningNonceV2, SubmitSignatureOutcome, TLCId, TlcErr, TlcErrPacket, TlcErrorCode, TlcInfo,
-    TlcStatus, V2NonceBinding, WatchChannelKeys, INITIAL_COMMITMENT_NUMBER, NO_SHARED_SECRET,
+    PersistedJitReserveCredit, PersistedPreBroadcastJit, PrevTlcInfo, Privkey, Pubkey,
+    PublicChannelInfo, RemoveTlcFulfill, RemoveTlcReason, RetryableTlcOperation, RevocationData,
+    SettlementData, SettlementKey, SettlementTlc, ShutdownSettlementRecord, ShuttingDownFlags,
+    SignatureRequestId, SigningCommitmentFlags, SigningNonceV2, SubmitSignatureOutcome, TLCId,
+    TlcErr, TlcErrPacket, TlcErrorCode, TlcInfo, TlcStatus, V2NonceBinding, WatchChannelKeys,
+    INITIAL_COMMITMENT_NUMBER, NO_SHARED_SECRET,
 };
 use molecule::prelude::{Builder, Entity};
 use musig2::{
@@ -252,6 +255,15 @@ pub struct TlcNotification {
 pub enum ChannelCommand {
     TxCollaborationCommand(TxCollaborationCommand),
     FundingTxSigned(Transaction, RpcReplyPort<Result<(), String>>),
+    /// Transition an LSP-side pre-broadcast JIT channel into 0-conf ready without broadcasting funding_tx.
+    EnterPreBroadcastJitReady {
+        payment_hash: Hash256,
+        reserve_ckb: u64,
+        reply: RpcReplyPort<Result<(), String>>,
+    },
+    /// Synchronously abandon an unauthorized pre-broadcast JIT channel, or return `Ok(false)`
+    /// if a valid preimage already authorized broadcast (preventing timeout/fulfill races).
+    AbandonPreBroadcastJit(RpcReplyPort<Result<bool, ProcessingChannelError>>),
     CommitmentSigned(Option<RpcReplyPort<Result<(), String>>>),
     GetSigningStatus(RpcReplyPort<ChannelSigningStatus>),
     /// Reply with the Add result after persisting any accepted TLC or queued Add.
@@ -292,6 +304,12 @@ impl Display for ChannelCommand {
         match self {
             ChannelCommand::TxCollaborationCommand(_) => write!(f, "TxCollaborationCommand"),
             ChannelCommand::FundingTxSigned(_, _) => write!(f, "FundingTxSigned"),
+            ChannelCommand::EnterPreBroadcastJitReady { .. } => {
+                write!(f, "EnterPreBroadcastJitReady")
+            }
+            ChannelCommand::AbandonPreBroadcastJit(_) => {
+                write!(f, "AbandonPreBroadcastJit")
+            }
             ChannelCommand::CommitmentSigned(_) => write!(f, "CommitmentSigned"),
             ChannelCommand::GetSigningStatus(_) => write!(f, "GetSigningStatus"),
             ChannelCommand::AddTlc(_, _) => write!(f, "AddTlc"),
@@ -326,6 +344,7 @@ impl ChannelCommand {
         match self {
             ChannelCommand::CommitmentSigned(Some(port)) => Some(port),
             ChannelCommand::FundingTxSigned(_, port) => Some(port),
+            ChannelCommand::EnterPreBroadcastJitReady { reply, .. } => Some(reply),
             ChannelCommand::Shutdown(_, port) => Some(port),
             ChannelCommand::Update(_, port) => Some(port),
             _ => None,
@@ -487,6 +506,24 @@ pub struct ChannelEphemeralConfig {
     /// Online shutdown/closing peer-response wait already accrued before disconnecting, tracked
     /// independently from commitment-ack wait.
     pub paused_close_peer_response_wait_ms: u64,
+    /// When set, this outbound channel may sponsor the remote peer's `reserved_ckb_amount`
+    /// (up to this many shannons) when the remote peer contributes zero funding.
+    pub sponsor_remote_reserve_max_ckb: Option<u64>,
+    /// When true, this outbound channel is a pre-broadcast JIT reserve-carve-out open:
+    /// `OpenChannelV2` sets `ChannelFlags::JIT_RESERVE_CARVE_OUT` and the LSP withholds
+    /// signing and broadcasting `funding_tx` until the initial JIT TLC fulfills with the preimage.
+    pub pre_broadcast_jit: bool,
+    /// When true, this outbound channel is an LSP-initiated JIT open that requires
+    /// `AcceptChannelV2.funding_amount == 0`.
+    pub require_zero_remote_funding: bool,
+    /// When true, apply tighter per-phase funding-setup timeouts for JIT opens.
+    pub jit_setup_phase_timeouts: bool,
+    /// When true, this inbound channel was authorized as a JIT reserve-carve-out open
+    /// from the registered LSP. Set only on the `JitInboundOpen::Accept` path.
+    pub accept_jit_reserve_carve_out: bool,
+    /// One-time receiver-paid JIT open fee (in shannons) authorized on an inbound
+    /// `JitInboundOpen::Accept` CKB channel.
+    pub jit_open_fee_credit: u64,
 }
 
 impl Default for ChannelEphemeralConfig {
@@ -498,6 +535,12 @@ impl Default for ChannelEphemeralConfig {
             external_funding: Default::default(),
             paused_ack_peer_response_wait_ms: 0,
             paused_close_peer_response_wait_ms: 0,
+            sponsor_remote_reserve_max_ckb: None,
+            pre_broadcast_jit: false,
+            require_zero_remote_funding: false,
+            jit_setup_phase_timeouts: false,
+            accept_jit_reserve_carve_out: false,
+            jit_open_fee_credit: 0,
         }
     }
 }
@@ -583,10 +626,20 @@ where
         self.remote_pubkey
     }
 
+    fn persist_channel_state(&self, state: &mut ChannelActorState) {
+        if std::mem::take(&mut state.jit_reserve_credit_dirty) {
+            let credit = state.current_persisted_jit_reserve_credit();
+            self.store
+                .insert_channel_actor_state_with_jit_credit(state.clone(), Some(credit));
+        } else {
+            self.store.insert_channel_actor_state(state.clone());
+        }
+    }
+
     fn persist_state_and_publish_pending_effects(&self, state: &mut ChannelActorState) {
         let count = std::mem::take(&mut state.pending_remove_effects_v2);
         let signing_update = self.signing_events.prepare(state);
-        self.store.insert_channel_actor_state(state.clone());
+        self.persist_channel_state(state);
         signing_update.publish();
         let updated_payments = std::mem::take(&mut state.pending_payment_notifications);
         for payment_hash in updated_payments {
@@ -775,6 +828,7 @@ where
                                 state.local_reserved_ckb_amount,
                                 state.remote_reserved_ckb_amount,
                                 state.funding_fee_rate,
+                                state.should_sponsor_remote_reserve(),
                             ),
                         ))
                         .expect(ASSUME_NETWORK_ACTOR_ALIVE);
@@ -943,6 +997,69 @@ where
                         )));
                     }
                     ChannelState::AwaitingTxSignatures(_) => {}
+                    ChannelState::ChannelReady | ChannelState::ShuttingDown(_)
+                        if state.is_acceptor
+                            && state.awaiting_funding_confirmation
+                            && state.latest_commitment_transaction().is_some() =>
+                    {
+                        let Some(funding_tx) = state.funding_tx.clone() else {
+                            return Err(ProcessingChannelError::InvalidState(format!(
+                                "Received post-broadcast TxSignatures in {:?} without funding transaction",
+                                state.state
+                            )));
+                        };
+                        if let Err(err) = validate_post_broadcast_funding_witnesses(
+                            &funding_tx,
+                            &tx_signatures.witnesses,
+                            None,
+                        ) {
+                            return Err(ProcessingChannelError::InvalidParameter(err));
+                        }
+                        let existing_witnesses: Vec<Vec<u8>> = funding_tx
+                            .witnesses()
+                            .into_iter()
+                            .map(|w| w.unpack())
+                            .collect();
+                        let existing_complete = !funding_tx.raw().inputs().is_empty()
+                            && funding_tx_witnesses_complete(&funding_tx);
+                        if existing_complete {
+                            if existing_witnesses == tx_signatures.witnesses {
+                                return Ok(());
+                            }
+                            return Err(ProcessingChannelError::InvalidState(
+                                "Refusing to overwrite already-complete funding witnesses"
+                                    .to_string(),
+                            ));
+                        }
+                        let new_witnesses: Vec<_> = tx_signatures
+                            .witnesses
+                            .into_iter()
+                            .map(|x| x.pack())
+                            .collect();
+                        let updated_tx = funding_tx
+                            .as_advanced_builder()
+                            .set_witnesses(new_witnesses)
+                            .build()
+                            .data();
+                        state.funding_tx = Some(updated_tx.clone());
+                        state.funding_tx_broadcast = true;
+                        self.store.update_channel_funding_tx(state.clone());
+                        self.network
+                            .send_message(FiberActorMessage::new_event(
+                                FiberActorEvent::FundingTransactionPending(
+                                    updated_tx,
+                                    state.must_get_funding_transaction_outpoint(),
+                                    state.get_id(),
+                                ),
+                            ))
+                            .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+                        return Ok(());
+                    }
+                    ChannelState::ChannelReady | ChannelState::ShuttingDown(_)
+                        if state.is_acceptor && state.funding_tx_confirmed_at.is_some() =>
+                    {
+                        return Ok(());
+                    }
                     ChannelState::AwaitingChannelReady(_)
                         if state.should_local_send_tx_signatures_first()
                             && state.latest_commitment_transaction().is_some() =>
@@ -1110,13 +1227,17 @@ where
                     } else {
                         new_witnesses
                     };
-                    state.funding_tx = Some(
-                        funding_tx
-                            .as_advanced_builder()
-                            .set_witnesses(witnesses)
-                            .build()
-                            .data(),
-                    );
+                    let updated_tx = funding_tx
+                        .as_advanced_builder()
+                        .set_witnesses(witnesses)
+                        .build()
+                        .data();
+                    if !updated_tx.raw().inputs().is_empty()
+                        && funding_tx_witnesses_complete(&updated_tx)
+                    {
+                        state.funding_tx_broadcast = true;
+                    }
+                    state.funding_tx = Some(updated_tx);
                     self.network
                         .send_message(FiberActorMessage::new_event(
                             FiberActorEvent::FundingTransactionPending(
@@ -1143,6 +1264,11 @@ where
                     ChannelState::AwaitingChannelReady(_) => true,
                     ChannelState::AwaitingTxSignatures(flags) => {
                         flags.contains(AwaitingTxSignaturesFlags::TX_SIGNATURES_SENT)
+                            || (state.is_acceptor
+                                && state.jit_reserve_credit_remaining > 0
+                                && state.awaiting_funding_confirmation
+                                && flags
+                                    .contains(AwaitingTxSignaturesFlags::OUR_TX_SIGNATURES_SENT))
                     }
                     _ => false,
                 };
@@ -1176,12 +1302,23 @@ where
                 session.remote_ready = Some(packed);
                 session.remote_nonce = Some(ready.next_commitment_nonce);
 
+                let mut send_zero_conf_ready_reply = false;
                 let flags = match state.state {
                     ChannelState::ChannelReady => return Ok(()),
                     ChannelState::AwaitingTxSignatures(flags)
                         if flags.contains(AwaitingTxSignaturesFlags::TX_SIGNATURES_SENT) =>
                     {
                         AwaitingChannelReadyFlags::empty()
+                    }
+                    ChannelState::AwaitingTxSignatures(flags)
+                        if state.is_acceptor
+                            && state.jit_reserve_credit_remaining > 0
+                            && state.awaiting_funding_confirmation
+                            && flags
+                                .contains(AwaitingTxSignaturesFlags::OUR_TX_SIGNATURES_SENT) =>
+                    {
+                        send_zero_conf_ready_reply = true;
+                        AwaitingChannelReadyFlags::OUR_CHANNEL_READY
                     }
                     ChannelState::AwaitingChannelReady(flags) => flags,
                     _ => {
@@ -1191,6 +1328,10 @@ where
                         )));
                     }
                 };
+                if send_zero_conf_ready_reply {
+                    let own_ready = state.ready_wire_message()?;
+                    state.send_message_to_peer(own_ready);
+                }
                 let flags = flags | AwaitingChannelReadyFlags::THEIR_CHANNEL_READY;
                 state.update_state(ChannelState::AwaitingChannelReady(flags));
                 state.maybe_channel_is_ready(myself);
@@ -1220,7 +1361,24 @@ where
             }
 
             FiberChannelMessage::TxAbort(tx_abort) => {
-                if state.state.can_abort_funding()
+                let has_complete_funding_witnesses = state.funding_tx.as_ref().is_some_and(|tx| {
+                    !tx.raw().inputs().is_empty() && funding_tx_witnesses_complete(tx)
+                });
+                let has_active_or_fulfilled_received_tlc =
+                    state.tlc_state.received_tlcs.tlcs.iter().any(|tlc| {
+                        !matches!(tlc.removed_reason, Some(RemoveTlcReason::RemoveTlcFail(_)))
+                    });
+                let pre_broadcast_abortable = state.is_acceptor
+                    && state.awaiting_funding_confirmation
+                    && state.jit_reserve_credit_remaining > 0
+                    && state.funding_tx_confirmed_at.is_none()
+                    && state.to_local_amount == 0
+                    && !state.local_funding_inputs_added
+                    && !has_complete_funding_witnesses
+                    && !has_active_or_fulfilled_received_tlc
+                    && state.jit_credit_reserved_tlc.is_none()
+                    && state.jit_applied_credit.is_none();
+                if (state.state.can_abort_funding() || pre_broadcast_abortable)
                     && !state.has_submitted_local_external_funding()
                     && state.funding_tx_confirmed_at.is_none()
                 {
@@ -1242,6 +1400,12 @@ where
                     state.funding_abort_detail = Some(detail.clone());
                     self.store
                         .persist_channel_open_failure_detail(&state.get_id(), detail);
+                    self.store.delete_jit_reserve_credit(&state.get_id());
+                    state.jit_reserve_credit_remaining = 0;
+                    state.awaiting_funding_confirmation = false;
+                    state.jit_credit_reserved_tlc = None;
+                    state.jit_applied_credit = None;
+                    state.jit_reserve_credit_dirty = false;
                     state.update_state(ChannelState::Closed(CloseFlags::FUNDING_ABORTED));
                     myself.stop(Some("Funding abort".to_string()));
                 }
@@ -1552,8 +1716,28 @@ where
             _ => {
                 let is_mpp = invoice.allow_mpp();
                 let has_preimage = self.store.get_preimage(&tlc.payment_hash).is_some();
+                let has_invoice_preimage = self.store.has_invoice_preimage(&tlc.payment_hash);
+                let available_credit = state.available_jit_credit_for_tlc(
+                    tlc.id(),
+                    tlc.payment_hash,
+                    Some(&invoice),
+                    has_invoice_preimage,
+                );
 
-                if !is_mpp && !is_invoice_fulfilled(&invoice, std::iter::once(&tlc)) {
+                if (state.jit_reserve_credit_remaining > 0 || state.awaiting_funding_confirmation)
+                    && !has_preimage
+                {
+                    RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+                        TlcErr::new(TlcErrorCode::TemporaryNodeFailure),
+                        &tlc.shared_secret,
+                    ))
+                } else if !is_mpp
+                    && !is_invoice_fulfilled_with_jit_credit(
+                        &invoice,
+                        std::iter::once(&tlc),
+                        available_credit,
+                    )
+                {
                     // Single path with insufficient amount
                     RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
                         TlcErr::new(TlcErrorCode::FinalIncorrectTlcAmount),
@@ -1786,6 +1970,12 @@ where
                 last_hop_inner_onion,
             )?;
         } else {
+            if state.awaiting_funding_confirmation || state.jit_reserve_credit_remaining > 0 {
+                return Err(ProcessingChannelError::InvalidState(
+                    "Pre-confirmation or reserve-credit JIT channel cannot forward TLCs"
+                        .to_string(),
+                ));
+            }
             let min_forward_expiry = peeled_onion_packet
                 .current
                 .expiry
@@ -1842,6 +2032,14 @@ where
         let mut final_custom_records = peeled_onion_packet.current.custom_records.clone();
         let mut mpp_record = peeled_packet_mpp_custom_records(peeled_onion_packet);
 
+        let has_invoice_preimage = self.store.has_invoice_preimage(&payment_hash);
+        let jit_credit = u128::from(state.available_jit_credit_for_tlc(
+            add_tlc.id(),
+            payment_hash,
+            invoice.as_ref(),
+            has_invoice_preimage,
+        ));
+        let mut needs_credit_reservation = false;
         if let Some(TrampolineHopPayload::Final {
             final_amount,
             final_tlc_expiry_delta,
@@ -1850,10 +2048,34 @@ where
         }) = last_hop_inner_onion
         {
             let inner_mpp_record = custom_records.as_ref().and_then(BasicMppPaymentData::read);
-            let final_amount_matches = inner_mpp_record
-                .as_ref()
-                .map(|record| record.total_amount == final_amount && add_tlc.amount <= final_amount)
-                .unwrap_or(add_tlc.amount == final_amount);
+            let allow_mpp = invoice.as_ref().is_some_and(|inv| inv.allow_mpp());
+            let final_amount_matches = if let Some(record) = inner_mpp_record.as_ref() {
+                if allow_mpp {
+                    record.total_amount == final_amount && add_tlc.amount <= final_amount
+                } else if record.total_amount != final_amount {
+                    false
+                } else if add_tlc.amount == final_amount {
+                    true
+                } else if jit_credit > 0
+                    && add_tlc.amount < final_amount
+                    && add_tlc.amount.saturating_add(jit_credit) >= final_amount
+                {
+                    needs_credit_reservation = true;
+                    true
+                } else {
+                    false
+                }
+            } else if add_tlc.amount == final_amount {
+                true
+            } else if jit_credit > 0
+                && add_tlc.amount < final_amount
+                && add_tlc.amount.saturating_add(jit_credit) >= final_amount
+            {
+                needs_credit_reservation = true;
+                true
+            } else {
+                false
+            };
 
             if forward_amount != add_tlc.amount || !final_amount_matches {
                 error!(
@@ -1913,6 +2135,19 @@ where
             }
         }
 
+        let available_jit_credit = state.available_jit_credit_for_tlc(
+            add_tlc.id(),
+            payment_hash,
+            invoice.as_ref(),
+            has_invoice_preimage,
+        );
+        let tlc_amount_for_reservation = add_tlc.amount;
+        let invoice_needs_credit = invoice.as_ref().is_some_and(|inv| {
+            !inv.allow_mpp()
+                && inv
+                    .amount
+                    .is_some_and(|amt| tlc_amount_for_reservation < amt)
+        });
         let Some(tlc) = state.tlc_state.get_mut(&add_tlc.tlc_id) else {
             return Err(ProcessingChannelError::InternalError(
                 "TLC not found in state".to_string(),
@@ -1957,6 +2192,19 @@ where
 
                 tlc.payment_secret = Some(record.payment_secret);
                 tlc.total_amount = Some(record.total_amount);
+                if !invoice.allow_mpp() {
+                    if !is_invoice_fulfilled_with_jit_credit(
+                        invoice,
+                        std::iter::once(&*tlc),
+                        available_jit_credit,
+                    ) {
+                        error!("invoice is not fulfilled for payment: {:?}", payment_hash);
+                        return Err(ProcessingChannelError::FinalIncorrectHTLCAmount);
+                    }
+                    if invoice_needs_credit && available_jit_credit > 0 {
+                        needs_credit_reservation = true;
+                    }
+                }
             }
             (Some(invoice), None) => {
                 if invoice.allow_mpp() || invoice.payment_secret().is_some() {
@@ -1968,9 +2216,16 @@ where
                         "missing MPP payment data".to_string(),
                     ));
                 }
-                if !is_invoice_fulfilled(invoice, std::iter::once(&*tlc)) {
+                if !is_invoice_fulfilled_with_jit_credit(
+                    invoice,
+                    std::iter::once(&*tlc),
+                    available_jit_credit,
+                ) {
                     error!("invoice is not fulfilled for payment: {:?}", payment_hash);
                     return Err(ProcessingChannelError::FinalIncorrectHTLCAmount);
+                }
+                if invoice_needs_credit && available_jit_credit > 0 {
+                    needs_credit_reservation = true;
                 }
             }
             (None, Some(_)) => {
@@ -1983,10 +2238,19 @@ where
                 // single path payment with keysend
             }
         }
-
         if invoice.is_some() && final_payment_preimage.is_some() {
             error!(
                 "onion-supplied preimage is not allowed for invoice payment: {:?}",
+                payment_hash
+            );
+            return Err(ProcessingChannelError::FinalIncorrectPreimage);
+        }
+
+        if (state.jit_reserve_credit_remaining > 0 || state.awaiting_funding_confirmation)
+            && (invoice.is_none() || !self.store.has_invoice_preimage(&add_tlc.payment_hash))
+        {
+            error!(
+                "refusing pre-confirmation or reserve-carve-out TLC without non-hold invoice preimage: {:?}",
                 payment_hash
             );
             return Err(ProcessingChannelError::FinalIncorrectPreimage);
@@ -2022,6 +2286,11 @@ where
             // Preimage is required for TLC without associated invoice.
             error!("preimage is not found for payment hash: {:?}", payment_hash);
             return Err(ProcessingChannelError::FinalIncorrectPaymentHash);
+        }
+
+        if needs_credit_reservation {
+            state.jit_credit_reserved_tlc = Some((add_tlc.id(), payment_hash));
+            state.jit_reserve_credit_dirty = true;
         }
 
         Ok(())
@@ -2093,6 +2362,29 @@ where
                 )))
             };
         }
+        if state.is_acceptor
+            && state.awaiting_funding_confirmation
+            && (add_tlc.tlc_id != 0 || state.tlc_state.received_tlcs.next_tlc_id != 0)
+        {
+            return Err(ProcessingChannelError::InvalidState(
+                "Pre-confirmation JIT channel only accepts a single incoming TLC until funding confirms"
+                    .to_string(),
+            ));
+        }
+        if state.is_acceptor
+            && state.jit_reserve_credit_remaining > 0
+            && state
+                .tlc_state
+                .received_tlcs
+                .tlcs
+                .iter()
+                .any(|tlc| tlc.removed_confirmed_at.is_none())
+        {
+            return Err(ProcessingChannelError::InvalidState(
+                "JIT channel with unconsumed reserve credit only accepts a single active incoming TLC"
+                    .to_string(),
+            ));
+        }
         state.check_insert_tlc(&tlc_info)?;
         state.tlc_state.add_received_tlc(tlc_info);
         state.increment_next_received_tlc_id();
@@ -2142,6 +2434,38 @@ where
             // so we can send setttlement transaction to get money when necessary
             // the preimage must be valid since we have checked it in check_remove_tlc_with_reason
             self.store_preimage(payment_hash, payment_preimage);
+            // Atomically persist pre-broadcast JIT broadcast authorization before notifying
+            // PaymentActor / NetworkActor so a timeout or restart race can never abort the
+            // receiver's channel while settling upstream with this preimage.
+            let persisted_pb = self.store.get_pre_broadcast_jit(&state.id);
+            let matches_pb = state.pre_broadcast_jit_payment_hash == Some(payment_hash)
+                || persisted_pb
+                    .as_ref()
+                    .is_some_and(|record| record.payment_hash == payment_hash);
+            if matches_pb {
+                state.pre_broadcast_jit_authorized = true;
+                let needs_persist = persisted_pb
+                    .as_ref()
+                    .is_none_or(|r| !r.broadcast_authorized);
+                let mut record = persisted_pb.unwrap_or(PersistedPreBroadcastJit {
+                    channel_id: state.get_id(),
+                    peer: state.get_remote_pubkey(),
+                    payment_hash,
+                    reserve_ckb: state.pre_broadcast_jit_reserve_ckb,
+                    broadcast_authorized: false,
+                    broadcast_started: false,
+                    open_fee_carve_out: 0,
+                });
+                if needs_persist {
+                    record.broadcast_authorized = true;
+                    self.store.insert_pre_broadcast_jit(record);
+                }
+                self.network
+                    .send_message(FiberActorMessage::new_command(
+                        FiberActorCommand::BroadcastPreBroadcastJit(state.get_id()),
+                    ))
+                    .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+            }
             if let Some(tlc) = state
                 .tlc_state
                 .get(&TLCId::Offered(remove_tlc.tlc_id))
@@ -2225,6 +2549,12 @@ where
                 self.store
                     .update_invoice_status(&tlc_info.payment_hash, CkbInvoiceStatus::Paid)
                     .expect("update invoice status failed");
+                if state.jit_applied_credit.is_some_and(|(id, hash, _)| {
+                    id == tlc_info.id() && hash == tlc_info.payment_hash
+                }) {
+                    state.jit_applied_credit = None;
+                    state.jit_reserve_credit_dirty = true;
+                }
             }
             let retain_invoice_preimage = self.store.has_invoice_preimage(&tlc_info.payment_hash)
                 && self.store.get_invoice_status(&tlc_info.payment_hash)
@@ -2265,6 +2595,28 @@ where
             return Err(ProcessingChannelError::InvalidParameter(
                 "refusing to relay a TLC into a hosted tenant channel".to_string(),
             ));
+        }
+        if state.awaiting_funding_confirmation {
+            if state.is_acceptor {
+                return Err(ProcessingChannelError::InvalidState(
+                    "Outbound TLCs are blocked until the JIT funding transaction confirms"
+                        .to_string(),
+                ));
+            }
+            let allowed_payment = state.pre_broadcast_jit_payment_hash;
+            if allowed_payment != Some(command.payment_hash) {
+                return Err(ProcessingChannelError::InvalidState(
+                    "Pre-broadcast JIT channel only allows its initial payment TLC until confirmation"
+                        .to_string(),
+                ));
+            }
+            if !state.tlc_state.offered_tlcs.tlcs.is_empty()
+                || state.tlc_state.offered_tlcs.next_tlc_id != 0
+            {
+                return Err(ProcessingChannelError::InvalidState(
+                    "Pre-broadcast JIT channel already used its initial TLC slot".to_string(),
+                ));
+            }
         }
         let tlc_id = self.add_tlc_update(state, command)?;
         self.handle_commitment_signed_command(myself, state).await?;
@@ -2326,15 +2678,88 @@ where
         &self,
         state: &mut ChannelActorState,
         command: RemoveTlcCommand,
-    ) -> ProcessingChannelResult {
+    ) -> Result<Hash256, ProcessingChannelError> {
         state.check_for_tlc_update(TlcUpdateAction::RemoveTlcCommand)?;
         state.check_remove_tlc_with_reason(TLCId::Received(command.id), &command.reason)?;
+        if matches!(command.reason, RemoveTlcReason::RemoveTlcFulfill(_)) {
+            if let Some(tlc) = state.get_received_tlc(TLCId::Received(command.id)) {
+                if tlc.forwarding_tlc.is_none()
+                    && !state.is_waiting_forward_result_for_received_tlc(tlc.tlc_id)
+                {
+                    if let Some(invoice) = self.store.get_invoice(&tlc.payment_hash) {
+                        if !invoice.allow_mpp() {
+                            if let Some(invoice_amount) = invoice.amount {
+                                if tlc.amount < invoice_amount {
+                                    let has_invoice_preimage =
+                                        self.store.has_invoice_preimage(&tlc.payment_hash);
+                                    let credit = state.jit_reserve_credit_remaining;
+                                    let credit_ok = credit > 0
+                                        && state
+                                            .jit_credit_reserved_tlc
+                                            .is_none_or(|r| r == (command.id, tlc.payment_hash))
+                                        && state.invoice_eligible_for_jit_credit(
+                                            &invoice,
+                                            has_invoice_preimage,
+                                        )
+                                        && tlc.amount.saturating_add(u128::from(credit))
+                                            >= invoice_amount;
+                                    if !credit_ok {
+                                        return Err(ProcessingChannelError::InvalidState(
+                                            "Refusing to fulfill underpaid non-MPP TLC without available JIT reserve credit"
+                                                .to_string(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let reason = command.reason;
         let payment_hash = state
             .tlc_state
             .set_received_tlc_removed(command.id, reason.clone());
         if let RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill { payment_preimage }) = &reason {
             self.store_preimage(payment_hash, *payment_preimage);
+            if state.jit_reserve_credit_remaining > 0 {
+                let tlc_amount = state
+                    .get_received_tlc(TLCId::Received(command.id))
+                    .map(|tlc| tlc.amount);
+                let invoice_shortfall = self
+                    .store
+                    .get_invoice(&payment_hash)
+                    .and_then(|inv| inv.amount)
+                    .is_some_and(|amt| tlc_amount.is_some_and(|t| t < amt));
+                let used_credit = state.jit_credit_reserved_tlc == Some((command.id, payment_hash))
+                    || invoice_shortfall;
+                let applied = if used_credit {
+                    state.jit_reserve_credit_remaining
+                } else {
+                    0
+                };
+                state.jit_reserve_credit_remaining = 0;
+                state.jit_credit_reserved_tlc = None;
+                if applied > 0 {
+                    state.jit_applied_credit = Some((command.id, payment_hash, applied));
+                }
+                state.jit_reserve_credit_dirty = true;
+                if state.awaiting_funding_confirmation {
+                    if let Some(outpoint) = state.get_funding_transaction_outpoint() {
+                        self.network
+                            .send_message(FiberActorMessage::new_event(
+                                FiberActorEvent::WatchPreBroadcastJitFunding(
+                                    outpoint,
+                                    state.get_id(),
+                                ),
+                            ))
+                            .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+                    }
+                }
+            }
+        } else if state.jit_credit_reserved_tlc == Some((command.id, payment_hash)) {
+            state.jit_credit_reserved_tlc = None;
+            state.jit_reserve_credit_dirty = true;
         }
         self.store
             .remove_payment_hold_tlc(&payment_hash, &state.id, command.id);
@@ -2346,7 +2771,15 @@ where
         };
 
         state.record_pending_replay_update(TlcReplayUpdate::Remove(remove_tlc));
-        Ok(())
+        Ok(payment_hash)
+    }
+
+    fn notify_jit_upstream_removed(&self, payment_hash: Hash256) {
+        self.network
+            .send_message(FiberActorMessage::new_command(
+                FiberActorCommand::JitUpstreamTlcRemoved(payment_hash),
+            ))
+            .expect(ASSUME_NETWORK_ACTOR_ALIVE);
     }
 
     pub async fn handle_shutdown_command(
@@ -2357,6 +2790,14 @@ where
         state.ensure_v2_not_quarantined()?;
         if !command.force {
             return self.shutdown_v2(state, command).await;
+        }
+        if state.is_unauthorized_pre_broadcast_jit()
+            || (!state.funding_tx_broadcast && state.awaiting_funding_confirmation)
+        {
+            return Err(ProcessingChannelError::InvalidState(
+                "Cannot force shutdown a channel before its funding transaction is broadcast"
+                    .to_string(),
+            ));
         }
         match state.state {
             ChannelState::ChannelReady => {
@@ -3072,6 +3513,7 @@ where
                 state.update_state(ChannelState::CollaboratingFundingTx(
                     CollaboratingFundingTxFlags::AWAITING_REMOTE_TX_COLLABORATION_MSG,
                 ));
+                state.local_funding_inputs_added = true;
                 state.funding_tx = Some(tx_update.transaction.clone());
                 state.maybe_complete_tx_collaboration(tx_update.transaction)?;
             }
@@ -3111,9 +3553,147 @@ where
                 self.handle_tx_collaboration_command(state, tx_collaboration_command)
             }
             ChannelCommand::FundingTxSigned(tx, reply) => {
+                if !state.pre_broadcast_jit_authorized
+                    && self
+                        .store
+                        .get_pre_broadcast_jit(&state.id)
+                        .is_some_and(|r| r.broadcast_authorized || r.broadcast_started)
+                {
+                    state.pre_broadcast_jit_authorized = true;
+                }
                 let result = state.apply_funding_tx_signed(tx);
+                if result.is_ok() && state.state.is_established() {
+                    self.store.update_channel_funding_tx(state.clone());
+                }
                 let _ = reply.send(result.clone().map_err(|err| err.to_string()));
                 result
+            }
+            ChannelCommand::EnterPreBroadcastJitReady {
+                payment_hash,
+                reserve_ckb,
+                reply,
+            } => {
+                let result = (|| -> ProcessingChannelResult {
+                    if matches!(
+                        state.state,
+                        ChannelState::AwaitingChannelReady(_) | ChannelState::ChannelReady
+                    ) && state.pre_broadcast_jit_payment_hash == Some(payment_hash)
+                    {
+                        debug!(
+                            channel_id = ?state.get_id(),
+                            payment_hash = ?payment_hash,
+                            state = ?state.state,
+                            "Ignoring duplicate EnterPreBroadcastJitReady on already-ready channel"
+                        );
+                        return Ok(());
+                    }
+                    let ChannelState::AwaitingTxSignatures(flags) = state.state else {
+                        return Err(ProcessingChannelError::InvalidState(format!(
+                            "Expected AwaitingTxSignatures for EnterPreBroadcastJitReady, got {:?}",
+                            state.state
+                        )));
+                    };
+                    if !flags.contains(AwaitingTxSignaturesFlags::THEIR_TX_SIGNATURES_SENT)
+                        || flags.contains(AwaitingTxSignaturesFlags::OUR_TX_SIGNATURES_SENT)
+                    {
+                        return Err(ProcessingChannelError::InvalidState(format!(
+                            "Unexpected AwaitingTxSignatures flags {:?} for EnterPreBroadcastJitReady",
+                            flags
+                        )));
+                    }
+                    if state.remote_reserved_ckb_amount > reserve_ckb {
+                        return Err(ProcessingChannelError::InvalidParameter(format!(
+                            "Remote reserved CKB amount {} exceeds pre-broadcast cap {}",
+                            state.remote_reserved_ckb_amount, reserve_ckb
+                        )));
+                    }
+                    if self
+                        .store
+                        .get_pre_broadcast_jit(&state.get_id())
+                        .is_some_and(|r| r.broadcast_authorized || r.broadcast_started)
+                    {
+                        return Err(ProcessingChannelError::InvalidState(format!(
+                            "Refusing EnterPreBroadcastJitReady for channel {}: broadcast already authorized or started",
+                            state.get_id()
+                        )));
+                    }
+                    let existing_open_fee_carve_out = self
+                        .store
+                        .get_pre_broadcast_jit(&state.get_id())
+                        .map_or(0, |r| r.open_fee_carve_out);
+                    let actual_reserve = state.remote_reserved_ckb_amount;
+                    state.pre_broadcast_jit_payment_hash = Some(payment_hash);
+                    state.pre_broadcast_jit_reserve_ckb = actual_reserve;
+                    state.pre_broadcast_jit_authorized = false;
+                    state.funding_tx_broadcast = false;
+                    state.awaiting_funding_confirmation = true;
+                    self.store
+                        .insert_pre_broadcast_jit(PersistedPreBroadcastJit {
+                            channel_id: state.get_id(),
+                            peer: state.get_remote_pubkey(),
+                            payment_hash,
+                            reserve_ckb: actual_reserve,
+                            broadcast_authorized: false,
+                            broadcast_started: false,
+                            open_fee_carve_out: existing_open_fee_carve_out,
+                        });
+                    let ready = state.ready_wire_message()?;
+                    state.update_state(ChannelState::AwaitingChannelReady(
+                        AwaitingChannelReadyFlags::OUR_CHANNEL_READY,
+                    ));
+                    self.persist_channel_state(state);
+                    self.network
+                        .send_message(FiberActorMessage::new_command(
+                            FiberActorCommand::SendFiberMessage(FiberMessageWithTarget::new(
+                                state.get_remote_pubkey(),
+                                ready,
+                            )),
+                        ))
+                        .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+                    Ok(())
+                })();
+                let _ = reply.send(result.clone().map_err(|err| err.to_string()));
+                result
+            }
+            ChannelCommand::AbandonPreBroadcastJit(reply) => {
+                let pb_committed = self
+                    .store
+                    .get_pre_broadcast_jit(&state.get_id())
+                    .is_some_and(|r| r.broadcast_authorized || r.broadcast_started);
+                let forbids_abandon = pb_committed
+                    || state.pre_broadcast_jit_authorized
+                    || state.funding_tx_broadcast
+                    || state.funding_tx_confirmed_at.is_some()
+                    || (!state.is_unauthorized_pre_broadcast_jit()
+                        && (matches!(
+                            state.state,
+                            ChannelState::ChannelReady
+                                | ChannelState::AwaitingChannelReady(_)
+                                | ChannelState::ShuttingDown(_)
+                                | ChannelState::Closed(_)
+                        ) || matches!(
+                            state.state,
+                            ChannelState::AwaitingTxSignatures(flags)
+                                if flags.contains(AwaitingTxSignaturesFlags::OUR_TX_SIGNATURES_SENT)
+                        )));
+                if forbids_abandon {
+                    warn!(
+                        "Refusing AbandonPreBroadcastJit for channel {} in state {:?} (confirmed={}, broadcast={}, authorized={}, pb_committed={})",
+                        state.get_id(),
+                        state.state,
+                        state.funding_tx_confirmed_at.is_some(),
+                        state.funding_tx_broadcast,
+                        state.pre_broadcast_jit_authorized,
+                        pb_committed
+                    );
+                    let _ = reply.send(Ok(false));
+                    return Ok(());
+                }
+                state.update_state(ChannelState::Closed(CloseFlags::ABANDONED));
+                self.persist_channel_state(state);
+                let _ = reply.send(Ok(true));
+                myself.stop(Some(format!("ChannelStopped: {:?}", StopReason::Abandon)));
+                Ok(())
             }
             ChannelCommand::CommitmentSigned(rpc_reply) => {
                 let result = self.handle_commitment_signed_command(myself, state).await;
@@ -3377,7 +3957,18 @@ where
             );
 
             if let Some(invoice) = self.store.get_invoice(&payment_hash) {
-                if !is_invoice_fulfilled(&invoice, std::iter::once(tlc)) {
+                let has_invoice_preimage = self.store.has_invoice_preimage(&payment_hash);
+                let available_credit = state.available_jit_credit_for_tlc(
+                    id,
+                    payment_hash,
+                    Some(&invoice),
+                    has_invoice_preimage,
+                );
+                if !is_invoice_fulfilled_with_jit_credit(
+                    &invoice,
+                    std::iter::once(tlc),
+                    available_credit,
+                ) {
                     continue;
                 }
                 // Hold/MPP invoices stay on the hold-set settlement path. Immediate single-path
@@ -4386,6 +4977,48 @@ where
                     return Ok(());
                 }
                 let flags = match state.state {
+                    ChannelState::ChannelReady if state.awaiting_funding_confirmation => {
+                        state.funding_tx_confirmed_at = Some((block_hash, tx_index, timestamp));
+                        state.awaiting_funding_confirmation = false;
+                        state.pre_broadcast_jit_payment_hash = None;
+                        state.pre_broadcast_jit_reserve_ckb = 0;
+                        state.pre_broadcast_jit_authorized = false;
+                        state.ephemeral_config.pre_broadcast_jit = false;
+                        self.store.delete_pre_broadcast_jit(&state.id);
+                        state.jit_reserve_credit_dirty = true;
+                        self.persist_channel_state(state);
+                        state.on_owned_channel_updated(myself, false);
+                        return Ok(());
+                    }
+                    ChannelState::ShuttingDown(_) | ChannelState::Closed(_)
+                        if state.awaiting_funding_confirmation =>
+                    {
+                        state.funding_tx_confirmed_at = Some((block_hash, tx_index, timestamp));
+                        state.awaiting_funding_confirmation = false;
+                        state.pre_broadcast_jit_payment_hash = None;
+                        state.pre_broadcast_jit_reserve_ckb = 0;
+                        state.pre_broadcast_jit_authorized = false;
+                        state.ephemeral_config.pre_broadcast_jit = false;
+                        self.store.delete_pre_broadcast_jit(&state.id);
+                        if matches!(state.state, ChannelState::Closed(_)) {
+                            match self.store.get_jit_reserve_credit(&state.id) {
+                                None => {
+                                    state.jit_applied_credit = None;
+                                    state.jit_reserve_credit_remaining = 0;
+                                    state.jit_credit_reserved_tlc = None;
+                                }
+                                Some(record) => {
+                                    state.jit_applied_credit = record.applied_credit;
+                                    state.jit_reserve_credit_remaining =
+                                        record.reserve_credit_remaining;
+                                    state.jit_credit_reserved_tlc = record.reserved_tlc;
+                                }
+                            }
+                        }
+                        state.jit_reserve_credit_dirty = true;
+                        self.persist_channel_state(state);
+                        return Ok(());
+                    }
                     ChannelState::AwaitingChannelReady(flags) => flags,
                     ChannelState::AwaitingTxSignatures(f)
                         if f.contains(AwaitingTxSignaturesFlags::TX_SIGNATURES_SENT) =>
@@ -4400,10 +5033,19 @@ where
                     }
                 };
                 state.funding_tx_confirmed_at = Some((block_hash, tx_index, timestamp));
+                if state.awaiting_funding_confirmation {
+                    state.awaiting_funding_confirmation = false;
+                    state.pre_broadcast_jit_payment_hash = None;
+                    state.pre_broadcast_jit_reserve_ckb = 0;
+                    state.pre_broadcast_jit_authorized = false;
+                    state.ephemeral_config.pre_broadcast_jit = false;
+                    self.store.delete_pre_broadcast_jit(&state.id);
+                    state.jit_reserve_credit_dirty = true;
+                }
                 let ready = state.ready_wire_message()?;
                 let flags = flags | AwaitingChannelReadyFlags::OUR_CHANNEL_READY;
                 state.update_state(ChannelState::AwaitingChannelReady(flags));
-                self.store.insert_channel_actor_state(state.clone());
+                self.persist_channel_state(state);
                 self.network
                     .send_message(FiberActorMessage::new_command(
                         FiberActorCommand::SendFiberMessage(FiberMessageWithTarget::new(
@@ -4449,11 +5091,24 @@ where
                     return Ok(());
                 }
                 if reason == StopReason::Abandon {
-                    if !state.state.can_abort_funding() || state.funding_tx_confirmed_at.is_some() {
+                    let pb_committed = self
+                        .store
+                        .get_pre_broadcast_jit(&state.get_id())
+                        .is_some_and(|r| r.broadcast_authorized || r.broadcast_started);
+                    let state_forbids_abandon = !state.is_unauthorized_pre_broadcast_jit()
+                        && !state.state.can_abort_funding();
+                    if state.funding_tx_confirmed_at.is_some()
+                        || state.funding_tx_broadcast
+                        || pb_committed
+                        || state_forbids_abandon
+                    {
                         warn!(
-                            "Skip abandon channel: channel {} state {:?} is no longer abandonable",
+                            "Refusing StopReason::Abandon for channel {} in state {:?} (confirmed={}, broadcast={}, pb_committed={})",
                             state.get_id(),
-                            state.state
+                            state.state,
+                            state.funding_tx_confirmed_at.is_some(),
+                            state.funding_tx_broadcast,
+                            pb_committed
                         );
                         return Ok(());
                     }
@@ -4759,6 +5414,17 @@ where
                         state.get_id(),
                         state.state
                     );
+                    if state.can_abort_funding_on_timeout() {
+                        if state.is_waiting_for_external_funding_submission() {
+                            self.schedule_external_funding_timeout_check(myself, state);
+                        } else {
+                            self.schedule_timeout_event(
+                                myself,
+                                state.created_at,
+                                state.effective_funding_timeout_seconds(),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -5039,6 +5705,8 @@ where
         &self,
         param: AcceptChannelParameter,
         private_key: Privkey,
+        accept_jit_reserve_carve_out: bool,
+        jit_open_fee_credit: u64,
     ) -> Result<Box<ChannelActorState>, ActorProcessingErr> {
         let AcceptChannelParameter {
             funding_amount: local_funding_amount,
@@ -5200,7 +5868,44 @@ where
         };
 
         let accept_message = FiberMessage::accept_channel_v2(accept_channel);
-        self.store.insert_channel_actor_state((*state).clone());
+        if open_channel.is_jit_reserve_carve_out() && !accept_jit_reserve_carve_out {
+            return Err(Box::new(ProcessingChannelError::InvalidParameter(
+                "Unexpected JIT reserve carve-out flag on non-JIT channel".to_string(),
+            )));
+        }
+        if open_channel.is_jit_reserve_carve_out() && local_funding_amount != 0 {
+            return Err(Box::new(ProcessingChannelError::InvalidParameter(
+                "JIT reserve carve-out channel requires local funding_amount == 0".to_string(),
+            )));
+        }
+        let reserve_credit = if open_channel.is_jit_reserve_carve_out() {
+            local_reserved_ckb_amount
+        } else {
+            0
+        };
+        let total_credit = reserve_credit
+            .checked_add(jit_open_fee_credit)
+            .ok_or_else(|| {
+                ProcessingChannelError::InvalidParameter(
+                    "JIT reserve and open fee credit overflow".to_string(),
+                )
+            })?;
+        let credit_update = if total_credit > 0 || open_channel.is_jit_reserve_carve_out() {
+            let awaiting_conf = open_channel.is_jit_reserve_carve_out();
+            state.jit_reserve_credit_remaining = total_credit;
+            state.awaiting_funding_confirmation = awaiting_conf;
+            Some(Some(PersistedJitReserveCredit {
+                channel_id: state.get_id(),
+                reserve_credit_remaining: total_credit,
+                awaiting_funding_confirmation: awaiting_conf,
+                reserved_tlc: None,
+                applied_credit: None,
+            }))
+        } else {
+            None
+        };
+        self.store
+            .insert_channel_actor_state_with_jit_credit((*state).clone(), credit_update);
         self.network
             .send_message(FiberActorMessage::new_command(
                 FiberActorCommand::SendFiberMessage(FiberMessageWithTarget::new(
@@ -5223,6 +5928,7 @@ where
         &self,
         param: OpenChannelParameter,
         private_key: Privkey,
+        pre_broadcast_jit: bool,
     ) -> Result<Box<ChannelActorState>, ActorProcessingErr> {
         let OpenChannelParameter {
             funding_amount,
@@ -5297,6 +6003,9 @@ where
         };
         if is_one_way {
             channel_flags.insert(ChannelFlags::ONE_WAY);
+        }
+        if pre_broadcast_jit {
+            channel_flags.insert(ChannelFlags::JIT_RESERVE_CARVE_OUT);
         }
         let channel_announcement_nonce = if public {
             Some(channel.get_channel_announcement_musig2_pubnonce())
@@ -5382,6 +6091,29 @@ where
         channel.network = Some(self.network.clone());
         channel.ephemeral_config = ephemeral_config.clone();
         channel.hydrate_external_funding_runtime();
+        if let Some(pre_broadcast) = self.store.get_pre_broadcast_jit(&channel_id) {
+            channel.pre_broadcast_jit_payment_hash = Some(pre_broadcast.payment_hash);
+            channel.pre_broadcast_jit_reserve_ckb = pre_broadcast.reserve_ckb;
+            channel.pre_broadcast_jit_authorized = pre_broadcast.broadcast_authorized;
+            channel.funding_tx_broadcast = pre_broadcast.broadcast_started;
+            channel.awaiting_funding_confirmation = true;
+        }
+        if channel.funding_tx_confirmed_at.is_some() {
+            channel.funding_tx_broadcast = true;
+        }
+        if let Some(credit) = self.store.get_jit_reserve_credit(&channel_id) {
+            channel.jit_reserve_credit_remaining = credit.reserve_credit_remaining;
+            channel.awaiting_funding_confirmation = credit.awaiting_funding_confirmation;
+            channel.jit_credit_reserved_tlc = credit.reserved_tlc;
+            channel.jit_applied_credit = credit.applied_credit;
+        }
+        if (channel.is_acceptor || channel.pre_broadcast_jit_authorized)
+            && channel.funding_tx.as_ref().is_some_and(|tx| {
+                !tx.raw().inputs().is_empty() && funding_tx_witnesses_complete(tx)
+            })
+        {
+            channel.funding_tx_broadcast = true;
+        }
         channel.drop_stale_waiting_forward_tlc_tasks();
         channel.private_key = Some(private_key);
         self.store.insert_channel_actor_state(channel.clone());
@@ -5570,12 +6302,17 @@ where
             .map_err(ProcessingChannelError::InvalidState)?;
         // startup the event processing
         let mut state = match args.operation {
-            ChannelInitializationOperation::AcceptChannel(param) => {
-                self.pre_start_accept_channel(param, args.private_key)?
-            }
-            ChannelInitializationOperation::OpenChannel(param) => {
-                self.pre_start_open_channel(param, args.private_key)?
-            }
+            ChannelInitializationOperation::AcceptChannel(param) => self.pre_start_accept_channel(
+                param,
+                args.private_key,
+                args.ephemeral_config.accept_jit_reserve_carve_out,
+                args.ephemeral_config.jit_open_fee_credit,
+            )?,
+            ChannelInitializationOperation::OpenChannel(param) => self.pre_start_open_channel(
+                param,
+                args.private_key,
+                args.ephemeral_config.pre_broadcast_jit,
+            )?,
             ChannelInitializationOperation::RestoreOfflineChannel(channel_id) => self
                 .pre_start_restore_offline_channel(
                     channel_id,
@@ -5703,6 +6440,7 @@ where
         // mutate any persistent channel state or enqueue any side effects.
         if rejected_peer_message
             && !state.needs_backup
+            && !state.jit_reserve_credit_dirty
             && state.pending_notify_settle_tlcs.is_empty()
             && state.pending_payment_notifications.is_empty()
             && state.pending_remove_effects_v2 == 0
@@ -5840,7 +6578,7 @@ where
                 self.schedule_timeout_event(
                     &myself,
                     state.created_at,
-                    state.ephemeral_config.funding_timeout_seconds,
+                    state.effective_funding_timeout_seconds(),
                 );
             }
         }
@@ -6048,6 +6786,47 @@ pub struct ChannelActorState {
     #[doc = "skip_store"]
     pub ephemeral_config: ChannelEphemeralConfig,
 
+    /// LSP-side: initial payment hash allowed on a pre-broadcast JIT channel before confirmation.
+    #[doc = "skip_store"]
+    pub pre_broadcast_jit_payment_hash: Option<Hash256>,
+
+    /// LSP-side: receiver reserve amount carved out of the first JIT payment.
+    #[doc = "skip_store"]
+    pub pre_broadcast_jit_reserve_ckb: u64,
+
+    /// LSP-side: true once a valid preimage has durably authorized broadcasting funding_tx.
+    #[doc = "skip_store"]
+    pub pre_broadcast_jit_authorized: bool,
+
+    /// True once a funding tx has begun broadcast or confirmed on-chain.
+    #[doc = "skip_store"]
+    pub funding_tx_broadcast: bool,
+
+    /// True once this side has contributed local funding inputs via TxUpdate.
+    #[doc = "skip_store"]
+    pub local_funding_inputs_added: bool,
+
+    /// True on both sides of a pre-broadcast JIT channel from 0-conf ready until funding confirms.
+    #[doc = "skip_store"]
+    pub awaiting_funding_confirmation: bool,
+
+    /// Receiver-side: one-time reserve credit remaining for the first JIT payment on this channel.
+    #[doc = "skip_store"]
+    pub jit_reserve_credit_remaining: u64,
+
+    /// Receiver-side: `(tlc_id, payment_hash)` holding an atomic reservation on the unconsumed credit.
+    #[doc = "skip_store"]
+    pub jit_credit_reserved_tlc: Option<(u64, Hash256)>,
+
+    /// Receiver-side: `(tlc_id, payment_hash, credit_amount)` recorded when fulfilled using credit,
+    /// kept until the invoice is marked `Paid` so force-close reconciliation succeeds.
+    #[doc = "skip_store"]
+    pub jit_applied_credit: Option<(u64, Hash256, u64)>,
+
+    /// True when `PersistedJitReserveCredit` must be written/deleted atomically with the next save.
+    #[doc = "skip_store"]
+    pub jit_reserve_credit_dirty: bool,
+
     #[doc = "skip_store"]
     pub funding_abort_detail: Option<String>,
 
@@ -6153,6 +6932,16 @@ impl From<ChannelActorData> for ChannelActorState {
             defer_peer_tlc_updates: false,
             deferred_peer_tlc_updates: VecDeque::new(),
             ephemeral_config: Default::default(),
+            pre_broadcast_jit_payment_hash: None,
+            pre_broadcast_jit_reserve_ckb: 0,
+            pre_broadcast_jit_authorized: false,
+            funding_tx_broadcast: false,
+            local_funding_inputs_added: false,
+            awaiting_funding_confirmation: false,
+            jit_reserve_credit_remaining: 0,
+            jit_credit_reserved_tlc: None,
+            jit_applied_credit: None,
+            jit_reserve_credit_dirty: false,
             funding_abort_detail: None,
             private_key: None,
             needs_backup: false,
@@ -6670,11 +7459,81 @@ impl ChannelActorState {
 
 // Constructors for the channel actor state.
 impl ChannelActorState {
+    pub(crate) fn is_unauthorized_pre_broadcast_jit(&self) -> bool {
+        self.funding_tx_confirmed_at.is_none()
+            && !self.funding_tx_broadcast
+            && (self.pre_broadcast_jit_payment_hash.is_some()
+                || self.ephemeral_config.pre_broadcast_jit)
+            && !self.pre_broadcast_jit_authorized
+    }
+
+    pub(crate) fn invoice_eligible_for_jit_credit(
+        &self,
+        invoice: &CkbInvoice,
+        has_preimage: bool,
+    ) -> bool {
+        !invoice.allow_mpp()
+            && has_preimage
+            && invoice.udt_type_script().is_none()
+            && invoice.trampoline_route_hint().copied().map(Pubkey::from)
+                == Some(self.get_remote_pubkey())
+            && invoice
+                .amount
+                .is_some_and(|amt| amt > u128::from(self.jit_reserve_credit_remaining))
+    }
+
+    pub(crate) fn available_jit_credit_for_tlc(
+        &self,
+        tlc_id: u64,
+        payment_hash: Hash256,
+        invoice: Option<&CkbInvoice>,
+        has_preimage: bool,
+    ) -> u64 {
+        if self.jit_reserve_credit_remaining == 0 {
+            return 0;
+        }
+        let Some(invoice) = invoice else {
+            return 0;
+        };
+        if !self.invoice_eligible_for_jit_credit(invoice, has_preimage) {
+            return 0;
+        }
+        if let Some((reserved_id, reserved_hash)) = self.jit_credit_reserved_tlc {
+            if (reserved_id, reserved_hash) != (tlc_id, payment_hash) {
+                return 0;
+            }
+        }
+        self.jit_reserve_credit_remaining
+    }
+
+    pub(crate) fn current_persisted_jit_reserve_credit(&self) -> Option<PersistedJitReserveCredit> {
+        if self.jit_reserve_credit_remaining > 0
+            || self.awaiting_funding_confirmation
+            || self.jit_applied_credit.is_some()
+        {
+            Some(PersistedJitReserveCredit {
+                channel_id: self.get_id(),
+                reserve_credit_remaining: self.jit_reserve_credit_remaining,
+                awaiting_funding_confirmation: self.awaiting_funding_confirmation,
+                reserved_tlc: self.jit_credit_reserved_tlc,
+                applied_credit: self.jit_applied_credit,
+            })
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn apply_funding_tx_signed(&mut self, tx: Transaction) -> ProcessingChannelResult {
         match self.state {
             ChannelState::AwaitingTxSignatures(flags) => {
+                let is_broadcast = flags
+                    .contains(AwaitingTxSignaturesFlags::THEIR_TX_SIGNATURES_SENT)
+                    || funding_tx_witnesses_complete(&tx);
                 let flags = flags | AwaitingTxSignaturesFlags::OUR_TX_SIGNATURES_SENT;
                 self.funding_tx = Some(tx);
+                if is_broadcast {
+                    self.funding_tx_broadcast = true;
+                }
                 self.update_state(ChannelState::AwaitingTxSignatures(flags));
                 Ok(())
             }
@@ -6683,6 +7542,16 @@ impl ChannelActorState {
                     && self.ephemeral_config.external_funding.signed_submitted =>
             {
                 self.funding_tx = Some(tx);
+                Ok(())
+            }
+            ChannelState::ChannelReady
+            | ChannelState::AwaitingChannelReady(_)
+            | ChannelState::ShuttingDown(_)
+            | ChannelState::Stale
+                if self.pre_broadcast_jit_authorized && self.funding_tx_confirmed_at.is_none() =>
+            {
+                self.funding_tx = Some(tx);
+                self.funding_tx_broadcast = true;
                 Ok(())
             }
             _ => Err(ProcessingChannelError::InvalidState(format!(
@@ -7622,6 +8491,16 @@ impl ChannelActorState {
             defer_peer_tlc_updates: false,
             deferred_peer_tlc_updates: VecDeque::new(),
             ephemeral_config: Default::default(),
+            pre_broadcast_jit_payment_hash: None,
+            pre_broadcast_jit_reserve_ckb: 0,
+            pre_broadcast_jit_authorized: false,
+            funding_tx_broadcast: false,
+            local_funding_inputs_added: false,
+            awaiting_funding_confirmation: false,
+            jit_reserve_credit_remaining: 0,
+            jit_credit_reserved_tlc: None,
+            jit_applied_credit: None,
+            jit_reserve_credit_dirty: false,
             funding_abort_detail: None,
             private_key: Some(private_key),
             needs_backup: true,
@@ -7754,6 +8633,16 @@ impl ChannelActorState {
             defer_peer_tlc_updates: false,
             deferred_peer_tlc_updates: VecDeque::new(),
             ephemeral_config: Default::default(),
+            pre_broadcast_jit_payment_hash: None,
+            pre_broadcast_jit_reserve_ckb: 0,
+            pre_broadcast_jit_authorized: false,
+            funding_tx_broadcast: false,
+            local_funding_inputs_added: false,
+            awaiting_funding_confirmation: false,
+            jit_reserve_credit_remaining: 0,
+            jit_credit_reserved_tlc: None,
+            jit_applied_credit: None,
+            jit_reserve_credit_dirty: false,
             funding_abort_detail: None,
             private_key: Some(private_key),
             needs_backup: true,
@@ -8358,6 +9247,9 @@ impl ChannelActorState {
             // disable local tlc if one-way channel and we are not the tlc sender
             info.enabled = false;
         }
+        if self.is_acceptor && self.awaiting_funding_confirmation {
+            info.enabled = false;
+        }
         info
     }
 
@@ -8691,6 +9583,16 @@ impl ChannelActorState {
         get_script_by_contract(Contract::FundingLock, &pubkey_hash[0..20])
     }
 
+    pub fn should_sponsor_remote_reserve(&self) -> bool {
+        self.ephemeral_config
+            .sponsor_remote_reserve_max_ckb
+            .is_some_and(|max_ckb| {
+                !self.is_acceptor
+                    && self.to_remote_amount == 0
+                    && self.remote_reserved_ckb_amount <= max_ckb
+            })
+    }
+
     pub fn get_funding_request(&self) -> FundingRequest {
         FundingRequest {
             script: self.get_funding_lock_script(),
@@ -8700,6 +9602,7 @@ impl ChannelActorState {
             remote_amount: self.to_remote_amount,
             local_reserved_ckb_amount: self.local_reserved_ckb_amount,
             remote_reserved_ckb_amount: self.remote_reserved_ckb_amount,
+            sponsor_remote_reserve: self.should_sponsor_remote_reserve(),
         }
     }
 
@@ -9340,6 +10243,25 @@ impl ChannelActorState {
             accept_channel.max_tlc_number_in_flight,
         )?;
 
+        if (self.ephemeral_config.pre_broadcast_jit
+            || self.ephemeral_config.require_zero_remote_funding)
+            && accept_channel.funding_amount != 0
+        {
+            return Err(ProcessingChannelError::InvalidParameter(format!(
+                "JIT channel requires AcceptChannelV2.funding_amount == 0, got {}",
+                accept_channel.funding_amount
+            )));
+        }
+
+        if let Some(max_ckb) = self.ephemeral_config.sponsor_remote_reserve_max_ckb {
+            if accept_channel.funding_amount == 0 && accept_channel.reserved_ckb_amount > max_ckb {
+                return Err(ProcessingChannelError::InvalidParameter(format!(
+                    "remote reserved_ckb_amount {} exceeds sponsored reserve cap {}",
+                    accept_channel.reserved_ckb_amount, max_ckb
+                )));
+            }
+        }
+
         if !is_tlc_key_derivation_safe(
             &accept_channel.tlc_basepoint,
             &accept_channel.first_per_commitment_point,
@@ -9583,6 +10505,19 @@ impl ChannelActorState {
                 self.funding_tx = Some(msg.tx.clone());
                 if self.is_tx_final(&msg.tx)? {
                     self.maybe_complete_tx_collaboration(msg.tx)?;
+                } else if self.ephemeral_config.accept_jit_reserve_carve_out
+                    || (self.is_acceptor && self.awaiting_funding_confirmation)
+                {
+                    error!("Rejecting non-final initial TxUpdate on JIT reserve carve-out channel");
+                    myself
+                        .send_message(ChannelActorMessage::Event(ChannelEvent::Stop(
+                            StopReason::AbortFundingWithDetail(
+                                "JIT reserve carve-out funding tx must already be final"
+                                    .to_string(),
+                            ),
+                        )))
+                        .expect("myself alive");
+                    return Ok(());
                 } else {
                     network
                         .send_message(FiberActorMessage::new_command(
@@ -9982,7 +10917,10 @@ impl ChannelActorState {
                     .map(|x| x.unpack())
                     .collect();
 
-                if !flags.is_empty() {
+                if !(flags.is_empty()
+                    || self.is_unauthorized_pre_broadcast_jit()
+                    || self.is_acceptor && self.awaiting_funding_confirmation)
+                {
                     // In the old code, signatures are not saved. Reset the state and resign the
                     // funding tx if signatures does not match the flags.
                     if witnesses
@@ -9992,6 +10930,22 @@ impl ChannelActorState {
                         flags = AwaitingTxSignaturesFlags::empty();
                         self.update_state(ChannelState::AwaitingTxSignatures(flags));
                     }
+                }
+
+                if self.is_unauthorized_pre_broadcast_jit() {
+                    if flags.contains(AwaitingTxSignaturesFlags::THEIR_TX_SIGNATURES_SENT) {
+                        self.network()
+                            .send_message(FiberActorMessage::new_command(
+                                FiberActorCommand::SignFundingTx(
+                                    self.get_remote_pubkey(),
+                                    self.get_id(),
+                                    funding_tx,
+                                    Some(witnesses),
+                                ),
+                            ))
+                            .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+                    }
+                    return;
                 }
 
                 if flags.contains(AwaitingTxSignaturesFlags::TX_SIGNATURES_SENT) {
@@ -10035,7 +10989,9 @@ impl ChannelActorState {
                 // Ready, if present, proves it has passed the signature exchange.
                 // An externally funded acceptor signing second holds complete merged
                 // witnesses in `funding_tx` and must replay them as well.
-                if !flags.contains(AwaitingChannelReadyFlags::THEIR_CHANNEL_READY)
+                let withhold_pre_broadcast = self.is_unauthorized_pre_broadcast_jit();
+                if !withhold_pre_broadcast
+                    && !flags.contains(AwaitingChannelReadyFlags::THEIR_CHANNEL_READY)
                     && (!self.ephemeral_config.external_funding.enabled || self.is_acceptor)
                     && !self.should_local_send_tx_signatures_first()
                     && self.latest_commitment_transaction().is_some()
@@ -10069,7 +11025,7 @@ impl ChannelActorState {
                 }
                 if flags.contains(AwaitingChannelReadyFlags::CHANNEL_READY) {
                     self.maybe_channel_is_ready(myself);
-                } else {
+                } else if !withhold_pre_broadcast {
                     // Trace the funding tx again
                     self.network()
                         .send_message(FiberActorMessage::new_event(
@@ -10797,7 +11753,14 @@ impl ChannelActorState {
             | ChannelState::SigningCommitment(_)
             | ChannelState::AwaitingTxSignatures(_) => true,
             ChannelState::AwaitingChannelReady(flags)
-                if !flags.contains(AwaitingChannelReadyFlags::OUR_CHANNEL_READY) =>
+                if !flags.contains(AwaitingChannelReadyFlags::OUR_CHANNEL_READY)
+                    || (self.awaiting_funding_confirmation
+                        && self.funding_tx_confirmed_at.is_none()) =>
+            {
+                true
+            }
+            ChannelState::ChannelReady | ChannelState::ShuttingDown(_)
+                if self.awaiting_funding_confirmation && self.funding_tx_confirmed_at.is_none() =>
             {
                 true
             }
@@ -10925,6 +11888,21 @@ impl ChannelActorState {
             && !self.ephemeral_config.external_funding.signed_submitted
     }
 
+    pub(crate) fn effective_funding_timeout_seconds(&self) -> u64 {
+        let base = self.ephemeral_config.funding_timeout_seconds;
+        if self.ephemeral_config.jit_setup_phase_timeouts {
+            match self.state {
+                ChannelState::NegotiatingFunding(_) => base.min(30),
+                ChannelState::CollaboratingFundingTx(_) | ChannelState::SigningCommitment(_) => {
+                    base.min(60)
+                }
+                _ => base,
+            }
+        } else {
+            base
+        }
+    }
+
     fn has_funding_timeout_elapsed(&self) -> bool {
         if !self.can_abort_funding_on_timeout() {
             return false;
@@ -10938,10 +11916,7 @@ impl ChannelActorState {
                 self.ephemeral_config.external_funding_timeout_seconds,
             )
         } else {
-            (
-                self.created_at,
-                self.ephemeral_config.funding_timeout_seconds,
-            )
+            (self.created_at, self.effective_funding_timeout_seconds())
         };
         started_at.elapsed().unwrap_or_default() >= Duration::from_secs(timeout_seconds)
     }
@@ -11055,12 +12030,48 @@ pub trait ChannelActorStateStore {
     /// `Store::insert_channel_actor_state_for_test`).
     fn insert_channel_actor_state(&self, state: ChannelActorState);
 
+    /// Persist a channel state after finalizing `funding_tx` witnesses on an established
+    /// pre-broadcast JIT channel, updating the stored immutable record atomically with
+    /// the mutable state and cache snapshot.
+    fn update_channel_funding_tx(&self, state: ChannelActorState) {
+        self.insert_channel_actor_state(state);
+    }
+
+    /// Persist a channel state together with a JIT reserve credit put/delete atomically.
+    fn insert_channel_actor_state_with_jit_credit(
+        &self,
+        state: ChannelActorState,
+        credit: Option<Option<PersistedJitReserveCredit>>,
+    ) {
+        let state_id = state.id;
+        self.insert_channel_actor_state(state);
+        if let Some(credit_opt) = credit {
+            match credit_opt {
+                Some(record) => self.insert_jit_reserve_credit(record),
+                None => self.delete_jit_reserve_credit(&state_id),
+            }
+        }
+    }
+
     /// Atomically move a channel state (and any opening records keyed by `old_id`) to `state.id`.
     fn move_channel_actor_state(&self, old_id: &Hash256, state: ChannelActorState);
     /// Persist a failure detail on an existing `ChannelOpenRecord` when funding aborts, so
     /// startup replay of `Closed(FUNDING_ABORTED)` preserves the original diagnostic reason.
     fn persist_channel_open_failure_detail(&self, _channel_id: &Hash256, _detail: String) {}
     fn delete_channel_actor_state(&self, id: &Hash256);
+    fn get_pre_broadcast_jit(&self, _channel_id: &Hash256) -> Option<PersistedPreBroadcastJit> {
+        None
+    }
+    fn insert_pre_broadcast_jit(&self, _record: PersistedPreBroadcastJit) {}
+    fn delete_pre_broadcast_jit(&self, _channel_id: &Hash256) {}
+    fn iter_pre_broadcast_jits(&self) -> Vec<PersistedPreBroadcastJit> {
+        Vec::new()
+    }
+    fn get_jit_reserve_credit(&self, _channel_id: &Hash256) -> Option<PersistedJitReserveCredit> {
+        None
+    }
+    fn insert_jit_reserve_credit(&self, _record: PersistedJitReserveCredit) {}
+    fn delete_jit_reserve_credit(&self, _channel_id: &Hash256) {}
     fn get_channel_ids_by_pubkey(&self, pubkey: &Pubkey) -> Vec<Hash256>;
     fn get_active_channel_ids_by_pubkey(&self, pubkey: &Pubkey) -> Vec<Hash256> {
         self.get_channel_ids_by_pubkey(pubkey)
@@ -12211,6 +13222,11 @@ where
         if state.state != ChannelState::ChannelReady {
             return Err(invalid("V2 cooperative shutdown requires a ready channel"));
         }
+        if state.awaiting_funding_confirmation {
+            return Err(invalid(
+                "Cannot cooperatively shutdown channel while awaiting funding confirmation",
+            ));
+        }
         if state.tlc_state.all_tlcs().any(|tlc| {
             matches!(
                 tlc.status,
@@ -12264,6 +13280,7 @@ where
             state.state,
             ChannelState::ChannelReady | ChannelState::ShuttingDown(_)
         ) || awaiting_confirmation
+            || state.awaiting_funding_confirmation
             || !state.check_shutdown_fee_valid(&message.close_script, message.fee_rate)
         {
             return Err(invalid("Invalid V2 shutdown state or fee"));
@@ -12663,7 +13680,7 @@ where
         if state.may_need_ready_replay_v2()
             && peer.next_commitment_number == local
             && peer.next_ack_number == INITIAL_COMMITMENT_NUMBER + 1
-            && state.funding_tx_confirmed_at.is_some()
+            && (state.funding_tx_confirmed_at.is_some() || state.awaiting_funding_confirmation)
         {
             if state.session.remote_nonce.as_ref() != Some(&peer.next_local_commitment_nonce) {
                 return Err(invalid("Peer changed V2 bootstrap Ready nonce"));
@@ -13071,16 +14088,29 @@ where
         {
             return;
         }
+        let mut removed_payments = Vec::new();
         for update in state
             .pending_replay_updates
             .iter()
             .skip(state.replayed_tlc_updates_v2)
         {
-            if let fiber_types::TlcReplayUpdate::Remove(remove) = update {
-                state.send_message_to_peer(FiberMessage::remove_tlc(remove.clone()));
+            let fiber_types::TlcReplayUpdate::Remove(remove) = update else {
+                continue;
+            };
+            if let Some(payment_hash) = state
+                .tlc_state
+                .get(&TLCId::Received(remove.tlc_id))
+                .filter(|tlc| tlc.removed_reason.is_some())
+                .map(|tlc| tlc.payment_hash)
+            {
+                removed_payments.push(payment_hash);
             }
+            state.send_message_to_peer(FiberMessage::remove_tlc(remove.clone()));
         }
         state.replayed_tlc_updates_v2 = state.pending_replay_updates.len();
+        for payment_hash in removed_payments {
+            self.notify_jit_upstream_removed(payment_hash);
+        }
     }
 
     fn replay_remove_effects_v2(&self, state: &ChannelActorState) {
@@ -13179,7 +14209,29 @@ where
         state.last_was_revoke = false;
         state.resigning_outgoing_v2 = false;
         let replayed = std::mem::take(&mut state.replayed_tlc_updates_v2);
-        self.store.insert_channel_actor_state(state.clone());
+        let newly_removed_payments = state
+            .session
+            .outgoing
+            .as_ref()
+            .map(|outgoing| {
+                let skip = replayed.min(outgoing.updates.len());
+                outgoing.updates[skip..]
+                    .iter()
+                    .filter_map(|update| match update {
+                        fiber_types::TlcReplayUpdate::Remove(remove) => state
+                            .tlc_state
+                            .get(&TLCId::Received(remove.tlc_id))
+                            .filter(|tlc| tlc.removed_reason.is_some())
+                            .map(|tlc| tlc.payment_hash),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        self.persist_channel_state(state);
+        for payment_hash in newly_removed_payments {
+            self.notify_jit_upstream_removed(payment_hash);
+        }
         // Publish only after IDs, contents and the exact signing intent are durable.
         let updates = &state.session.outgoing.as_ref().expect("signed CS").updates;
         let skip = replayed.min(updates.len());

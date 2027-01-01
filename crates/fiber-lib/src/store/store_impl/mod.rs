@@ -40,8 +40,10 @@ use fiber_types::ChannelFeatures;
 use fiber_types::{
     Attempt, AttemptStatus, BroadcastMessage, BroadcastMessageID, ChannelData,
     ChannelImmutableData, ChannelMutableData, ChannelOpenRecord, ChannelState, Cursor, Direction,
-    Hash256, PaymentCustomRecords, PaymentSession, PaymentStatus, PersistentNetworkActorState,
-    Pubkey, SettlementData, ShutdownSettlementRecord, TLCId, TimedResult, CURSOR_SIZE,
+    Hash256, PaymentCustomRecords, PaymentSession, PaymentStatus, PersistedJit,
+    PersistedJitOfflineHold, PersistedJitPeerRegistrations, PersistedJitReserveCredit,
+    PersistedPreBroadcastJit, PersistentNetworkActorState, Pubkey, SettlementData,
+    ShutdownSettlementRecord, TLCId, TimedResult, CURSOR_SIZE,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use fiber_types::{CchOrder, CchReceiveBtcOrderCreation, CchSendBtcOrderCreation};
@@ -75,6 +77,46 @@ pub struct Store {
     watchtower_quota_counts: Arc<parking_lot::Mutex<WatchtowerQuotaCounts>>,
     #[cfg(feature = "watchtower")]
     onchain_tlc_settlement_write_lock: Arc<parking_lot::Mutex<()>>,
+    active_jit_invoices: Arc<parking_lot::Mutex<HashMap<Option<NodeNamespace>, ActiveJitInvoices>>>,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveJitInvoiceEntry {
+    lsp_pubkey: Pubkey,
+    udt_type_script: Option<ckb_types::packed::Script>,
+    amount: u128,
+    expires_at_ms: Option<u128>,
+    has_preimage: bool,
+}
+
+impl ActiveJitInvoiceEntry {
+    fn from_invoice(invoice: &CkbInvoice, has_preimage: bool) -> Option<Self> {
+        if invoice.allow_mpp() || invoice.is_expired() {
+            return None;
+        }
+        let lsp_pubkey = Pubkey::from(*invoice.trampoline_route_hint()?);
+        let amount = invoice.amount()?;
+        let expires_at_ms = invoice
+            .expiry_time()
+            .and_then(|expiry| invoice.data.timestamp.checked_add(expiry.as_millis()));
+        Some(Self {
+            lsp_pubkey,
+            udt_type_script: invoice.udt_type_script().cloned(),
+            amount,
+            expires_at_ms,
+            has_preimage,
+        })
+    }
+
+    fn is_expired_at(&self, now_ms: u128) -> bool {
+        self.expires_at_ms.is_some_and(|expiry| expiry < now_ms)
+    }
+}
+
+#[derive(Default)]
+struct ActiveJitInvoices {
+    initialized: bool,
+    entries: HashMap<Hash256, ActiveJitInvoiceEntry>,
 }
 
 #[cfg(feature = "watchtower")]
@@ -191,6 +233,7 @@ impl Store {
             watchtower_quota_counts: self.watchtower_quota_counts.clone(),
             #[cfg(feature = "watchtower")]
             onchain_tlc_settlement_write_lock: self.onchain_tlc_settlement_write_lock.clone(),
+            active_jit_invoices: self.active_jit_invoices.clone(),
         }
     }
 
@@ -458,6 +501,7 @@ impl StorageBackend for Store {
         if let Some(cache) = &self.channel_cache {
             cache.clear();
         }
+        self.active_jit_invoices.lock().clear();
         self.inner.restore(restore_path, db_path)
     }
 }
@@ -552,6 +596,34 @@ fn debug_assert_immutable_unchanged(store: &Store, id: &Hash256, immutable: &Cha
         differing.is_empty(),
         "channel {id}: immutable fields changed after the channel was established: {differing:?}"
     );
+}
+
+/// Catch any immutable field other than `funding_tx` witnesses changing when persisting
+/// finalized funding signatures on an established channel.
+#[cfg(debug_assertions)]
+pub(super) fn debug_assert_only_funding_tx_witnesses_changed(
+    store: &Store,
+    id: &Hash256,
+    state: &ChannelActorState,
+) {
+    let Some(stored) = store.get(channel_immutable_key(id)) else {
+        panic!("channel {id}: established state has no immutable record");
+    };
+    let stored: ChannelImmutableData = bincode::deserialize(&stored)
+        .unwrap_or_else(|e| panic!("stored immutable record of channel {id} is invalid: {e}"));
+    let (immutable, _) = state.core.clone().into_parts();
+    let differing = stored.differing_fields(&immutable);
+    debug_assert!(
+        differing.iter().all(|field| *field == "funding_tx"),
+        "channel {id}: non-funding_tx immutable fields changed during funding_tx update: {differing:?}"
+    );
+    if let (Some(old_tx), Some(new_tx)) = (&stored.funding_tx, &immutable.funding_tx) {
+        debug_assert_eq!(
+            old_tx.calc_tx_hash(),
+            new_tx.calc_tx_hash(),
+            "channel {id}: funding_tx raw transaction hash changed during witness update"
+        );
+    }
 }
 
 /// Exact decode of one stored record, reporting trailing bytes.
@@ -752,6 +824,7 @@ pub(crate) fn open_store_with_migrations<P: AsRef<Path>>(
         ),
         #[cfg(feature = "watchtower")]
         onchain_tlc_settlement_write_lock: Arc::new(parking_lot::Mutex::new(())),
+        active_jit_invoices: Arc::new(parking_lot::Mutex::new(HashMap::new())),
     })
 }
 
@@ -804,6 +877,7 @@ pub fn check_validate<P: AsRef<Path>>(path: P) -> Result<(), String> {
         ),
         #[cfg(feature = "watchtower")]
         onchain_tlc_settlement_write_lock: Arc::new(parking_lot::Mutex::new(())),
+        active_jit_invoices: Arc::new(parking_lot::Mutex::new(HashMap::new())),
     };
     let mut errors = HashSet::new();
 
@@ -834,6 +908,37 @@ pub fn check_validate<P: AsRef<Path>>(path: P) -> Result<(), String> {
             continue;
         }
         match key[0] {
+            JIT_TRACKING_PREFIX => {
+                check_deserialization::<PersistedJit>(&value, "JIT_TRACKING_PREFIX", &mut errors);
+            }
+            JIT_PRE_BROADCAST_PREFIX => {
+                check_deserialization::<PersistedPreBroadcastJit>(
+                    &value,
+                    "JIT_PRE_BROADCAST_PREFIX",
+                    &mut errors,
+                );
+            }
+            JIT_RESERVE_CREDIT_PREFIX => {
+                check_deserialization::<PersistedJitReserveCredit>(
+                    &value,
+                    "JIT_RESERVE_CREDIT_PREFIX",
+                    &mut errors,
+                );
+            }
+            JIT_PERSISTED_REGISTRATION_PREFIX => {
+                check_deserialization::<PersistedJitPeerRegistrations>(
+                    &value,
+                    "JIT_PERSISTED_REGISTRATION_PREFIX",
+                    &mut errors,
+                );
+            }
+            JIT_OFFLINE_HOLD_PREFIX => {
+                check_deserialization::<PersistedJitOfflineHold>(
+                    &value,
+                    "JIT_OFFLINE_HOLD_PREFIX",
+                    &mut errors,
+                );
+            }
             PUBLIC_KEY_NETWORK_ACTOR_STATE_PREFIX => {
                 check_deserialization::<PersistentNetworkActorState>(
                     &value,
@@ -1016,6 +1121,11 @@ pub enum KeyValue {
     #[cfg(not(target_arch = "wasm32"))]
     CchSendBtcOrderCreation(Hash256, CchSendBtcOrderCreation),
     ChannelOpenRecord(Hash256, ChannelOpenRecord),
+    JitTracking(PersistedJit),
+    PreBroadcastJit(PersistedPreBroadcastJit),
+    JitReserveCredit(PersistedJitReserveCredit),
+    JitPersistedRegistration(PersistedJitPeerRegistrations),
+    JitOfflineHold(PersistedJitOfflineHold),
 }
 
 /// Recorded store changes.
@@ -1188,6 +1298,20 @@ impl StoreKeyValue for KeyValue {
             KeyValue::ChannelOpenRecord(channel_id, _) => {
                 [&[CHANNEL_OPEN_RECORD_PREFIX], channel_id.as_ref()].concat()
             }
+            KeyValue::JitTracking(_) => vec![JIT_TRACKING_PREFIX],
+            KeyValue::PreBroadcastJit(record) => {
+                [&[JIT_PRE_BROADCAST_PREFIX], record.channel_id.as_ref()].concat()
+            }
+            KeyValue::JitReserveCredit(record) => {
+                [&[JIT_RESERVE_CREDIT_PREFIX], record.channel_id.as_ref()].concat()
+            }
+            KeyValue::JitPersistedRegistration(record) => {
+                let pubkey_bytes = record.peer.serialize();
+                [&[JIT_PERSISTED_REGISTRATION_PREFIX], &pubkey_bytes[..]].concat()
+            }
+            KeyValue::JitOfflineHold(record) => {
+                [&[JIT_OFFLINE_HOLD_PREFIX], record.payment_hash.as_ref()].concat()
+            }
         }
     }
 
@@ -1243,6 +1367,13 @@ impl StoreKeyValue for KeyValue {
                 serialize_to_vec(creation, "CchSendBtcOrderCreation")
             }
             KeyValue::ChannelOpenRecord(_, record) => serialize_to_vec(record, "ChannelOpenRecord"),
+            KeyValue::JitTracking(tracking) => serialize_to_vec(tracking, "JitTracking"),
+            KeyValue::PreBroadcastJit(record) => serialize_to_vec(record, "PreBroadcastJit"),
+            KeyValue::JitReserveCredit(record) => serialize_to_vec(record, "JitReserveCredit"),
+            KeyValue::JitPersistedRegistration(record) => {
+                serialize_to_vec(record, "JitPersistedRegistration")
+            }
+            KeyValue::JitOfflineHold(record) => serialize_to_vec(record, "JitOfflineHold"),
         }
     }
 }
@@ -1734,12 +1865,73 @@ impl ChannelActorStateStore for Store {
         self.channel_states().insert(state)
     }
 
+    fn update_channel_funding_tx(&self, state: ChannelActorState) {
+        self.channel_states().update_funding_tx(state)
+    }
+
+    fn insert_channel_actor_state_with_jit_credit(
+        &self,
+        state: ChannelActorState,
+        credit: Option<Option<PersistedJitReserveCredit>>,
+    ) {
+        self.channel_states().insert_with_jit_credit(state, credit)
+    }
+
     fn move_channel_actor_state(&self, old_id: &Hash256, state: ChannelActorState) {
         self.channel_states().move_to(old_id, state)
     }
 
     fn delete_channel_actor_state(&self, id: &Hash256) {
         self.channel_states().delete(id)
+    }
+
+    fn get_pre_broadcast_jit(&self, channel_id: &Hash256) -> Option<PersistedPreBroadcastJit> {
+        let key = [&[JIT_PRE_BROADCAST_PREFIX], channel_id.as_ref()].concat();
+        self.get(key)
+            .map(|value| deserialize_from(value.as_ref(), "PreBroadcastJit"))
+    }
+
+    fn insert_pre_broadcast_jit(&self, record: PersistedPreBroadcastJit) {
+        let mut batch = self.batch();
+        let kv = KeyValue::PreBroadcastJit(record);
+        batch.put(kv.key(), kv.value());
+        batch.commit();
+    }
+
+    fn delete_pre_broadcast_jit(&self, channel_id: &Hash256) {
+        let key = [&[JIT_PRE_BROADCAST_PREFIX], channel_id.as_ref()].concat();
+        let mut batch = self.batch();
+        batch.delete(key);
+        batch.commit();
+    }
+
+    fn iter_pre_broadcast_jits(&self) -> Vec<PersistedPreBroadcastJit> {
+        self.prefix_iterator(vec![JIT_PRE_BROADCAST_PREFIX])
+            .filter_map(|(key, value)| {
+                (key.first() == Some(&JIT_PRE_BROADCAST_PREFIX))
+                    .then(|| deserialize_from(value.as_ref(), "PreBroadcastJit"))
+            })
+            .collect()
+    }
+
+    fn get_jit_reserve_credit(&self, channel_id: &Hash256) -> Option<PersistedJitReserveCredit> {
+        let key = [&[JIT_RESERVE_CREDIT_PREFIX], channel_id.as_ref()].concat();
+        self.get(key)
+            .map(|value| deserialize_from(value.as_ref(), "JitReserveCredit"))
+    }
+
+    fn insert_jit_reserve_credit(&self, record: PersistedJitReserveCredit) {
+        let mut batch = self.batch();
+        let kv = KeyValue::JitReserveCredit(record);
+        batch.put(kv.key(), kv.value());
+        batch.commit();
+    }
+
+    fn delete_jit_reserve_credit(&self, channel_id: &Hash256) {
+        let key = [&[JIT_RESERVE_CREDIT_PREFIX], channel_id.as_ref()].concat();
+        let mut batch = self.batch();
+        batch.delete(key);
+        batch.commit();
     }
 
     fn get_channel_ids_by_pubkey(&self, pubkey: &Pubkey) -> Vec<Hash256> {
@@ -2138,6 +2330,7 @@ impl InvoiceStore for Store {
             return Err(InvoiceError::DuplicatedInvoice(payment_hash.to_string()));
         }
 
+        let active_jit_entry = ActiveJitInvoiceEntry::from_invoice(&invoice, preimage.is_some());
         let mut batch = self.batch();
         let kv = KeyValue::CkbInvoice(payment_hash, invoice);
         batch.put(kv.key(), kv.value());
@@ -2152,6 +2345,29 @@ impl InvoiceStore for Store {
             );
         }
         batch.commit();
+        if active_jit_entry.is_some() {
+            let mut guard = self.active_jit_invoices.lock();
+            if let Some(bucket) = guard.get_mut(&self.namespace) {
+                if bucket.initialized {
+                    // Re-read status and preimage state while holding the cache lock so a
+                    // concurrent update_invoice_status/remove_preimage cannot be overwritten.
+                    if self.get_invoice_status(&payment_hash) == Some(CkbInvoiceStatus::Open) {
+                        if let Some(entry) = self.get_invoice(&payment_hash).and_then(|inv| {
+                            ActiveJitInvoiceEntry::from_invoice(
+                                &inv,
+                                self.has_invoice_preimage(&payment_hash),
+                            )
+                        }) {
+                            bucket.entries.insert(payment_hash, entry);
+                        } else {
+                            bucket.entries.remove(&payment_hash);
+                        }
+                    } else {
+                        bucket.entries.remove(&payment_hash);
+                    }
+                }
+            }
+        }
         self.notify(StoreChange::PutCkbInvoiceStatus {
             payment_hash,
             invoice_status: CkbInvoiceStatus::Open,
@@ -2170,11 +2386,30 @@ impl InvoiceStore for Store {
         id: &Hash256,
         status: crate::invoice::CkbInvoiceStatus,
     ) -> Result<(), InvoiceError> {
-        self.get_invoice(id).ok_or(InvoiceError::InvoiceNotFound)?;
+        let invoice = self.get_invoice(id).ok_or(InvoiceError::InvoiceNotFound)?;
         let mut batch = self.batch();
         let kv = KeyValue::CkbInvoiceStatus(*id, status);
         batch.put(kv.key(), kv.value());
         batch.commit();
+        {
+            let mut guard = self.active_jit_invoices.lock();
+            if let Some(bucket) = guard.get_mut(&self.namespace) {
+                if bucket.initialized {
+                    if self.get_invoice_status(id) == Some(CkbInvoiceStatus::Open) {
+                        if let Some(entry) = ActiveJitInvoiceEntry::from_invoice(
+                            &invoice,
+                            self.has_invoice_preimage(id),
+                        ) {
+                            bucket.entries.insert(*id, entry);
+                        } else {
+                            bucket.entries.remove(id);
+                        }
+                    } else {
+                        bucket.entries.remove(id);
+                    }
+                }
+            }
+        }
         self.notify(StoreChange::PutCkbInvoiceStatus {
             payment_hash: *id,
             invoice_status: status,
@@ -2191,6 +2426,50 @@ impl InvoiceStore for Store {
     fn has_invoice_preimage(&self, id: &Hash256) -> bool {
         let key = [&[INVOICE_PREIMAGE_PREFIX], id.as_ref()].concat();
         self.get(key).is_some()
+    }
+
+    fn has_active_jit_invoice(
+        &self,
+        lsp_pubkey: &Pubkey,
+        udt_type_script: &Option<ckb_types::packed::Script>,
+        min_invoice_amount: u128,
+        require_preimage: bool,
+    ) -> bool {
+        let now_ms = crate::time::UNIX_EPOCH
+            .elapsed()
+            .expect("Duration since unix epoch")
+            .as_millis();
+        let mut guard = self.active_jit_invoices.lock();
+        let bucket = guard.entry(self.namespace.clone()).or_default();
+        if !bucket.initialized {
+            for (key, value) in self.prefix_iterator(vec![CKB_INVOICE_PREFIX]) {
+                if key.first() != Some(&CKB_INVOICE_PREFIX) {
+                    continue;
+                }
+                let invoice = deserialize_from::<CkbInvoice>(value.as_ref(), "CkbInvoice");
+                let payment_hash = *invoice.payment_hash();
+                if self.get_invoice_status(&payment_hash) != Some(CkbInvoiceStatus::Open) {
+                    continue;
+                }
+                if let Some(entry) = ActiveJitInvoiceEntry::from_invoice(
+                    &invoice,
+                    self.has_invoice_preimage(&payment_hash),
+                ) {
+                    bucket.entries.insert(payment_hash, entry);
+                }
+            }
+            bucket.initialized = true;
+        }
+        bucket
+            .entries
+            .retain(|_, entry| !entry.is_expired_at(now_ms));
+        let floor = min_invoice_amount.max(1);
+        bucket.entries.values().any(|entry| {
+            entry.lsp_pubkey == *lsp_pubkey
+                && &entry.udt_type_script == udt_type_script
+                && entry.amount >= floor
+                && (!require_preimage || entry.has_preimage)
+        })
     }
 }
 
@@ -2231,6 +2510,12 @@ impl PreimageStore for Store {
         batch.delete([&[PREIMAGE_PREFIX], payment_hash.as_ref()].concat());
         batch.delete([&[INVOICE_PREIMAGE_PREFIX], payment_hash.as_ref()].concat());
         batch.commit();
+        let mut guard = self.active_jit_invoices.lock();
+        if let Some(bucket) = guard.get_mut(&self.namespace) {
+            if let Some(entry) = bucket.entries.get_mut(payment_hash) {
+                entry.has_preimage = false;
+            }
+        }
     }
 
     #[cfg(feature = "watchtower")]
@@ -2250,6 +2535,78 @@ impl PreimageStore for Store {
 }
 
 impl NetworkGraphStateStore for Store {
+    fn get_jit_tracking(&self) -> Option<PersistedJit> {
+        self.get(vec![JIT_TRACKING_PREFIX])
+            .map(|value| deserialize_from(value.as_ref(), "JitTracking"))
+    }
+
+    fn insert_jit_tracking(&self, tracking: PersistedJit) {
+        let mut batch = self.batch();
+        let kv = KeyValue::JitTracking(tracking);
+        batch.put(kv.key(), kv.value());
+        batch.commit();
+    }
+
+    fn get_jit_registration(&self, peer: &Pubkey) -> Option<PersistedJitPeerRegistrations> {
+        let pubkey_bytes = peer.serialize();
+        let key = [&[JIT_PERSISTED_REGISTRATION_PREFIX], &pubkey_bytes[..]].concat();
+        self.get(key)
+            .map(|value| deserialize_from(value.as_ref(), "JitPersistedRegistration"))
+    }
+
+    fn insert_jit_registration(&self, record: PersistedJitPeerRegistrations) {
+        let mut batch = self.batch();
+        let kv = KeyValue::JitPersistedRegistration(record);
+        batch.put(kv.key(), kv.value());
+        batch.commit();
+    }
+
+    fn delete_jit_registration(&self, peer: &Pubkey) {
+        let pubkey_bytes = peer.serialize();
+        let key = [&[JIT_PERSISTED_REGISTRATION_PREFIX], &pubkey_bytes[..]].concat();
+        let mut batch = self.batch();
+        batch.delete(key);
+        batch.commit();
+    }
+
+    fn iter_jit_registrations(&self) -> Vec<PersistedJitPeerRegistrations> {
+        self.prefix_iterator(vec![JIT_PERSISTED_REGISTRATION_PREFIX])
+            .filter_map(|(key, value)| {
+                (key.first() == Some(&JIT_PERSISTED_REGISTRATION_PREFIX))
+                    .then(|| deserialize_from(value.as_ref(), "JitPersistedRegistration"))
+            })
+            .collect()
+    }
+
+    fn get_jit_offline_hold(&self, payment_hash: &Hash256) -> Option<PersistedJitOfflineHold> {
+        let key = [&[JIT_OFFLINE_HOLD_PREFIX], payment_hash.as_ref()].concat();
+        self.get(key)
+            .map(|value| deserialize_from(value.as_ref(), "JitOfflineHold"))
+    }
+
+    fn insert_jit_offline_hold(&self, record: PersistedJitOfflineHold) {
+        let mut batch = self.batch();
+        let kv = KeyValue::JitOfflineHold(record);
+        batch.put(kv.key(), kv.value());
+        batch.commit();
+    }
+
+    fn delete_jit_offline_hold(&self, payment_hash: &Hash256) {
+        let key = [&[JIT_OFFLINE_HOLD_PREFIX], payment_hash.as_ref()].concat();
+        let mut batch = self.batch();
+        batch.delete(key);
+        batch.commit();
+    }
+
+    fn iter_jit_offline_holds(&self) -> Vec<PersistedJitOfflineHold> {
+        self.prefix_iterator(vec![JIT_OFFLINE_HOLD_PREFIX])
+            .filter_map(|(key, value)| {
+                (key.first() == Some(&JIT_OFFLINE_HOLD_PREFIX))
+                    .then(|| deserialize_from(value.as_ref(), "JitOfflineHold"))
+            })
+            .collect()
+    }
+
     fn get_payment_session(
         &self,
         session_key: impl Into<PaymentSessionKey>,

@@ -23,6 +23,7 @@ pub mod config;
 pub mod gen;
 pub mod hosted_lsp;
 pub mod invoice;
+mod jit;
 pub mod network;
 pub mod onion;
 pub mod payment;
@@ -43,6 +44,11 @@ pub use channel_signer::*;
 pub use config::*;
 pub use hosted_lsp::*;
 pub use invoice::*;
+pub use jit::{
+    PersistedJit, PersistedJitAssetRegistration, PersistedJitCarveOut, PersistedJitOfflineHold,
+    PersistedJitOpen, PersistedJitPeerRegistrations, PersistedJitQueue, PersistedJitReservation,
+    PersistedJitReserveCredit, PersistedJitSponsoredOpen, PersistedPreBroadcastJit,
+};
 pub use network::{HopRequire, PersistentNetworkActorState};
 pub use onion::*;
 pub use payment::*;
