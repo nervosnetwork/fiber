@@ -528,7 +528,10 @@ fn check_watch_channel<S: WatchtowerStore>(
                                                                     hold_sent(tx, cell_collector);
                                                                 }
                                                                 Err(err) => {
-                                                                    crate::ckb::held_cells::release_for_watchtower(tx.input_pts_iter());
+                                                                    release_watchtower_cells(
+                                                                        tx.input_pts_iter(),
+                                                                        cell_collector,
+                                                                    );
                                                                     error!(
                                                                         channel_id = %channel_data.channel_id,
                                                                         stored_commitment_number,
@@ -1051,6 +1054,77 @@ fn hold_sent(tx: &TransactionView, cell_collector: &mut dyn CellCollector) {
     }
 }
 
+/// Releases watchtower-held cells from `held_cells` and resets `cell_collector`,
+/// re-locking any cells that remain genuinely held by funding or other sent watchtower txs.
+fn release_watchtower_cells(
+    cells: impl IntoIterator<Item = OutPoint>,
+    cell_collector: &mut dyn CellCollector,
+) {
+    crate::ckb::held_cells::release_for_watchtower(cells);
+    cell_collector.reset();
+    if let Err(err) =
+        crate::ckb::held_cells::lock_held(cell_collector, crate::now_timestamp_as_millis_u64())
+    {
+        error!("Failed to re-lock held cells: {:?}", err);
+    }
+}
+
+/// Tracks pure-CKB fee cells picked from `cell_collector` during a single watchtower
+/// transaction build and releases any cells not kept by a finalized transaction on drop.
+struct WatchtowerFeeCellGuard<'a> {
+    collector: &'a mut dyn CellCollector,
+    picked: Vec<OutPoint>,
+    kept: Vec<OutPoint>,
+}
+
+impl<'a> WatchtowerFeeCellGuard<'a> {
+    fn new(collector: &'a mut dyn CellCollector) -> Self {
+        Self {
+            collector,
+            picked: Vec::new(),
+            kept: Vec::new(),
+        }
+    }
+
+    fn collect_live_cells(
+        &mut self,
+        query: &CellQueryOptions,
+    ) -> Result<(Vec<ckb_sdk::traits::LiveCell>, u64), ckb_sdk::traits::CellCollectorError> {
+        let (cells, total_capacity) = self.collector.collect_live_cells(query, true)?;
+        self.picked
+            .extend(cells.iter().map(|cell| cell.out_point.clone()));
+        Ok((cells, total_capacity))
+    }
+
+    /// Retain cells that ended up as inputs in the built transaction so `Drop` releases
+    /// only any remaining picked-but-unused cells.
+    fn keep_tx_inputs(&mut self, tx: &TransactionView) {
+        let used: HashSet<OutPoint> = tx.input_pts_iter().collect();
+        let mut unused = Vec::new();
+        for out_point in std::mem::take(&mut self.picked) {
+            if used.contains(&out_point) {
+                self.kept.push(out_point);
+            } else {
+                unused.push(out_point);
+            }
+        }
+        self.picked = unused;
+    }
+}
+
+impl Drop for WatchtowerFeeCellGuard<'_> {
+    fn drop(&mut self) {
+        if !self.picked.is_empty() {
+            release_watchtower_cells(std::mem::take(&mut self.picked), self.collector);
+            for out_point in &self.kept {
+                if let Err(err) = self.collector.lock_cell(out_point.clone(), u64::MAX) {
+                    error!("Failed to re-lock kept watchtower cell: {:?}", err);
+                }
+            }
+        }
+    }
+}
+
 fn send_checked_transaction(
     ckb_client: &CkbRpcClient,
     checked_tx: &CheckedTx,
@@ -1120,7 +1194,8 @@ fn build_revocation_tx(
     query.secondary_script_len_range = Some(ValueRangeOption::new_exact(0));
     query.data_len_range = Some(ValueRangeOption::new_exact(0));
     query.min_total_capacity = min_total_capacity;
-    let (cells, _total_capacity) = cell_collector.collect_live_cells(&query, true)?;
+    let mut fee_cells = WatchtowerFeeCellGuard::new(cell_collector);
+    let (cells, _total_capacity) = fee_cells.collect_live_cells(&query)?;
     let mut inputs_capacity = 0u64;
     for cell in cells {
         let input_capacity: u64 = cell.output.capacity().unpack();
@@ -1158,7 +1233,9 @@ fn build_revocation_tx(
                 .build();
 
             let tx = sign_tx(tx, signer)?;
-            return Ok(CheckedTx::verify_revocation(tx)?);
+            let checked_tx = CheckedTx::verify_revocation(tx)?;
+            fee_cells.keep_tx_inputs(checked_tx.as_tx());
+            return Ok(checked_tx);
         }
     }
 
@@ -1474,8 +1551,9 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
                                                 tx.hash()
                                             );
                                         } else {
-                                            crate::ckb::held_cells::release_for_watchtower(
+                                            release_watchtower_cells(
                                                 tx.input_pts_iter(),
+                                                cell_collector,
                                             );
                                             error!(
                                                 "Failed to send settlement tx: {:?}, error: {:?}",
@@ -3436,7 +3514,8 @@ fn build_settlement_tx<S: WatchtowerStore>(
         if min_total_capacity > 0 {
             query.min_total_capacity = min_total_capacity;
         }
-        let (cells, _total_capacity) = cell_collector.collect_live_cells(&query, true)?;
+        let mut fee_cells = WatchtowerFeeCellGuard::new(cell_collector);
+        let (cells, _total_capacity) = fee_cells.collect_live_cells(&query)?;
         let mut inputs_capacity = capacity;
         for cell in cells {
             let input_capacity: u64 = cell.output.capacity().unpack();
@@ -3479,7 +3558,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                     vec![new_commitment_output, adjusted_settlement_output]
                 };
                 let tx = tx_builder.set_outputs(outputs).build();
-                return build_signed_settlement_tx(
+                let built = build_signed_settlement_tx(
                     events,
                     store,
                     self_node_id,
@@ -3492,7 +3571,11 @@ fn build_settlement_tx<S: WatchtowerStore>(
                     None,
                     None,
                     verify_finalized,
-                );
+                )?;
+                if let Some(checked_tx) = built.as_ref() {
+                    fee_cells.keep_tx_inputs(checked_tx.as_tx());
+                }
+                return Ok(built);
             }
         }
 
@@ -3730,9 +3813,10 @@ fn build_settlement_tx<S: WatchtowerStore>(
         query.secondary_script_len_range = Some(ValueRangeOption::new_exact(0));
         query.data_len_range = Some(ValueRangeOption::new_exact(0));
 
+        let mut fee_cells = WatchtowerFeeCellGuard::new(cell_collector);
         for _ in 0..MAX_LOCAL_SETTLEMENT_FEE_COLLECT_ROUNDS {
             query.min_total_capacity = next_min_total_capacity;
-            let (cells, _total_capacity) = cell_collector.collect_live_cells(&query, true)?;
+            let (cells, _total_capacity) = fee_cells.collect_live_cells(&query)?;
             let mut added_new_cell = false;
             let mut last_required_capacity = required_min_capacity;
             for cell in cells {
@@ -3800,7 +3884,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                         .set_outputs(outputs)
                         .set_outputs_data(outputs_data)
                         .build();
-                    return build_signed_settlement_tx(
+                    let built = build_signed_settlement_tx(
                         events,
                         store,
                         self_node_id,
@@ -3813,7 +3897,11 @@ fn build_settlement_tx<S: WatchtowerStore>(
                         None,
                         None,
                         verify_finalized,
-                    );
+                    )?;
+                    if let Some(checked_tx) = built.as_ref() {
+                        fee_cells.keep_tx_inputs(checked_tx.as_tx());
+                    }
+                    return Ok(built);
                 }
             }
             if !added_new_cell {

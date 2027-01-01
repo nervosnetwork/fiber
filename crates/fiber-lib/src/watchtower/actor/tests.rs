@@ -2328,3 +2328,383 @@ pub(crate) fn expire_external_signing_requests<S: WatchtowerStore>(
         );
     }
 }
+
+/// Stateful mock collector that mimics `DefaultCellCollector`'s `lock_cell`,
+/// `apply_changes`, and `reset()` behavior so watchtower fee-cell release paths
+/// can be verified across consecutive builds within one periodic check.
+#[derive(Clone, Default)]
+struct StatefulFeeCollector {
+    cells: Vec<ckb_sdk::traits::LiveCell>,
+    locked: HashSet<OutPoint>,
+    used: HashSet<OutPoint>,
+    return_all: bool,
+}
+
+impl StatefulFeeCollector {
+    fn new(cells: Vec<ckb_sdk::traits::LiveCell>, return_all: bool) -> Self {
+        Self {
+            cells,
+            locked: HashSet::new(),
+            used: HashSet::new(),
+            return_all,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl CellCollector for StatefulFeeCollector {
+    async fn collect_live_cells_async(
+        &mut self,
+        query: &CellQueryOptions,
+        apply_changes: bool,
+    ) -> Result<(Vec<ckb_sdk::traits::LiveCell>, u64), ckb_sdk::traits::CellCollectorError> {
+        let mut picked = Vec::new();
+        let mut capacity = 0u64;
+        for cell in &self.cells {
+            if !self.return_all
+                && query.min_total_capacity > 0
+                && capacity >= query.min_total_capacity
+            {
+                break;
+            }
+            if self.locked.contains(&cell.out_point) || self.used.contains(&cell.out_point) {
+                continue;
+            }
+            let cap: u64 = cell.output.capacity().unpack();
+            capacity = capacity.saturating_add(cap);
+            picked.push(cell.clone());
+        }
+        if apply_changes {
+            for cell in &picked {
+                self.used.insert(cell.out_point.clone());
+            }
+        }
+        Ok((picked, capacity))
+    }
+
+    fn lock_cell(
+        &mut self,
+        out_point: OutPoint,
+        _tip_block_number: u64,
+    ) -> Result<(), ckb_sdk::traits::CellCollectorError> {
+        self.locked.insert(out_point);
+        Ok(())
+    }
+
+    fn apply_tx(
+        &mut self,
+        _tx: Transaction,
+        _tip_block_number: u64,
+    ) -> Result<(), ckb_sdk::traits::CellCollectorError> {
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        self.locked.clear();
+        self.used.clear();
+    }
+}
+
+fn fee_live_cell(signer: &LocalSigner, seed: u8, capacity: u64) -> ckb_sdk::traits::LiveCell {
+    ckb_sdk::traits::LiveCell {
+        output: CellOutput::new_builder()
+            .capacity(capacity)
+            .lock(get_script_by_contract(
+                Contract::Secp256k1Lock,
+                signer.pubkey_hash(),
+            ))
+            .build(),
+        output_data: Default::default(),
+        out_point: OutPoint::new(Byte32::from([seed; 32]), 0),
+        block_number: 1,
+        tx_index: 1,
+    }
+}
+
+fn test_revocation_data(signer: &LocalSigner, commitment_number: u64) -> RevocationData {
+    RevocationData {
+        commitment_number,
+        aggregated_signature: musig2::CompactSignature::from_bytes(&[1u8; 64]).unwrap(),
+        output: CellOutput::new_builder()
+            .capacity(200_000_000_000u64)
+            .lock(get_script_by_contract(
+                Contract::Secp256k1Lock,
+                signer.pubkey_hash(),
+            ))
+            .build(),
+        output_data: Bytes::default(),
+    }
+}
+
+fn test_settlement_channel(
+    channel_id_byte: u8,
+    udt_type: Option<Script>,
+    settlement: &SettlementData,
+) -> (ChannelData, Script) {
+    let channel_data = ChannelData {
+        channel_id: [channel_id_byte; 32].into(),
+        funding_udt_type_script: udt_type,
+        local_settlement_key: Some(Privkey::from(&[1; 32])),
+        local_settlement_key_pubkey: None,
+        remote_settlement_key: Privkey::from(&[2; 32]).pubkey(),
+        local_funding_pubkey: Privkey::from(&[5; 32]).pubkey(),
+        remote_funding_pubkey: Privkey::from(&[6; 32]).pubkey(),
+        remote_settlement_data: settlement.clone(),
+        pending_remote_settlement_data: settlement.clone(),
+        local_settlement_data: settlement.clone(),
+        revocation_data: None,
+        channel_features: ChannelFeatures::V2,
+    };
+    let witness = settlement_data_to_witness(
+        settlement,
+        true,
+        channel_data.local_settlement_pubkey(),
+        channel_data.remote_settlement_key,
+    );
+    let since = Since::new(
+        SinceType::EpochNumberWithFraction,
+        EpochNumberWithFraction::new(3, 0, 1).full_value(),
+        true,
+    )
+    .value();
+    let mut args =
+        ckb_hash::blake2b_256(channel_data_x_only_aggregated_pubkey(&channel_data, false))[..20]
+            .to_vec();
+    args.extend_from_slice(&since.to_le_bytes());
+    args.extend_from_slice(&1u64.to_be_bytes());
+    args.extend_from_slice(&blake160(&witness).0);
+    args.push(0);
+    args.push(ChannelFeatures::V2.bits());
+    let commitment_lock = get_script_by_contract(Contract::CommitmentLock, &args);
+    (channel_data, commitment_lock)
+}
+
+#[test]
+fn test_failed_udt_settlement_releases_fee_cells_for_subsequent_revocation() {
+    let _serial = crate::ckb::held_cells::TEST_SERIAL.blocking_lock();
+    let signer = LocalSigner::new(SecretKey::from_slice(&[7u8; 32]).unwrap());
+    let sent_cell = fee_live_cell(&signer, 0xE1, 10_000_000_000);
+    let free_cell_1 = fee_live_cell(&signer, 0xE2, 10_000_000_000);
+    let free_cell_2 = fee_live_cell(&signer, 0xE3, 5_000_000_000);
+    let all_outpoints = [
+        sent_cell.out_point.clone(),
+        free_cell_1.out_point.clone(),
+        free_cell_2.out_point.clone(),
+    ];
+
+    let inner = StatefulFeeCollector::new(
+        vec![sent_cell.clone(), free_cell_1.clone(), free_cell_2.clone()],
+        false,
+    );
+    let mut collector = crate::ckb::held_cells::TakingCollector::with_pool(
+        inner,
+        crate::ckb::held_cells::Taker::Watchtower,
+        crate::ckb::held_cells::PoolCheck::Spent(HashSet::new()),
+    );
+
+    // Simulate an earlier channel in the same tick that already broadcast a tx spending `sent_cell`.
+    let now_ms = crate::now_timestamp_as_millis_u64();
+    crate::ckb::held_cells::hold_for_watchtower([sent_cell.out_point.clone()], now_ms);
+    crate::ckb::held_cells::lock_held(&mut collector, now_ms).expect("lock held cells");
+
+    let udt_type = Script::new_builder()
+        .code_hash([0xAAu8; 32].pack())
+        .args([0xBBu8; 32])
+        .build();
+    let settlement = SettlementData {
+        local_amount: 1_000,
+        remote_amount: 500,
+        tlcs: vec![],
+    };
+    let (channel_data, commitment_lock) =
+        test_settlement_channel(0xA1, Some(udt_type.clone()), &settlement);
+    let commitment_cell = Cell {
+        output: CellOutput::new_builder()
+            .capacity(14_200_000_000u64)
+            .lock(commitment_lock)
+            .type_(Some(udt_type).pack())
+            .build()
+            .into(),
+        output_data: Some(ckb_jsonrpc_types::JsonBytes::from_vec(
+            1_500u128.to_le_bytes().to_vec(),
+        )),
+        out_point: OutPoint::new(Byte32::from([0xB1u8; 32]), 0).into(),
+        block_number: 1u64.into(),
+        tx_index: 1u32.into(),
+    };
+    let store = TestWatchtowerStore::default();
+    store
+        .channels
+        .lock()
+        .unwrap()
+        .push((NodeId::local(), channel_data.clone()));
+
+    let err = build_settlement_tx(
+        &Default::default(),
+        commitment_cell,
+        EpochNumberWithFraction::new(10, 0, 1),
+        EpochNumberWithFraction::new(13, 0, 1),
+        0,
+        &NodeId::local(),
+        true,
+        channel_data,
+        &settlement,
+        None,
+        &[],
+        &signer,
+        &mut collector,
+        &store,
+    )
+    .expect_err("150 CKB free is insufficient for ~203 CKB UDT settlement fee cells");
+    assert!(
+        err.to_string().contains("Not enough capacity"),
+        "unexpected error: {err}"
+    );
+
+    // Subsequent revocation in the same tick must still succeed with the released 150 CKB cells
+    // and must never spend the already-sent `sent_cell`.
+    let revocation_tx = build_revocation_tx(
+        OutPoint::new(Byte32::from([0xC1u8; 32]), 0),
+        test_revocation_data(&signer, 5),
+        [0x42u8; 32],
+        &signer,
+        &mut collector,
+    )
+    .expect("released fee cells must fund revocation in the same tick");
+    let rev_inputs: HashSet<OutPoint> = revocation_tx.as_tx().input_pts_iter().collect();
+    assert!(
+        !rev_inputs.contains(&sent_cell.out_point),
+        "already-sent cell must stay locked"
+    );
+    assert!(
+        rev_inputs.contains(&free_cell_1.out_point),
+        "revocation should use released free_cell_1"
+    );
+
+    // Failed send release must make the revocation fee cell collectible again while keeping `sent_cell` locked.
+    release_watchtower_cells(revocation_tx.as_tx().input_pts_iter(), &mut collector);
+    let query = CellQueryOptions::new_lock(get_script_by_contract(
+        Contract::Secp256k1Lock,
+        signer.pubkey_hash(),
+    ));
+    let (recollected, _) = collector
+        .collect_live_cells(&query, false)
+        .expect("peek live cells");
+    let recollected_ops: HashSet<OutPoint> = recollected.into_iter().map(|c| c.out_point).collect();
+    assert!(recollected_ops.contains(&free_cell_1.out_point));
+    assert!(!recollected_ops.contains(&sent_cell.out_point));
+
+    crate::ckb::held_cells::release_for_watchtower(all_outpoints);
+}
+
+#[test]
+fn test_failed_ckb_settlement_and_unused_trailing_cells_are_released() {
+    let _serial = crate::ckb::held_cells::TEST_SERIAL.blocking_lock();
+    let signer = LocalSigner::new(SecretKey::from_slice(&[8u8; 32]).unwrap());
+
+    // Part A: failed CKB settlement releases its picked 10 CKB fee cell.
+    let small_cell = fee_live_cell(&signer, 0xF1, 1_000_000_000);
+    let mut ckb_collector = crate::ckb::held_cells::TakingCollector::with_pool(
+        StatefulFeeCollector::new(vec![small_cell.clone()], false),
+        crate::ckb::held_cells::Taker::Watchtower,
+        crate::ckb::held_cells::PoolCheck::Spent(HashSet::new()),
+    );
+    let settlement = SettlementData {
+        local_amount: 5_000_000_000,
+        remote_amount: 10_000_000_000,
+        tlcs: vec![],
+    };
+    let (channel_data, commitment_lock) = test_settlement_channel(0xA2, None, &settlement);
+    let commitment_cell = Cell {
+        output: CellOutput::new_builder()
+            .capacity(10_000_000_000u64)
+            .lock(commitment_lock)
+            .build()
+            .into(),
+        output_data: Some(ckb_jsonrpc_types::JsonBytes::from_vec(vec![])),
+        out_point: OutPoint::new(Byte32::from([0xB2u8; 32]), 0).into(),
+        block_number: 1u64.into(),
+        tx_index: 1u32.into(),
+    };
+    let store = TestWatchtowerStore::default();
+    store
+        .channels
+        .lock()
+        .unwrap()
+        .push((NodeId::local(), channel_data.clone()));
+
+    let err = build_settlement_tx(
+        &Default::default(),
+        commitment_cell,
+        EpochNumberWithFraction::new(10, 0, 1),
+        EpochNumberWithFraction::new(13, 0, 1),
+        0,
+        &NodeId::local(),
+        true,
+        channel_data,
+        &settlement,
+        None,
+        &[],
+        &signer,
+        &mut ckb_collector,
+        &store,
+    )
+    .expect_err("10 CKB fee cell is insufficient for CKB settlement requiring ~11.001 CKB");
+    assert!(
+        err.to_string().contains("Not enough capacity"),
+        "unexpected error: {err}"
+    );
+    let query = CellQueryOptions::new_lock(get_script_by_contract(
+        Contract::Secp256k1Lock,
+        signer.pubkey_hash(),
+    ));
+    let (after_ckb_err, _) = ckb_collector
+        .collect_live_cells(&query, true)
+        .expect("re-collect small cell");
+    assert_eq!(
+        after_ckb_err.len(),
+        1,
+        "failed CKB settlement must release its picked fee cell"
+    );
+    assert_eq!(after_ckb_err[0].out_point, small_cell.out_point);
+
+    // Part B: when collector returns extra trailing cells, `keep_tx_inputs` keeps only
+    // the cells used by the built tx locked and immediately releases unused trailing cells.
+    let cell_1 = fee_live_cell(&signer, 0xF2, 20_000_000_000);
+    let cell_2 = fee_live_cell(&signer, 0xF3, 20_000_000_000);
+    let mut rev_collector = crate::ckb::held_cells::TakingCollector::with_pool(
+        StatefulFeeCollector::new(vec![cell_1.clone(), cell_2.clone()], true),
+        crate::ckb::held_cells::Taker::Watchtower,
+        crate::ckb::held_cells::PoolCheck::Spent(HashSet::new()),
+    );
+    let rev_tx = build_revocation_tx(
+        OutPoint::new(Byte32::from([0xC2u8; 32]), 0),
+        test_revocation_data(&signer, 7),
+        [0x43u8; 32],
+        &signer,
+        &mut rev_collector,
+    )
+    .expect("build revocation tx with extra trailing cell");
+    let rev_inputs: HashSet<OutPoint> = rev_tx.as_tx().input_pts_iter().collect();
+    assert!(rev_inputs.contains(&cell_1.out_point));
+    assert!(!rev_inputs.contains(&cell_2.out_point));
+
+    let (remaining, _) = rev_collector
+        .collect_live_cells(&query, false)
+        .expect("peek remaining cells");
+    let remaining_ops: HashSet<OutPoint> = remaining.into_iter().map(|c| c.out_point).collect();
+    assert!(
+        !remaining_ops.contains(&cell_1.out_point),
+        "used fee cell must remain locked"
+    );
+    assert!(
+        remaining_ops.contains(&cell_2.out_point),
+        "unused trailing fee cell must be released immediately"
+    );
+
+    crate::ckb::held_cells::release_for_watchtower([
+        small_cell.out_point,
+        cell_1.out_point,
+        cell_2.out_point,
+    ]);
+}
