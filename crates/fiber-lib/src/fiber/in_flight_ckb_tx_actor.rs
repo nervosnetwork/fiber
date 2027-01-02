@@ -54,6 +54,7 @@ pub struct InFlightCkbTxActor<C> {
 }
 
 const ACTOR_HANDLE_WARN_THRESHOLD_MS: u64 = 15_000;
+const BLOCK_TIMESTAMP_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
 pub struct InFlightCkbTxActorArguments {
     pub transaction: Option<TransactionView>,
@@ -66,6 +67,7 @@ pub struct InFlightCkbTxActorState {
     watched_inputs: Vec<OutPoint>,
     only_abort_on_input_spent: bool,
     result: Option<CkbTxTracingResult>,
+    retry_report_scheduled: bool,
 }
 
 impl InFlightCkbTxActorState {
@@ -84,6 +86,7 @@ pub enum InternalMessage {
     /// Send the transaction to CKB and retry on failures.
     SendTx,
     ReportTracingResult(CkbTxTracingResult),
+    RetryReportTracingResult,
 }
 
 #[derive(Clone, Debug, AsRefStr)]
@@ -131,6 +134,7 @@ where
             watched_inputs,
             only_abort_on_input_spent: args.only_abort_on_input_spent,
             result: None,
+            retry_report_scheduled: false,
         })
     }
 
@@ -171,7 +175,14 @@ where
                     return Ok(());
                 }
                 state.result = Some(result.clone());
-                self.report_tracing_result(myself, result).await
+                self.report_tracing_result(myself, state, result).await
+            }
+            InFlightCkbTxActorMessage::Internal(InternalMessage::RetryReportTracingResult) => {
+                state.retry_report_scheduled = false;
+                if let Some(result) = state.result.as_ref().cloned() {
+                    return self.report_tracing_result(myself, state, result).await;
+                }
+                Ok(())
             }
             InFlightCkbTxActorMessage::SendTx {
                 tx,
@@ -324,7 +335,7 @@ where
     ) -> Result<(), ActorProcessingErr> {
         if let Some(result) = state.result.as_ref().cloned() {
             // Already got the result, retry
-            return self.report_tracing_result(myself, result).await;
+            return self.report_tracing_result(myself, state, result).await;
         }
 
         let tx = match state.transaction.as_ref().cloned() {
@@ -391,7 +402,7 @@ where
                 let result =
                     CkbTxTracingResult::new(self.tx_hash, TxStatus::Rejected(err.to_string()));
                 state.result = Some(result.clone());
-                return self.report_tracing_result(myself, result).await;
+                return self.report_tracing_result(myself, state, result).await;
             }
         };
 
@@ -428,9 +439,23 @@ where
         Ok(())
     }
 
+    fn schedule_report_retry(
+        &self,
+        myself: &ActorRef<InFlightCkbTxActorMessage>,
+        state: &mut InFlightCkbTxActorState,
+    ) {
+        if !state.retry_report_scheduled {
+            state.retry_report_scheduled = true;
+            myself.send_after(BLOCK_TIMESTAMP_RETRY_INTERVAL, || {
+                InFlightCkbTxActorMessage::Internal(InternalMessage::RetryReportTracingResult)
+            });
+        }
+    }
+
     async fn report_tracing_result(
         &self,
         myself: ActorRef<InFlightCkbTxActorMessage>,
+        state: &mut InFlightCkbTxActorState,
         result: CkbTxTracingResult,
     ) -> Result<(), ActorProcessingErr> {
         tracing::debug!(
@@ -447,20 +472,36 @@ where
                 let _ = self
                     .chain_actor
                     .send_message(CkbChainMessage::CommitFundingTx(self.tx_hash, block_number));
-                if let Ok(Some(timestamp)) = self
+                match self
                     .chain_client
                     .get_block_timestamp(block_hash.clone().into())
                     .await
                 {
-                    FiberActorEvent::FundingTransactionConfirmed(
+                    Ok(Some(timestamp)) => FiberActorEvent::FundingTransactionConfirmed(
                         OutPoint::new(self.tx_hash.into(), DUMMY_FUNDING_TX_INDEX),
                         block_hash.clone(),
                         tx_index,
                         timestamp,
-                    )
-                } else {
-                    // ignore the error and let it retry later on the next SendTx message.
-                    return Ok(());
+                    ),
+                    Ok(None) => {
+                        tracing::warn!(
+                            "Block timestamp not yet available for funding tx {} (block {}); scheduling retry",
+                            self.tx_hash,
+                            block_hash
+                        );
+                        self.schedule_report_retry(&myself, state);
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "Failed to fetch block timestamp for funding tx {} (block {}): {}; scheduling retry",
+                            self.tx_hash,
+                            block_hash,
+                            err
+                        );
+                        self.schedule_report_retry(&myself, state);
+                        return Ok(());
+                    }
                 }
             }
             (InFlightCkbTxKind::Funding(_channel_id), status) => {

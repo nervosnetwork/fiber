@@ -818,3 +818,176 @@ async fn invalid_commitment_tx_aborts_removes_tracer_and_stops_actor() {
             if pk == pubkey && cid == channel_id && hash == tx_hash.into()
     ));
 }
+
+type TimestampResponses =
+    Arc<std::sync::Mutex<std::collections::VecDeque<Result<Option<u64>, anyhow::Error>>>>;
+
+struct SequenceTimestampChainClient {
+    responses: TimestampResponses,
+    get_block_timestamp_calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl CkbChainClient for SequenceTimestampChainClient {
+    async fn get_transaction(&self, _hash: H256) -> Result<GetTxResponse, anyhow::Error> {
+        Ok(GetTxResponse {
+            transaction: None,
+            tx_status: TxStatus::Unknown,
+        })
+    }
+
+    async fn get_cells(
+        &self,
+        _search_key: SearchKey,
+        _order: Order,
+        _limit: u32,
+        _after: Option<JsonBytes>,
+    ) -> Result<Pagination<Cell>, anyhow::Error> {
+        Ok(Pagination {
+            objects: vec![],
+            last_cursor: JsonBytes::from_bytes(ckb_types::bytes::Bytes::new()),
+        })
+    }
+
+    async fn get_transactions(
+        &self,
+        _search_key: SearchKey,
+        _order: Order,
+        _limit: u32,
+        _after: Option<JsonBytes>,
+    ) -> Result<Pagination<ckb_sdk::rpc::ckb_indexer::Tx>, anyhow::Error> {
+        Ok(Pagination {
+            objects: vec![],
+            last_cursor: JsonBytes::from_bytes(ckb_types::bytes::Bytes::new()),
+        })
+    }
+
+    async fn get_block_timestamp(
+        &self,
+        _block_hash: Hash256,
+    ) -> Result<Option<u64>, anyhow::Error> {
+        self.get_block_timestamp_calls
+            .fetch_add(1, Ordering::SeqCst);
+        self.responses
+            .lock()
+            .expect("lock timestamp responses")
+            .pop_front()
+            .unwrap_or(Ok(None))
+    }
+
+    async fn get_shutdown_tx(
+        &self,
+        _funding_lock_script: ckb_types::packed::Script,
+    ) -> Result<Option<GetShutdownTxResponse>, anyhow::Error> {
+        Ok(None)
+    }
+
+    async fn get_live_cell(
+        &self,
+        _out_point: ckb_types::packed::OutPoint,
+        _with_data: bool,
+    ) -> Result<ckb_jsonrpc_types::CellWithStatus, anyhow::Error> {
+        Err(anyhow::anyhow!("get_live_cell not configured"))
+    }
+}
+
+#[tokio::test]
+async fn trace_only_funding_retries_after_get_block_timestamp_failure_and_none() {
+    let (tracing_actor, _) = Actor::spawn(
+        None,
+        CkbTxTracingActor::new(),
+        CkbTxTracingArguments {
+            rpc_url: "http://127.0.0.1:0".to_string(),
+            polling_interval: Duration::from_secs(3600),
+        },
+    )
+    .await
+    .expect("spawn tracing actor");
+
+    let (chain_actor, _) = Actor::spawn(
+        None,
+        TestChainActor,
+        TestChainState {
+            tracing_actor,
+            send_tx_error: None,
+            send_tx_calls: Arc::new(AtomicUsize::new(0)),
+            report_send_tx_error_calls: Arc::new(AtomicUsize::new(0)),
+            remove_tx_tracers_calls: Arc::new(AtomicUsize::new(0)),
+        },
+    )
+    .await
+    .expect("spawn chain actor");
+
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let (network_actor, _) = Actor::spawn(None, TestNetworkActor, event_tx)
+        .await
+        .expect("spawn network actor");
+
+    let tx_hash = Hash256::from([0xab; 32]);
+    let block_hash = H256::from([0xcd; 32]);
+    let expected_timestamp = 1_700_000_000_000_u64;
+    let get_block_timestamp_calls = Arc::new(AtomicUsize::new(0));
+    let responses = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+        Err(anyhow::anyhow!("transient rpc timeout")),
+        Ok(None),
+        Ok(Some(expected_timestamp)),
+    ])));
+
+    let (in_flight_actor, in_flight_handle) = Actor::spawn(
+        None,
+        InFlightCkbTxActor {
+            chain_actor,
+            chain_client: SequenceTimestampChainClient {
+                responses,
+                get_block_timestamp_calls: get_block_timestamp_calls.clone(),
+            },
+            network_actor: FiberActorRef::from_network(&network_actor),
+            tx_hash,
+            tx_kind: InFlightCkbTxKind::Funding(Hash256::from([1; 32])),
+            confirmations: 1,
+        },
+        InFlightCkbTxActorArguments {
+            transaction: None,
+            watched_inputs: Vec::new(),
+            only_abort_on_input_spent: true,
+        },
+    )
+    .await
+    .expect("spawn trace-only in flight actor");
+
+    // Deliver the one-shot Committed tracing result without ever sending SendTx.
+    in_flight_actor
+        .send_message(InFlightCkbTxActorMessage::Internal(
+            InternalMessage::ReportTracingResult(CkbTxTracingResult::new(
+                tx_hash,
+                TxStatus::Committed(42, block_hash.clone(), 0),
+            )),
+        ))
+        .expect("deliver committed tracing result");
+
+    let event = timeout(TokioDuration::from_secs(10), event_rx.recv())
+        .await
+        .expect("trace-only actor must retry get_block_timestamp and emit confirmation")
+        .expect("network event channel open");
+    match event {
+        FiberActorEvent::FundingTransactionConfirmed(
+            outpoint,
+            confirmed_block_hash,
+            tx_index,
+            timestamp,
+        ) => {
+            assert_eq!(outpoint, OutPoint::new(tx_hash.into(), 0));
+            assert_eq!(confirmed_block_hash, block_hash);
+            assert_eq!(tx_index, 0);
+            assert_eq!(timestamp, expected_timestamp);
+        }
+        other => panic!("expected FundingTransactionConfirmed, got {:?}", other),
+    }
+
+    assert_eq!(get_block_timestamp_calls.load(Ordering::SeqCst), 3);
+    timeout(TokioDuration::from_secs(2), in_flight_handle)
+        .await
+        .expect("actor should stop after emitting confirmation")
+        .expect("actor join");
+    assert_eq!(in_flight_actor.get_status(), ActorStatus::Stopped);
+}
