@@ -39,8 +39,12 @@ fn test_auth_reject_error_keeps_generic_unauthorized_message() {
     assert_eq!(rpc_error.message(), "Unauthorized");
 }
 
+type RecordedCalls = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+
 #[derive(Clone, Default)]
 struct RecordingRpcService {
+    calls: RecordedCalls,
+    batch_errors: Arc<std::sync::Mutex<Vec<i32>>>,
     notifications: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
@@ -49,23 +53,39 @@ impl RpcServiceT for RecordingRpcService {
     type BatchResponse = MethodResponse;
     type NotificationResponse = MethodResponse;
 
-    #[allow(clippy::manual_async_fn)]
-    fn call<'a>(
-        &self,
-        _req: Request<'a>,
-    ) -> impl Future<Output = Self::MethodResponse> + Send + 'a {
-        async { MethodResponse::notification() }
+    fn call<'a>(&self, req: Request<'a>) -> impl Future<Output = Self::MethodResponse> + Send + 'a {
+        let calls = self.calls.clone();
+        let method = req.method_name().to_owned();
+        let params = req.params.as_ref().map(|p| p.get().to_owned());
+        async move {
+            calls.lock().unwrap().push((method, params));
+            MethodResponse::notification()
+        }
     }
 
     fn batch<'a>(&self, batch: Batch<'a>) -> impl Future<Output = Self::BatchResponse> + Send + 'a {
+        let calls = self.calls.clone();
+        let batch_errors = self.batch_errors.clone();
         let notifications = self.notifications.clone();
         async move {
             for entry in batch.into_iter() {
-                if let Ok(BatchEntry::Notification(n)) = entry {
-                    notifications
-                        .lock()
-                        .unwrap()
-                        .push(n.method_name().to_owned());
+                match entry {
+                    Ok(BatchEntry::Call(req)) => {
+                        calls.lock().unwrap().push((
+                            req.method_name().to_owned(),
+                            req.params.as_ref().map(|p| p.get().to_owned()),
+                        ));
+                    }
+                    Ok(BatchEntry::Notification(n)) => {
+                        notifications
+                            .lock()
+                            .unwrap()
+                            .push(n.method_name().to_owned());
+                    }
+                    Err(err) => {
+                        let (err_obj, _) = err.into_parts();
+                        batch_errors.lock().unwrap().push(err_obj.code());
+                    }
                 }
             }
             MethodResponse::notification()
@@ -184,4 +204,122 @@ async fn test_auth_notify_rejects_context_scoped_watchtower_notifications() {
         local_inner.notifications.lock().unwrap().is_empty(),
         "local inner service must never receive watchtower notification"
     );
+}
+
+#[tokio::test]
+async fn test_inject_rpc_context_rejects_raw_value_sentinel_without_panicking() {
+    use biscuit_auth::KeyPair;
+    use jsonrpsee::types::Id;
+
+    // Multi-key object with a lexicographically greater key before the reserved
+    // `$serde_json::private::RawValue` key so ingress accepts it and `BTreeMap`
+    // sorting moves the sentinel key into first position during re-serialization.
+    let crafted_raw = serde_json::value::RawValue::from_string(
+        r#"[{"z":1,"$serde_json::private::RawValue":"x"}]"#.to_string(),
+    )
+    .expect("valid raw json");
+    let valid_raw = serde_json::value::RawValue::from_string(
+        r#"[{"channel_id":"0x0000000000000000000000000000000000000000000000000000000000000000"}]"#
+            .to_string(),
+    )
+    .expect("valid raw json");
+
+    // 1. Local unauthenticated RPC: `call` must return -32602 Invalid params without panicking.
+    let local_inner = RecordingRpcService::default();
+    let local_mw = BiscuitAuthMiddleware {
+        headers: HeaderMap::new(),
+        inner: local_inner.clone(),
+        auth: Arc::new(BiscuitAuth::without_pubkey()),
+        enable_auth: false,
+    };
+    let resp = local_mw
+        .call(Request::owned(
+            "get_watchtower_signing_status".to_string(),
+            Some(crafted_raw.clone()),
+            Id::Number(1),
+        ))
+        .await;
+    assert_eq!(
+        resp.as_error_code(),
+        Some(INVALID_PARAMS_CODE),
+        "expected JSON-RPC -32602 Invalid params, got {:?}",
+        resp.as_error_code()
+    );
+    assert!(local_inner.calls.lock().unwrap().is_empty());
+
+    // Valid params still forward with injected RpcContext.
+    let _ = local_mw
+        .call(Request::owned(
+            "get_watchtower_signing_status".to_string(),
+            Some(valid_raw.clone()),
+            Id::Number(2),
+        ))
+        .await;
+    {
+        let calls = local_inner.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "get_watchtower_signing_status");
+        let injected: serde_json::Value =
+            serde_json::from_str(calls[0].1.as_deref().unwrap()).unwrap();
+        assert_eq!(injected.as_array().unwrap().len(), 2);
+    }
+
+    // 2. Authenticated RPC (`read("channels")` permitted on `get_watchtower_signing_status`):
+    //    both `call` and `batch` must return -32602 (not -32999 Unauthorized) without panicking.
+    let root = KeyPair::new();
+    let token = biscuit_auth::Biscuit::builder()
+        .code(r#"read("channels");"#)
+        .unwrap()
+        .build(&root)
+        .unwrap()
+        .to_base64()
+        .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+    );
+    let auth = Arc::new(BiscuitAuth::from_pubkey(root.public().to_string()).unwrap());
+    let auth_inner = RecordingRpcService::default();
+    let auth_mw = BiscuitAuthMiddleware {
+        headers,
+        inner: auth_inner.clone(),
+        auth,
+        enable_auth: true,
+    };
+
+    let auth_resp = auth_mw
+        .call(Request::owned(
+            "get_watchtower_signing_status".to_string(),
+            Some(crafted_raw.clone()),
+            Id::Number(3),
+        ))
+        .await;
+    assert_eq!(
+        auth_resp.as_error_code(),
+        Some(INVALID_PARAMS_CODE),
+        "authenticated call with sentinel key must return -32602, not -32999"
+    );
+    assert!(auth_inner.calls.lock().unwrap().is_empty());
+
+    // Batch with both a crafted call and a valid call: crafted entry gets -32602, valid call passes.
+    let batch = Batch::from(vec![
+        Ok(BatchEntry::Call(Request::owned(
+            "get_watchtower_signing_status".to_string(),
+            Some(crafted_raw),
+            Id::Number(4),
+        ))),
+        Ok(BatchEntry::Call(Request::owned(
+            "get_watchtower_signing_status".to_string(),
+            Some(valid_raw),
+            Id::Number(5),
+        ))),
+    ]);
+    let _ = auth_mw.batch(batch).await;
+    assert_eq!(
+        *auth_inner.batch_errors.lock().unwrap(),
+        vec![INVALID_PARAMS_CODE],
+        "batch entry with sentinel key must fail with -32602, not -32999"
+    );
+    assert_eq!(auth_inner.calls.lock().unwrap().len(), 1);
 }

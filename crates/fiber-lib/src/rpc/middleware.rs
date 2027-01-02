@@ -12,6 +12,7 @@ use hyper::header::{HeaderValue, AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL};
 use hyper::HeaderMap;
 use jsonrpsee::core::middleware::{Batch, BatchEntry, BatchEntryErr, Notification};
 use jsonrpsee::server::middleware::rpc::RpcServiceT;
+use jsonrpsee::types::error::INVALID_PARAMS_CODE;
 use jsonrpsee::types::{ErrorObject, ErrorObjectOwned, Request};
 use jsonrpsee::MethodResponse;
 
@@ -26,6 +27,7 @@ use super::biscuit::{AuthRule, BiscuitAuth};
 const BEARER_PREFIX: &str = "Bearer ";
 pub(super) const BROWSER_WS_PROTOCOL: &str = "fiber-rpc";
 const BROWSER_BEARER_PREFIX: &str = "base64url.bearer.authorization.fiber.";
+const SERDE_JSON_RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
 
 /// Normalize browser credentials on the dedicated WS listener into ordinary Bearer auth.
 /// The credential protocol is removed before upgrading so it cannot be echoed back.
@@ -114,18 +116,28 @@ impl<S> BiscuitAuthMiddleware<S> {
         params.as_array()?.first().cloned()
     }
 
-    fn inject_rpc_context(&self, req: &mut Request<'_>, ctx: RpcContext) {
+    fn inject_rpc_context(
+        &self,
+        req: &mut Request<'_>,
+        ctx: RpcContext,
+    ) -> std::result::Result<(), ErrorObjectOwned> {
         let body = req
             .params()
             .parse::<serde_json::Value>()
             .unwrap_or_default();
 
         let params = self.extract_params(body).unwrap_or_default();
-        req.params = Some(Cow::Owned(
-            serde_json::value::to_raw_value(&[serde_json::json!(ctx), params])
-                .expect("serialize injected params"),
-        ));
+        if contains_reserved_raw_value_key(&params) {
+            return Err(invalid_params_error(
+                &req.method,
+                "invalid reserved serde_json RawValue key in params",
+            ));
+        }
+        let raw = serde_json::value::to_raw_value(&[serde_json::json!(ctx), params])
+            .map_err(|err| invalid_params_error(&req.method, err))?;
+        req.params = Some(Cow::Owned(raw));
         tracing::trace!("Injected req params {:?}", &req.params);
+        Ok(())
     }
 
     fn authorization(&self) -> Result<RpcAuthorization> {
@@ -136,29 +148,36 @@ impl<S> BiscuitAuthMiddleware<S> {
     }
 
     /// Authorize the request
-    fn auth_call(&self, req: &mut Request<'_>) -> Result<()> {
-        let authorization = self.authorization()?;
-        if let Some((token, rule)) = authorization.authorize(&req.method)? {
-            let meta = extract_token_metadata(&token)?;
+    fn auth_call(&self, req: &mut Request<'_>) -> std::result::Result<(), ErrorObjectOwned> {
+        let authorization = self
+            .authorization()
+            .map_err(|err| auth_reject_error(&req.method, &err))?;
+        if let Some((token, rule)) = authorization
+            .authorize(&req.method)
+            .map_err(|err| auth_reject_error(&req.method, &err))?
+        {
+            let meta = extract_token_metadata(&token)
+                .map_err(|err| auth_reject_error(&req.method, &err))?;
             let tenant_scoped = meta.tenant_id.is_some();
             if let Some(tenant_id) = meta.tenant_id {
                 req.extensions_mut().insert(AuthenticatedTenant(tenant_id));
             }
             if rule.require_rpc_context {
                 let node_id = match (tenant_scoped, meta.node_id) {
-                    (true, Some(node_id)) if node_id != NodeId::local() => node_id,
-                    (true, Some(_)) => {
-                        bail!("tenant token cannot access the host watchtower namespace")
-                    }
-                    (true, None) => bail!("tenant token is missing a node fact"),
-                    (false, Some(node_id)) => node_id,
-                    (false, None) => NodeId::local(),
-                };
+                    (true, Some(node_id)) if node_id != NodeId::local() => Ok(node_id),
+                    (true, Some(_)) => Err(anyhow!(
+                        "tenant token cannot access the host watchtower namespace"
+                    )),
+                    (true, None) => Err(anyhow!("tenant token is missing a node fact")),
+                    (false, Some(node_id)) => Ok(node_id),
+                    (false, None) => Ok(NodeId::local()),
+                }
+                .map_err(|err| auth_reject_error(&req.method, &err))?;
                 let ctx = RpcContext {
                     node_id: node_id.to_string(),
                     tenant_scoped,
                 };
-                self.inject_rpc_context(req, ctx);
+                self.inject_rpc_context(req, ctx)?;
             }
         } else {
             // local rpc, auth token is none
@@ -172,7 +191,7 @@ impl<S> BiscuitAuthMiddleware<S> {
                             node_id: node_id.to_string(),
                             tenant_scoped: false,
                         };
-                        self.inject_rpc_context(req, ctx);
+                        self.inject_rpc_context(req, ctx)?;
                     }
                 }
                 Err(err) => {
@@ -227,10 +246,7 @@ where
         mut req: Request<'a>,
     ) -> impl Future<Output = Self::MethodResponse> + Send + 'a {
         let this = self.clone();
-        let auth_error = this
-            .auth_call(&mut req)
-            .err()
-            .map(|err| auth_reject_error(&req.method, &err));
+        let auth_error = this.auth_call(&mut req).err();
 
         async move {
             if let Some(err) = auth_error {
@@ -247,10 +263,7 @@ where
             .filter_map(|entry| match entry {
                 Ok(BatchEntry::Call(mut req)) => match self.auth_call(&mut req) {
                     Ok(()) => Some(Ok(BatchEntry::Call(req))),
-                    Err(err) => {
-                        let rpc_error = auth_reject_error(&req.method, &err);
-                        Some(Err(BatchEntryErr::new(req.id, rpc_error)))
-                    }
+                    Err(rpc_error) => Some(Err(BatchEntryErr::new(req.id, rpc_error))),
                 },
                 Ok(BatchEntry::Notification(mut notif)) => {
                     // ignore permissionless or unsupported notification
@@ -334,6 +347,34 @@ fn log_auth_rejection(method: &str, error: &Error) {
             );
         }
     }
+}
+
+fn contains_reserved_raw_value_key(value: &serde_json::Value) -> bool {
+    let mut stack = vec![value];
+    while let Some(current) = stack.pop() {
+        match current {
+            serde_json::Value::Object(map) => {
+                if map.contains_key(SERDE_JSON_RAW_VALUE_TOKEN) {
+                    return true;
+                }
+                stack.extend(map.values());
+            }
+            serde_json::Value::Array(items) => {
+                stack.extend(items.iter());
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn invalid_params_error(method: &str, error: impl std::fmt::Display) -> ErrorObjectOwned {
+    tracing::debug!(
+        rpc_method = method,
+        error = %error,
+        "Rejected RPC request with invalid parameters during RpcContext injection"
+    );
+    ErrorObject::owned(INVALID_PARAMS_CODE, "Invalid params", None::<()>)
 }
 
 fn auth_reject_error(method: &str, error: &Error) -> ErrorObjectOwned {
