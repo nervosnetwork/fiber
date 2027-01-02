@@ -104,7 +104,8 @@ use crate::fiber::gossip::{GossipConfig, GossipService, SubscribableGossipMessag
 use crate::fiber::onchain_tlc_reconcile::{
     collect_onchain_confirmed_payer_tlcs, collect_onchain_excluded_fulfilled_tlcs,
     collect_onchain_excluded_tlcs, collect_onchain_fulfilled_tlcs, collect_onchain_payer_failures,
-    collect_onchain_received_timeout_settled_tlcs, collect_onchain_timeout_settled_tlcs,
+    collect_onchain_received_timeout_settled_tlcs, collect_onchain_revoked_failed_tlcs,
+    collect_onchain_revoked_fulfilled_tlcs, collect_onchain_timeout_settled_tlcs,
     confirm_onchain_payer_fulfill, has_unresolved_onchain_tlcs, onchain_fulfilled_preimage,
     recover_shutdown_settlement_data_with_superseded, verify_and_select_settlement_data,
     OnChainConfirmedPayerTlc, OnChainTimeoutTlcRole,
@@ -5374,7 +5375,13 @@ where
         // Forwarded offered TLCs relay upstream before the downstream channel is marked removed;
         // source payments and payee invoices are completed locally.
         let mut fulfilled = collect_onchain_fulfilled_tlcs(actor_state, &self.store);
-        for tlc in collect_onchain_excluded_fulfilled_tlcs(actor_state, &self.store) {
+        for tlc in collect_onchain_excluded_fulfilled_tlcs(actor_state, &self.store)
+            .into_iter()
+            .chain(collect_onchain_revoked_fulfilled_tlcs(
+                actor_state,
+                &self.store,
+            ))
+        {
             if !fulfilled
                 .iter()
                 .any(|existing| existing.tlc_id == tlc.tlc_id)
@@ -5521,7 +5528,13 @@ where
             actor_state_changed = true;
         }
 
-        for tlc in collect_onchain_excluded_tlcs(actor_state, &self.store) {
+        for tlc in collect_onchain_excluded_tlcs(actor_state, &self.store)
+            .into_iter()
+            .chain(collect_onchain_revoked_failed_tlcs(
+                actor_state,
+                &self.store,
+            ))
+        {
             let session_key = tlc.session_key();
             let reason = tlc.remove_reason(TlcErrorCode::PermanentChannelFailure);
             match tlc.role {

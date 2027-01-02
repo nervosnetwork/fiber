@@ -545,6 +545,27 @@ pub(crate) fn confirm_onchain_payer_fulfill(
     true
 }
 
+fn is_revocation_settlement_record(
+    state: &ChannelActorState,
+    store: &impl ChannelActorStateStore,
+    record: &fiber_types::ShutdownSettlementRecord,
+) -> bool {
+    // Zero amounts AND empty TLC list identify the synthetic revocation scope, not a real snapshot.
+    // A verified UDT commitment can have both balances locked in listed TLCs (0/0) with non-empty `tlcs`.
+    (record.settlement_data.local_amount == 0
+        && record.settlement_data.remote_amount == 0
+        && record.settlement_data.tlcs.is_empty())
+        // Revocation data describes the peer's commitments, never our local commitment.
+        || (record.for_remote
+            && store
+                .get_local_watch_channel(&state.get_id())
+                .is_some_and(|data| {
+                    data.revocation_data.is_some_and(|revocation| {
+                        record.commitment_number <= revocation.commitment_number
+                    })
+                }))
+}
+
 fn verified_non_revoked_shutdown_record(
     state: &ChannelActorState,
     store: &impl ChannelActorStateStore,
@@ -557,23 +578,25 @@ fn verified_non_revoked_shutdown_record(
     }
     // A missing or mismatched shutdown snapshot cannot prove exclusion.
     let record = state.load_shutdown_settlement_record(store)?;
-    // Zero amounts AND empty TLC list identify the synthetic revocation scope, not a real snapshot.
-    // A verified UDT commitment can have both balances locked in listed TLCs (0/0) with non-empty `tlcs`.
-    if (record.settlement_data.local_amount == 0
-        && record.settlement_data.remote_amount == 0
-        && record.settlement_data.tlcs.is_empty())
-        // Revocation data describes the peer's commitments, never our local commitment.
-        || (record.for_remote && store
-            .get_local_watch_channel(&state.get_id())
-            .is_some_and(|data| {
-                data.revocation_data.is_some_and(|revocation| {
-                    record.commitment_number <= revocation.commitment_number
-                })
-            }))
-    {
+    if is_revocation_settlement_record(state, store, &record) {
         return None;
     }
     Some(record)
+}
+
+/// Returns the shutdown record once a revoked commitment's on-chain settlement/revocation
+/// spend has been confirmed (`ONCHAIN_SETTLEMENT_CONFIRMED`), meaning no further on-chain
+/// TLC claims can occur and remaining active offered TLCs must be reconciled before clearing
+/// `WAITING_ONCHAIN_SETTLEMENT`.
+fn confirmed_revocation_settlement_record(
+    state: &ChannelActorState,
+    store: &impl ChannelActorStateStore,
+) -> Option<fiber_types::ShutdownSettlementRecord> {
+    if !state.is_waiting_onchain_settlement() || !state.is_onchain_settlement_confirmed() {
+        return None;
+    }
+    let record = state.load_shutdown_settlement_record(store)?;
+    is_revocation_settlement_record(state, store, &record).then_some(record)
 }
 
 fn settlement_record_includes_tlc(
@@ -705,6 +728,106 @@ pub(crate) fn collect_onchain_excluded_fulfilled_tlcs(
         .collect()
 }
 
+/// Active offered TLCs remaining after a revoked commitment's on-chain settlement/revocation
+/// spend is confirmed can no longer settle on-chain and must be failed upstream or on the
+/// payer session before `WAITING_ONCHAIN_SETTLEMENT` is cleared.
+pub(crate) fn collect_onchain_revoked_failed_tlcs(
+    state: &ChannelActorState,
+    store: &impl ChannelActorStateStore,
+) -> Vec<OnChainTimeoutSettledTlc> {
+    if confirmed_revocation_settlement_record(state, store).is_none() {
+        return vec![];
+    }
+    let channel_id = state.get_id();
+    state
+        .tlc_state
+        .offered_tlcs
+        .tlcs
+        .iter()
+        .filter(|tlc| {
+            !tlc.applied_flags.contains(AppliedFlags::REMOVE)
+                && (tlc.removed_confirmed_at.is_none() || !has_pending_remove_effect(state, tlc))
+                && !matches!(
+                    resolve_onchain_tlc(
+                        &channel_id,
+                        store,
+                        tlc.tlc_id,
+                        tlc.payment_hash,
+                        tlc.hash_algorithm,
+                    ),
+                    OnChainTlcResolution::Fulfilled(_)
+                )
+                && !matches!(
+                    &tlc.removed_reason,
+                    Some(RemoveTlcReason::RemoveTlcFulfill(fulfill))
+                        if Hash256::from(tlc.hash_algorithm.hash(fulfill.payment_preimage))
+                            == tlc.payment_hash
+                )
+        })
+        .map(|tlc| OnChainTimeoutSettledTlc {
+            upstream_tlc_key: tlc.upstream_tlc_key,
+            tlc_id: tlc.tlc_id,
+            payment_hash: tlc.payment_hash,
+            shared_secret: tlc.shared_secret,
+            recorded_fail: match &tlc.removed_reason {
+                Some(RemoveTlcReason::RemoveTlcFail(packet)) => Some(packet.clone()),
+                _ => None,
+            },
+            role: match tlc.forwarding_tlc {
+                Some((forwarding_channel_id, forwarding_tlc_id)) => {
+                    OnChainTimeoutTlcRole::Forwarded {
+                        forwarding_channel_id,
+                        forwarding_tlc_id,
+                    }
+                }
+                None => OnChainTimeoutTlcRole::OriginPayer {
+                    attempt_id: tlc.attempt_id,
+                },
+            },
+        })
+        .collect()
+}
+
+/// Offered fulfillments recorded before a revoked commitment was swept on-chain must still
+/// settle upstream or notify the payer before `WAITING_ONCHAIN_SETTLEMENT` is cleared.
+pub(crate) fn collect_onchain_revoked_fulfilled_tlcs(
+    state: &ChannelActorState,
+    store: &impl ChannelActorStateStore,
+) -> Vec<OnChainFulfilledTlc> {
+    if confirmed_revocation_settlement_record(state, store).is_none() {
+        return vec![];
+    }
+    state
+        .tlc_state
+        .offered_tlcs
+        .tlcs
+        .iter()
+        .filter_map(|tlc| {
+            if tlc.applied_flags.contains(AppliedFlags::REMOVE) {
+                return None;
+            }
+            let Some(RemoveTlcReason::RemoveTlcFulfill(fulfill)) = &tlc.removed_reason else {
+                return None;
+            };
+            if tlc.removed_confirmed_at.is_some() && has_pending_remove_effect(state, tlc) {
+                return None;
+            }
+            if Hash256::from(tlc.hash_algorithm.hash(fulfill.payment_preimage)) != tlc.payment_hash
+            {
+                return None;
+            }
+            Some(OnChainFulfilledTlc {
+                upstream_tlc_key: tlc.upstream_tlc_key,
+                tlc_id: tlc.tlc_id,
+                forwarding_tlc: tlc.forwarding_tlc,
+                payment_hash: tlc.payment_hash,
+                attempt_id: tlc.attempt_id,
+                preimage: fulfill.payment_preimage,
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn collect_onchain_timeout_settled_tlcs(
     state: &ChannelActorState,
     store: &impl ChannelActorStateStore,
@@ -769,6 +892,11 @@ pub(crate) fn collect_onchain_payer_failures(
     collect_onchain_excluded_tlcs(state, store)
         .into_iter()
         .map(|tlc| (tlc, TlcErrorCode::PermanentChannelFailure))
+        .chain(
+            collect_onchain_revoked_failed_tlcs(state, store)
+                .into_iter()
+                .map(|tlc| (tlc, TlcErrorCode::PermanentChannelFailure)),
+        )
         .chain(
             collect_onchain_timeout_settled_tlcs(state, store, expect_expiry)
                 .into_iter()

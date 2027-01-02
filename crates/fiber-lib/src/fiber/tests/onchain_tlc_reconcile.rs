@@ -5386,3 +5386,427 @@ async fn check_channel_shutdown_settlement_reconciles_live_terminal_and_indexer_
         );
     }
 }
+
+#[test]
+fn test_revoked_settlement_reconciles_offered_tlcs_only_after_confirmation() {
+    use crate::fiber::onchain_tlc_reconcile::{
+        collect_onchain_payer_failures, collect_onchain_revoked_failed_tlcs,
+        collect_onchain_revoked_fulfilled_tlcs,
+    };
+
+    let store = MockStore::new();
+    let channel_id = gen_rand_sha256_hash();
+    let upstream_ch = gen_rand_sha256_hash();
+    let mut state = empty_channel_state(channel_id);
+    let waiting = CloseFlags::UNCOOPERATIVE_REMOTE | CloseFlags::WAITING_ONCHAIN_SETTLEMENT;
+    state.state = ChannelState::Closed(waiting);
+    state.shutdown_transaction_hash = Some(gen_rand_sha256_hash().into());
+
+    let preimage = gen_rand_sha256_hash();
+    let hash_0 = gen_rand_sha256_hash();
+    let hash_1 = gen_rand_sha256_hash();
+    let hash_2 = payment_hash_for(preimage, HashAlgorithm::CkbHash);
+    let hash_3 = gen_rand_sha256_hash();
+
+    let mut tlc_0 = tlc_info(
+        TLCId::Offered(0),
+        TlcStatus::Outbound(OutboundTlcStatus::Committed),
+        hash_0,
+        HashAlgorithm::CkbHash,
+    );
+    tlc_0.attempt_id = Some(1);
+    state.tlc_state.add_offered_tlc(tlc_0);
+
+    let mut tlc_1 = tlc_info(
+        TLCId::Offered(1),
+        TlcStatus::Outbound(OutboundTlcStatus::LocalAnnounced),
+        hash_1,
+        HashAlgorithm::CkbHash,
+    );
+    tlc_1.forwarding_tlc = Some((upstream_ch, 7));
+    state.tlc_state.add_offered_tlc(tlc_1);
+
+    let mut tlc_2 = tlc_info(
+        TLCId::Offered(2),
+        TlcStatus::Outbound(OutboundTlcStatus::Committed),
+        hash_2,
+        HashAlgorithm::CkbHash,
+    );
+    tlc_2.removed_reason = Some(RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
+        payment_preimage: preimage,
+    }));
+    state.tlc_state.add_offered_tlc(tlc_2);
+
+    let mut tlc_3 = tlc_info(
+        TLCId::Offered(3),
+        TlcStatus::Outbound(OutboundTlcStatus::Committed),
+        hash_3,
+        HashAlgorithm::CkbHash,
+    );
+    tlc_3.applied_flags.insert(AppliedFlags::REMOVE);
+    state.tlc_state.add_offered_tlc(tlc_3);
+
+    // Synthetic empty revocation scope.
+    store.store_shutdown_settlement_record(
+        &channel_id,
+        &ShutdownSettlementRecord {
+            shutdown_tx_hash: state.shutdown_transaction_hash.clone().unwrap(),
+            for_remote: true,
+            commitment_number: 1,
+            settlement_data: SettlementData {
+                local_amount: 0,
+                remote_amount: 0,
+                tlcs: vec![],
+            },
+        },
+    );
+
+    // Before ONCHAIN_SETTLEMENT_CONFIRMED, revoked collectors must stay empty.
+    assert!(collect_onchain_revoked_failed_tlcs(&state, &store).is_empty());
+    assert!(collect_onchain_revoked_fulfilled_tlcs(&state, &store).is_empty());
+    assert!(collect_onchain_payer_failures(&state, &store).is_empty());
+
+    // After ONCHAIN_SETTLEMENT_CONFIRMED, active offered TLCs are collected by outcome.
+    state.state = ChannelState::Closed(waiting | CloseFlags::ONCHAIN_SETTLEMENT_CONFIRMED);
+    let failed = collect_onchain_revoked_failed_tlcs(&state, &store);
+    assert_eq!(
+        failed.iter().map(|t| t.tlc_id).collect::<Vec<_>>(),
+        vec![TLCId::Offered(0), TLCId::Offered(1)]
+    );
+    let fulfilled = collect_onchain_revoked_fulfilled_tlcs(&state, &store);
+    assert_eq!(
+        fulfilled.iter().map(|t| t.tlc_id).collect::<Vec<_>>(),
+        vec![TLCId::Offered(2)]
+    );
+    let payer_failures = collect_onchain_payer_failures(&state, &store);
+    assert_eq!(payer_failures.len(), 1);
+    assert_eq!(payer_failures[0].0.tlc_id, TLCId::Offered(0));
+    assert_eq!(payer_failures[0].1, TlcErrorCode::PermanentChannelFailure);
+
+    // Once an on-chain preimage proof exists for Offered(0), it must not be failed.
+    let preimage_0 = gen_rand_sha256_hash();
+    let hash_0_actual = payment_hash_for(preimage_0, HashAlgorithm::CkbHash);
+    state
+        .tlc_state
+        .get_mut(&TLCId::Offered(0))
+        .unwrap()
+        .payment_hash = hash_0_actual;
+    let store_with_proof = store.with_onchain_preimage(
+        channel_id,
+        TLCId::Offered(0),
+        hash_0_actual,
+        HashAlgorithm::CkbHash,
+        preimage_0,
+    );
+    let failed_after_proof = collect_onchain_revoked_failed_tlcs(&state, &store_with_proof);
+    assert_eq!(
+        failed_after_proof
+            .iter()
+            .map(|t| t.tlc_id)
+            .collect::<Vec<_>>(),
+        vec![TLCId::Offered(1)]
+    );
+}
+
+#[tokio::test]
+async fn test_confirmed_revocation_fails_active_committed_payer_tlc_before_clearing_waiting() {
+    use crate::fiber::graph::NetworkGraphStateStore;
+    use crate::fiber::payment::SendPaymentDataBuilder;
+    use fiber_types::{AttemptStatus, PaymentHopData, PaymentSession, PaymentStatus};
+
+    for live_actor in [false, true] {
+        let mut node = NetworkNode::new().await;
+        let channel_id = gen_rand_sha256_hash();
+        let payment_hash = gen_rand_sha256_hash();
+        let mut state = empty_channel_state(channel_id);
+        state.state = ChannelState::Closed(
+            CloseFlags::UNCOOPERATIVE_REMOTE | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+        );
+        let mut tlc = tlc_info(
+            TLCId::Offered(0),
+            TlcStatus::Outbound(OutboundTlcStatus::Committed),
+            payment_hash,
+            HashAlgorithm::CkbHash,
+        );
+        tlc.attempt_id = Some(1);
+        tlc.expiry = u64::MAX;
+        state.tlc_state.add_offered_tlc(tlc);
+        state.funding_tx = Some(
+            TransactionBuilder::default()
+                .output(
+                    CellOutput::new_builder()
+                        .capacity(100_000_000_000u64)
+                        .build(),
+                )
+                .output_data(ckb_types::packed::Bytes::default())
+                .build()
+                .data(),
+        );
+        let source = state.get_local_pubkey();
+        let target = gen_rand_fiber_public_key();
+        let mut session = PaymentSession {
+            request: SendPaymentDataBuilder::new(target, 1000, payment_hash)
+                .max_fee_amount(Some(100))
+                .build()
+                .unwrap(),
+            status: PaymentStatus::Inflight,
+            last_error: None,
+            last_error_code: None,
+            try_limit: 3,
+            created_at: 0,
+            last_updated_at: 0,
+            cached_attempts: vec![],
+        };
+        let mut attempt = session.new_attempt(
+            1,
+            source,
+            target,
+            vec![
+                PaymentHopData {
+                    amount: 1000,
+                    next_hop: Some(target),
+                    funding_tx_hash: state
+                        .get_funding_transaction_outpoint()
+                        .unwrap()
+                        .tx_hash()
+                        .into(),
+                    ..Default::default()
+                },
+                PaymentHopData {
+                    amount: 1000,
+                    ..Default::default()
+                },
+            ],
+        );
+        attempt.set_inflight_status();
+        attempt.try_limit = 1;
+        attempt.tried_times = 2;
+        session.append_attempt(attempt.clone());
+        node.store.insert_payment_session(session);
+        node.store.insert_attempt(attempt);
+
+        state.shutdown_transaction_hash = Some(gen_rand_sha256_hash().into());
+        node.store.store_shutdown_settlement_record(
+            &channel_id,
+            &ShutdownSettlementRecord {
+                shutdown_tx_hash: state.shutdown_transaction_hash.clone().unwrap(),
+                for_remote: true,
+                commitment_number: 1,
+                settlement_data: SettlementData {
+                    local_amount: 0,
+                    remote_amount: 0,
+                    tlcs: vec![],
+                },
+            },
+        );
+        state.sign_test_bootstrap_v2().expect("signed V2 fixture");
+        node.store.insert_channel_actor_state_for_test(state);
+
+        if live_actor {
+            let key = Privkey::from([11; 32]);
+            let (actor, _handle) = Actor::spawn(
+                None,
+                ChannelActor::new(
+                    key.pubkey(),
+                    target,
+                    FiberActorRef::from_network(&node.network_actor),
+                    node.store.clone(),
+                    None,
+                ),
+                ChannelInitializationParameter {
+                    operation: ChannelInitializationOperation::RestoreOfflineChannel(channel_id),
+                    ephemeral_config: Default::default(),
+                    private_key: key,
+                },
+            )
+            .await
+            .unwrap();
+            ractor::call!(
+                node.network_actor,
+                |reply| NetworkActorMessage::new_command(FiberActorCommand::Test(
+                    TestCommand::InstallChannelActor(channel_id, actor, reply)
+                ))
+            )
+            .unwrap();
+        }
+
+        node.network_actor
+            .send_message(NetworkActorMessage::new_event(
+                FiberActorEvent::ChannelSettlementCompleted(channel_id),
+            ))
+            .unwrap();
+        wait_for_settlement_completion(&node, channel_id).await;
+
+        let final_state = node
+            .store
+            .get_channel_actor_state(&channel_id)
+            .expect("load final channel state");
+        let ChannelState::Closed(flags) = final_state.state else {
+            panic!("expected closed channel, got {:?}", final_state.state);
+        };
+        assert!(!flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT));
+        assert!(!flags.contains(CloseFlags::ONCHAIN_SETTLEMENT_CONFIRMED));
+        assert!(node
+            .store
+            .get_shutdown_settlement_record(&channel_id)
+            .is_none());
+
+        let tlc_after = final_state
+            .tlc_state
+            .get(&TLCId::Offered(0))
+            .expect("offered TLC retained");
+        assert!(
+            tlc_after.applied_flags.contains(AppliedFlags::REMOVE),
+            "live_actor={live_actor}: offered TLC must be marked removed"
+        );
+        assert!(
+            matches!(
+                tlc_after.removed_reason,
+                Some(RemoveTlcReason::RemoveTlcFail(_))
+            ),
+            "live_actor={live_actor}: expected RemoveTlcFail, got {:?}",
+            tlc_after.removed_reason
+        );
+
+        let key = crate::fiber_types::PaymentSessionKey::from(payment_hash);
+        let attempt_after = node.store.get_attempt(key, 1).expect("load attempt");
+        assert_eq!(
+            attempt_after.status,
+            AttemptStatus::Failed,
+            "live_actor={live_actor}: payer attempt must not stay Inflight"
+        );
+        let session_after = node
+            .store
+            .get_payment_session(key)
+            .expect("load payment session");
+        assert_eq!(
+            session_after.status,
+            PaymentStatus::Failed,
+            "live_actor={live_actor}: payment session must transition to Failed"
+        );
+
+        node.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn test_confirmed_revocation_relays_failure_upstream_for_forwarded_tlc() {
+    let mut node = NetworkNode::new().await;
+    let downstream_id = gen_rand_sha256_hash();
+    let upstream_id = gen_rand_sha256_hash();
+    let payment_hash = gen_rand_sha256_hash();
+
+    let mut downstream = empty_channel_state(downstream_id);
+    downstream.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_REMOTE | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+    );
+    downstream.shutdown_transaction_hash = Some(gen_rand_sha256_hash().into());
+    let mut tlc = tlc_info(
+        TLCId::Offered(0),
+        TlcStatus::Outbound(OutboundTlcStatus::Committed),
+        payment_hash,
+        HashAlgorithm::CkbHash,
+    );
+    tlc.forwarding_tlc = Some((upstream_id, 0));
+    tlc.expiry = u64::MAX;
+    downstream.tlc_state.add_offered_tlc(tlc);
+    downstream
+        .sign_test_bootstrap_v2()
+        .expect("signed V2 fixture");
+    node.store
+        .insert_channel_actor_state_for_test(downstream.clone());
+    node.store.store_shutdown_settlement_record(
+        &downstream_id,
+        &ShutdownSettlementRecord {
+            shutdown_tx_hash: downstream.shutdown_transaction_hash.clone().unwrap(),
+            for_remote: true,
+            commitment_number: 1,
+            settlement_data: SettlementData {
+                local_amount: 0,
+                remote_amount: 0,
+                tlcs: vec![],
+            },
+        },
+    );
+
+    // Without the upstream channel present, downstream must stay waiting and keep Offered(0) unremoved.
+    node.network_actor
+        .send_message(NetworkActorMessage::new_event(
+            FiberActorEvent::ChannelSettlementCompleted(downstream_id),
+        ))
+        .unwrap();
+    node.node_info().await;
+    let pending = node
+        .store
+        .get_channel_actor_state(&downstream_id)
+        .expect("load downstream");
+    assert!(pending.is_waiting_onchain_settlement());
+    assert!(!pending
+        .tlc_state
+        .get(&TLCId::Offered(0))
+        .unwrap()
+        .applied_flags
+        .contains(AppliedFlags::REMOVE));
+
+    // Once upstream channel exists, relaying the failure marks downstream Offered(0) removed
+    // and clears WAITING_ONCHAIN_SETTLEMENT.
+    let mut upstream = empty_channel_state(upstream_id);
+    upstream.state = ChannelState::ChannelReady;
+    let mut upstream_tlc = tlc_info(
+        TLCId::Received(0),
+        TlcStatus::Inbound(InboundTlcStatus::Committed),
+        payment_hash,
+        HashAlgorithm::CkbHash,
+    );
+    upstream_tlc.expiry = u64::MAX;
+    upstream.tlc_state.add_received_tlc(upstream_tlc);
+    node.store.insert_channel_actor_state_for_test(upstream);
+
+    for _ in 0..3 {
+        node.network_actor
+            .send_message(NetworkActorMessage::new_command(
+                FiberActorCommand::CheckChannels,
+            ))
+            .unwrap();
+        node.node_info().await;
+    }
+
+    wait_for_settlement_completion(&node, downstream_id).await;
+    let final_downstream = node
+        .store
+        .get_channel_actor_state(&downstream_id)
+        .expect("load final downstream");
+    let downstream_tlc = final_downstream
+        .tlc_state
+        .get(&TLCId::Offered(0))
+        .expect("load downstream TLC");
+    assert!(downstream_tlc.applied_flags.contains(AppliedFlags::REMOVE));
+    assert!(matches!(
+        downstream_tlc.removed_reason,
+        Some(RemoveTlcReason::RemoveTlcFail(_))
+    ));
+
+    let final_upstream = node
+        .store
+        .get_channel_actor_state(&upstream_id)
+        .expect("load final upstream");
+    let upstream_queued_fail = final_upstream.retryable_tlc_operations.iter().any(|op| {
+        matches!(
+            op,
+            RetryableTlcOperation::RemoveTlc(TLCId::Received(0), RemoveTlcReason::RemoveTlcFail(_))
+        )
+    });
+    assert!(
+        upstream_queued_fail
+            || matches!(
+                final_upstream
+                    .tlc_state
+                    .get(&TLCId::Received(0))
+                    .and_then(|t| t.removed_reason.as_ref()),
+                Some(RemoveTlcReason::RemoveTlcFail(_))
+            ),
+        "expected RemoveTlcFail queued or applied on upstream channel"
+    );
+
+    node.stop().await;
+}
