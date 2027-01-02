@@ -220,14 +220,14 @@ impl Store {
     ///
     /// A namespaced store owns its own migration version key, so migrations
     /// scan only that node's logical keyspace.
+    pub fn ensure_current_schema(&self) -> Result<(), String> {
+        run_auto_migrate(self, Box::new(|_| true), Box::new(|_| {}))
+    }
+
     /// Whether this store namespace is already stamped at `LATEST_DB_VERSION`.
     pub fn is_current_schema(&self) -> bool {
         self.get(MIGRATION_VERSION_KEY).as_deref()
             == Some(fiber_store::migration::LATEST_DB_VERSION.as_bytes())
-    }
-
-    pub fn ensure_current_schema(&self) -> Result<(), String> {
-        run_auto_migrate(self, Box::new(|_| true), Box::new(|_| {}))
     }
 
     fn namespace_prefix(&self) -> Option<Vec<u8>> {
