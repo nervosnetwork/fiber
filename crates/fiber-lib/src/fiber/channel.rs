@@ -22,10 +22,12 @@ use crate::fiber::network::{
     buffered_trampoline_upstream_status, BufferedTrampolineUpstreamStatus,
 };
 use crate::fiber::onchain_tlc_reconcile::{
+    apply_onchain_fulfilled_received_tlc, apply_onchain_timed_out_received_tlc,
     collect_onchain_confirmed_payer_tlcs, collect_onchain_excluded_fulfilled_tlcs,
     collect_onchain_excluded_tlcs, collect_onchain_fulfilled_tlcs, collect_onchain_payer_failures,
     collect_onchain_received_timeout_settled_tlcs, collect_onchain_timeout_settled_tlcs,
-    confirm_onchain_payer_fulfill, has_unresolved_onchain_tlcs, onchain_fulfilled_preimage,
+    confirm_onchain_payer_fulfill, has_unresolved_onchain_tlcs,
+    is_onchain_confirmed_fulfilled_received_tlc, onchain_fulfilled_preimage,
     OnChainConfirmedPayerTlc, OnChainTimeoutTlcRole, OnChainTlcSettlement,
 };
 use crate::fiber::session::{allocate_nonce, bind_context, guarded_sign, new_session};
@@ -2234,6 +2236,17 @@ where
             {
                 self.remove_preimage(tlc_info.payment_hash);
             }
+        } else if tlc_info.is_received()
+            && tlc_info.forwarding_tlc.is_none()
+            && !was_waiting_forward
+        {
+            self.store
+                .remove_payment_hold_tlc(&tlc_info.payment_hash, &state.id, tlc_info.id());
+            crate::fiber::settle_tlc_set_command::expire_unfulfillable_received_invoice_with_state(
+                &self.store,
+                &tlc_info.payment_hash,
+                Some(state),
+            );
         }
 
         if tlc_info.is_offered() {
@@ -3751,7 +3764,7 @@ where
                 }
                 TLCId::Received(id) => {
                     self.store.insert_preimage(tlc.payment_hash, tlc.preimage);
-                    state.tlc_state.set_received_tlc_removed(id, fulfill);
+                    apply_onchain_fulfilled_received_tlc(state, id, fulfill);
                     self.store
                         .remove_payment_hold_tlc(&tlc.payment_hash, &state.id, id);
                     onchain_fulfilled_invoice_hashes.insert(tlc.payment_hash);
@@ -3870,10 +3883,7 @@ where
             .received_tlcs
             .tlcs
             .iter()
-            .filter(|tlc| {
-                self.onchain_confirmed_fulfill_reason(&channel_id, tlc)
-                    .is_some()
-            })
+            .filter(|tlc| is_onchain_confirmed_fulfilled_received_tlc(state, &self.store, tlc))
             .map(|tlc| tlc.payment_hash)
             .filter(|payment_hash| {
                 self.store.get_invoice_status(payment_hash) != Some(CkbInvoiceStatus::Paid)
@@ -3896,34 +3906,26 @@ where
     fn finalize_onchain_timed_out_received_tlcs(&self, state: &mut ChannelActorState) {
         let channel_id = state.get_id();
         let mut persisted_any = false;
+        let mut timed_out_hashes = std::collections::BTreeSet::new();
         for tlc in collect_onchain_received_timeout_settled_tlcs(state, &self.store) {
-            let tlc_id = TLCId::Received(tlc.tlc_id);
-            let payment_hash = if state
-                .tlc_state
-                .get(&tlc_id)
-                .is_some_and(|existing| existing.removed_reason.is_none())
-            {
-                let reason = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
-                    TlcErr::new(TlcErrorCode::ExpiryTooSoon),
-                    &NO_SHARED_SECRET,
-                ));
-                state.tlc_state.set_received_tlc_removed(tlc.tlc_id, reason)
-            } else if let Some(existing) = state.tlc_state.get(&tlc_id) {
-                existing.payment_hash
-            } else {
+            let Some(payment_hash) = apply_onchain_timed_out_received_tlc(state, tlc.tlc_id) else {
                 continue;
             };
-            if let Some(existing) = state.tlc_state.get_mut(&tlc_id) {
-                existing.applied_flags.insert(AppliedFlags::REMOVE);
-            }
             self.store
                 .remove_payment_hold_tlc(&payment_hash, &channel_id, tlc.tlc_id);
+            timed_out_hashes.insert(payment_hash);
             persisted_any = true;
         }
         if persisted_any {
             let signing_update = self.signing_events.prepare(state);
             self.store.insert_channel_actor_state(state.clone());
             signing_update.publish();
+            for payment_hash in timed_out_hashes {
+                super::settle_tlc_set_command::expire_unfulfillable_received_invoice(
+                    &self.store,
+                    &payment_hash,
+                );
+            }
         }
     }
 
@@ -4529,14 +4531,48 @@ where
                 myself.stop(Some(format!("ChannelStopped: {:?}", reason)));
             }
             ChannelEvent::ClosingTransactionConfirmed(tx_hash, force, close_by_us) => {
+                if !force
+                    && state.is_same_confirmed_coop_close(&tx_hash)
+                    && self.store.has_watch_channel(&state.get_id())
+                {
+                    self.network
+                        .send_message(FiberActorMessage::new_event(
+                            FiberActorEvent::ClosingTransactionPersisted(
+                                state.get_remote_pubkey(),
+                                state.get_id(),
+                                tx_hash.into(),
+                            ),
+                        ))
+                        .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+                    return Ok(());
+                }
                 state
-                    .update_close_transaction_confirmed(tx_hash, force, close_by_us)
+                    .update_close_transaction_confirmed(tx_hash.clone(), force, close_by_us)
                     .await?;
+                if !force {
+                    self.store
+                        .delete_shutdown_settlement_record(&state.get_id());
+                }
                 let signing_update = self.signing_events.prepare(state);
                 self.store.insert_channel_actor_state(state.clone());
                 signing_update.publish();
+                if !force {
+                    self.network
+                        .send_message(FiberActorMessage::new_event(
+                            FiberActorEvent::ClosingTransactionPersisted(
+                                state.get_remote_pubkey(),
+                                state.get_id(),
+                                tx_hash.into(),
+                            ),
+                        ))
+                        .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+                }
                 self.finalize_closed_retryable_tlc_operations(myself, state)
                     .await;
+                if force && state.is_waiting_onchain_settlement() {
+                    self.settle_onchain_fulfilled_tlcs(state).await;
+                    self.fail_onchain_excluded_tlcs(state);
+                }
                 debug_event!(self.network, "ChannelClosed");
                 if !state.has_pending_tlc_delivery()
                     && matches!(
@@ -4598,7 +4634,7 @@ where
                     self.apply_settled_remove_tlcs(myself, state, false).await;
                 }
                 let now = now_timestamp_as_millis_u64();
-                if state.is_reestablish_stalled(now) {
+                if state.ensure_v2_not_quarantined().is_ok() && state.is_reestablish_stalled(now) {
                     error!(
                         "Channel {} from peer {:?} has spent over {} ms waiting for channel recovery, shutting down it forcefully",
                         state.get_id(),
@@ -4728,6 +4764,7 @@ where
                 if state.is_onchain_settlement_confirmed() {
                     self.finalize_onchain_settlement(myself, state).await?;
                 } else {
+                    self.settle_onchain_fulfilled_tlcs(state).await;
                     self.fail_onchain_excluded_tlcs(state);
                 }
             }
@@ -8102,6 +8139,14 @@ impl ChannelActorState {
         self.state.is_closed()
     }
 
+    /// Whether this channel is already durably closed by the exact same cooperative closing tx.
+    pub(crate) fn is_same_confirmed_coop_close(&self, tx_hash: &H256) -> bool {
+        matches!(
+            self.state,
+            ChannelState::Closed(flags) if flags == CloseFlags::COOPERATIVE
+        ) && self.shutdown_transaction_hash.as_ref() == Some(tx_hash)
+    }
+
     pub(crate) fn update_state(&mut self, new_state: ChannelState) {
         if self.state != new_state {
             debug!(
@@ -10849,6 +10894,10 @@ impl ChannelActorState {
             | ChannelState::ShuttingDown(..)
             | ChannelState::AwaitingChannelReady(_)
                 if force => {}
+            ChannelState::Stale if force && !close_by_us => {}
+            ChannelState::Closed(flags)
+                if flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT)
+                    && self.shutdown_transaction_hash.as_ref() != Some(&tx_hash) => {}
             _ => {
                 return Err(ProcessingChannelError::InvalidState(format!(
                     "Expecting commitment transaction confirmed event in unexpected state {:?} force {force} close_by_us {close_by_us}",
@@ -10876,8 +10925,33 @@ impl ChannelActorState {
         self.pending_messages = Default::default();
         self.deferred_peer_tlc_updates.clear();
         self.clear_reestablish_and_wait_state();
+        if self
+            .shutdown_transaction_hash
+            .as_ref()
+            .is_some_and(|prev| prev != &tx_hash)
+        {
+            // A conflicting reorg switched the canonical closing tx; clear any speculative
+            // `AppliedFlags::REMOVE` stamped on unconfirmed received TLCs under the evicted tx.
+            for tlc in &mut self.tlc_state.received_tlcs.tlcs {
+                if tlc.removed_confirmed_at.is_none() {
+                    tlc.applied_flags.remove(AppliedFlags::REMOVE);
+                }
+            }
+        }
         self.update_state(closed_state);
         self.shutdown_transaction_hash.replace(tx_hash);
+        // Mark the closed channel down in the local routing graph immediately rather than waiting
+        // for ChannelActor::post_stop (which is deferred until on-chain settlement completes).
+        if let (Some(network), Some(outpoint)) = (
+            self.network.as_ref(),
+            self.get_funding_transaction_outpoint(),
+        ) {
+            let _ = network.send_message(FiberActorMessage::new_event(
+                FiberActorEvent::OwnedChannelUpdateEvent(
+                    super::graph::OwnedChannelUpdateEvent::Down(outpoint),
+                ),
+            ));
+        }
         // Recover the immutable snapshot from the confirmed transaction. Current TLC
         // state may have advanced since the local commitment was signed.
         // Broadcast the channel update message which disables the channel.

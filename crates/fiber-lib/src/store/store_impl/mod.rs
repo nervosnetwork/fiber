@@ -1886,18 +1886,7 @@ impl ChannelActorStateStore for Store {
     }
 
     fn has_watch_channel(&self, channel_id: &Hash256) -> bool {
-        #[cfg(feature = "watchtower")]
-        {
-            use crate::watchtower::WatchtowerStore;
-            self.get_watch_channels()
-                .iter()
-                .any(|w| w.channel_id == *channel_id)
-        }
-        #[cfg(not(feature = "watchtower"))]
-        {
-            let _ = channel_id;
-            false
-        }
+        self.get_local_watch_channel(channel_id).is_some()
     }
 
     fn get_onchain_tlc_settlement(

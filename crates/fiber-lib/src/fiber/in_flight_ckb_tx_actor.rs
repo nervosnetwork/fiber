@@ -39,8 +39,8 @@ const DUMMY_FUNDING_TX_INDEX: u32 = 0;
 pub enum InFlightCkbTxKind {
     /// Funding(channel_id)
     Funding(Hash256),
-    /// Closing(pubkey, channel_id, force_closing)
-    Closing(Pubkey, Hash256, bool),
+    /// Closing(pubkey, channel_id, force_closing, close_by_us)
+    Closing(Pubkey, Hash256, bool, bool),
 }
 
 pub struct InFlightCkbTxActor<C> {
@@ -476,13 +476,15 @@ where
                 }
             }
             (
-                InFlightCkbTxKind::Closing(pubkey, channel_id, force_closing),
+                InFlightCkbTxKind::Closing(pubkey, channel_id, force_closing, close_by_us),
                 TxStatus::Committed(..),
             ) => {
-                tracing::info!("Closing transaction {:?} confirmed", self.tx_hash);
-
-                // set close_by_us if we broadcast a force close
-                let close_by_us = force_closing;
+                tracing::info!(
+                    "Closing transaction {:?} confirmed (force_closing={}, close_by_us={})",
+                    self.tx_hash,
+                    force_closing,
+                    close_by_us
+                );
                 FiberActorEvent::ClosingTransactionConfirmed(
                     pubkey,
                     channel_id,
@@ -491,7 +493,7 @@ where
                     close_by_us,
                 )
             }
-            (InFlightCkbTxKind::Closing(pubkey, channel_id, _force_closing), status) => {
+            (InFlightCkbTxKind::Closing(pubkey, channel_id, _, _), status) => {
                 tracing::error!(
                     "Closing transaction {:?} failed to be confirmed with final status {:?}",
                     self.tx_hash,

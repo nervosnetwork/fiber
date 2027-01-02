@@ -39,7 +39,8 @@ use crate::fiber::network::{
     FiberActorCommand, FiberActorEvent, FiberActorMessage, FiberActorRef, NetworkActorMessage,
 };
 use crate::fiber::onchain_tlc_reconcile::{
-    can_reconcile_onchain_fulfillment, collect_onchain_fulfilled_tlcs,
+    can_reconcile_onchain_fulfillment, collect_onchain_excluded_fulfilled_tlcs,
+    collect_onchain_excluded_tlcs, collect_onchain_fulfilled_tlcs,
     collect_onchain_received_timeout_settled_tlcs, collect_onchain_timeout_settled_tlcs,
     has_unresolved_onchain_tlcs, has_unresolved_onchain_tlcs_for_snapshot, parse_commitment_lock,
     recover_shutdown_settlement_data_with_superseded, resolve_onchain_tlc,
@@ -4588,8 +4589,17 @@ fn test_excluded_local_announced_requires_confirmed_close_and_real_snapshot() {
     store.delete_shutdown_settlement_record(&state.get_id());
     assert!(collect_onchain_excluded_tlcs(&state, &store).is_empty());
     store.store_shutdown_settlement_record(&state.get_id(), &record);
+    // Excluded Committed outgoing TLCs (e.g. received peer RevokeAndAckV2 before peer echoed
+    // CommitmentSignedV2 onto the confirmed commitment) are also collected until AppliedFlags::REMOVE.
     state.tlc_state.get_mut(&TLCId::Offered(0)).unwrap().status =
         TlcStatus::Outbound(OutboundTlcStatus::Committed);
+    assert_eq!(collect_onchain_excluded_tlcs(&state, &store).len(), 1);
+    state
+        .tlc_state
+        .get_mut(&TLCId::Offered(0))
+        .unwrap()
+        .applied_flags
+        .insert(AppliedFlags::REMOVE);
     assert!(collect_onchain_excluded_tlcs(&state, &store).is_empty());
 }
 
@@ -5385,4 +5395,487 @@ async fn check_channel_shutdown_settlement_reconciles_live_terminal_and_indexer_
             "dead outpoint with unindexed spending tx must fail closed"
         );
     }
+}
+
+#[tokio::test]
+async fn test_excluded_received_fulfill_credited_in_confirmed_commitment_settles_invoice() {
+    use crate::invoice::{CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore};
+    use std::time::Duration;
+
+    let preimage = gen_rand_sha256_hash();
+    let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage.as_ref()).into();
+    let channel_id = gen_rand_sha256_hash();
+
+    // 1. Unit check on collect_onchain_excluded_fulfilled_tlcs for a received TLC in
+    //    LocalRemoved (awaiting removal ack) that was already folded into the verified non-revoked
+    //    commitment.
+    let unit_store = MockStore::new();
+    let mut unit_state = empty_channel_state(channel_id);
+    unit_state.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_REMOTE | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+    );
+    let mut received = tlc_info(
+        TLCId::Received(0),
+        TlcStatus::Inbound(InboundTlcStatus::LocalRemoved),
+        payment_hash,
+        HashAlgorithm::CkbHash,
+    );
+    received.amount = 1_000;
+    received.applied_flags = AppliedFlags::ADD;
+    received.removed_reason = Some(RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
+        payment_preimage: preimage,
+    }));
+    unit_state.tlc_state.add_received_tlc(received.clone());
+
+    install_unit_snapshot(
+        &mut unit_state,
+        &unit_store,
+        true,
+        SettlementData {
+            local_amount: 100_000,
+            remote_amount: 100_000,
+            tlcs: vec![],
+        },
+    );
+    let excluded = collect_onchain_excluded_fulfilled_tlcs(&unit_state, &unit_store);
+    assert_eq!(excluded.len(), 1);
+    assert_eq!(excluded[0].tlc_id, TLCId::Received(0));
+    assert_eq!(excluded[0].preimage, preimage);
+
+    // When the received TLC is still present in the confirmed commitment's active TLCs, it is NOT
+    // excluded and must wait for normal on-chain TLC settlement proof.
+    install_unit_snapshot(
+        &mut unit_state,
+        &unit_store,
+        true,
+        SettlementData {
+            local_amount: 100_000,
+            remote_amount: 100_000,
+            tlcs: vec![settlement_tlc_for(&received)],
+        },
+    );
+    assert!(collect_onchain_excluded_fulfilled_tlcs(&unit_state, &unit_store).is_empty());
+
+    // 2. End-to-end actorless reconciliation: confirmed commitment credits the payee with no
+    //    separate TLC output to claim; recovery must mark AppliedFlags::REMOVE and settle the
+    //    Received invoice to Paid.
+    let mut node = NetworkNode::new().await;
+    let invoice = InvoiceBuilder::new(Currency::Fibb)
+        .amount(Some(1_000))
+        .payment_hash(payment_hash)
+        .expiry_time(Duration::from_secs(3600))
+        .build()
+        .expect("build invoice");
+    node.store
+        .insert_invoice(invoice, Some(preimage))
+        .expect("insert invoice");
+    node.store
+        .update_invoice_status(&payment_hash, CkbInvoiceStatus::Received)
+        .expect("mark Received");
+
+    let mut closed = empty_channel_state(channel_id);
+    closed.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_REMOTE
+            | CloseFlags::WAITING_ONCHAIN_SETTLEMENT
+            | CloseFlags::ONCHAIN_SETTLEMENT_CONFIRMED,
+    );
+    closed.shutdown_transaction_hash = Some(gen_rand_sha256_hash().into());
+    closed.tlc_state.add_received_tlc(received);
+    node.store
+        .insert_channel_actor_state_for_test(closed.clone());
+    node.store.store_shutdown_settlement_record(
+        &channel_id,
+        &ShutdownSettlementRecord {
+            shutdown_tx_hash: closed.shutdown_transaction_hash.clone().unwrap(),
+            for_remote: true,
+            commitment_number: 2,
+            settlement_data: SettlementData {
+                local_amount: 100_000,
+                remote_amount: 100_000,
+                tlcs: vec![],
+            },
+        },
+    );
+
+    for _ in 0..3 {
+        node.network_actor
+            .send_message(NetworkActorMessage::new_command(
+                FiberActorCommand::CheckChannels,
+            ))
+            .unwrap();
+        node.node_info().await;
+    }
+    wait_for_settlement_completion(&node, channel_id).await;
+
+    let persisted = node.store.get_channel_actor_state(&channel_id).unwrap();
+    assert!(
+        persisted
+            .tlc_state
+            .get(&TLCId::Received(0))
+            .unwrap()
+            .applied_flags
+            .contains(AppliedFlags::REMOVE),
+        "credited received fulfill must be marked AppliedFlags::REMOVE"
+    );
+    assert_eq!(
+        node.store.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Paid),
+        "invoice credited in confirmed commitment must transition Received -> Paid"
+    );
+
+    node.stop().await;
+}
+
+/// Catches regressions where `collect_onchain_excluded_tlcs` only checks
+/// `OutboundTlcStatus::LocalAnnounced` and misses `OutboundTlcStatus::Committed`
+/// TLCs absent from a verified local force-close commitment (e.g. peer sent
+/// `RevokeAndAckV2` while `waiting_ack == true` without yet echoing `CommitmentSignedV2`).
+#[test]
+fn collect_onchain_excluded_tlcs_includes_committed_tlc_missing_from_local_commitment() {
+    let channel_id = gen_rand_sha256_hash();
+    let upstream_channel_id = gen_rand_sha256_hash();
+    let origin_hash = gen_rand_sha256_hash();
+    let forwarded_hash = gen_rand_sha256_hash();
+    let included_hash = gen_rand_sha256_hash();
+
+    let mut origin_tlc = tlc_info(
+        TLCId::Offered(11),
+        TlcStatus::Outbound(OutboundTlcStatus::Committed),
+        origin_hash,
+        HashAlgorithm::CkbHash,
+    );
+    origin_tlc.attempt_id = Some(1);
+
+    let mut forwarded_tlc = tlc_info(
+        TLCId::Offered(12),
+        TlcStatus::Outbound(OutboundTlcStatus::Committed),
+        forwarded_hash,
+        HashAlgorithm::CkbHash,
+    );
+    forwarded_tlc.forwarding_tlc = Some((upstream_channel_id, 9));
+
+    let included_tlc = tlc_info(
+        TLCId::Offered(7),
+        TlcStatus::Outbound(OutboundTlcStatus::Committed),
+        included_hash,
+        HashAlgorithm::CkbHash,
+    );
+
+    let mut included_snapshot = settlement_tlc_for(&included_tlc);
+    // Local commitment settlement data stores TLC IDs from the remote perspective.
+    included_snapshot.tlc_id = included_snapshot.tlc_id.flip();
+    let mut state = empty_channel_state(channel_id);
+    state.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+    );
+    state.tlc_state.offered_tlcs.tlcs = vec![included_tlc, origin_tlc, forwarded_tlc];
+
+    let store = MockStore::new();
+    // Confirmed local commitment contains only Offered(7); Offered(11) and Offered(12) are absent.
+    let settlement_data = SettlementData {
+        local_amount: 100_000,
+        remote_amount: 100_000,
+        tlcs: vec![included_snapshot],
+    };
+    install_unit_snapshot(&mut state, &store, false, settlement_data);
+
+    let excluded = collect_onchain_excluded_tlcs(&state, &store);
+    assert_eq!(
+        excluded.len(),
+        2,
+        "both excluded Committed TLCs (OriginPayer and Forwarded) must be collected"
+    );
+    assert!(excluded.iter().any(|t| {
+        t.tlc_id == TLCId::Offered(11)
+            && t.payment_hash == origin_hash
+            && matches!(
+                t.role,
+                OnChainTimeoutTlcRole::OriginPayer {
+                    attempt_id: Some(1)
+                }
+            )
+    }));
+    assert!(excluded.iter().any(|t| {
+        t.tlc_id == TLCId::Offered(12)
+            && t.payment_hash == forwarded_hash
+            && matches!(
+                t.role,
+                OnChainTimeoutTlcRole::Forwarded {
+                    forwarding_channel_id,
+                    forwarding_tlc_id: 9,
+                } if forwarding_channel_id == upstream_channel_id
+            )
+    }));
+}
+
+#[cfg(feature = "watchtower")]
+#[tokio::test]
+async fn test_onchain_timeout_never_falls_back_to_applied_remove_and_pays_invoice() {
+    use crate::invoice::{CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore};
+    use std::time::Duration;
+
+    let mut node = NetworkNode::new().await;
+    let channel_id = gen_rand_sha256_hash();
+    let preimage = gen_rand_sha256_hash();
+    let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+
+    let invoice = InvoiceBuilder::new(Currency::Fibb)
+        .amount(Some(1_000))
+        .payment_hash(payment_hash)
+        .expiry_time(Duration::from_secs(3600))
+        .build()
+        .expect("build invoice");
+    node.store
+        .insert_invoice(invoice, Some(preimage))
+        .expect("insert invoice");
+    node.store
+        .update_invoice_status(&payment_hash, CkbInvoiceStatus::Received)
+        .expect("mark Received");
+
+    // Simulate a received TLC that had speculative `AppliedFlags::REMOVE` stamped from an
+    // earlier 0-conf close, then reorged to a commitment where the TLC actually timed out
+    // on-chain (`preimage: None` -> SettledWithoutPreimage).
+    let mut received = tlc_info(
+        TLCId::Received(0),
+        TlcStatus::Inbound(InboundTlcStatus::LocalRemoved),
+        payment_hash,
+        HashAlgorithm::CkbHash,
+    );
+    received.amount = 1_000;
+    received.applied_flags = AppliedFlags::ADD | AppliedFlags::REMOVE;
+    received.removed_reason = Some(RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
+        payment_preimage: preimage,
+    }));
+
+    let mut closed = empty_channel_state(channel_id);
+    closed.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_REMOTE
+            | CloseFlags::WAITING_ONCHAIN_SETTLEMENT
+            | CloseFlags::ONCHAIN_SETTLEMENT_CONFIRMED,
+    );
+    closed.shutdown_transaction_hash = Some(gen_rand_sha256_hash().into());
+    closed.tlc_state.add_received_tlc(received.clone());
+    node.store
+        .insert_channel_actor_state_for_test(closed.clone());
+    node.store.store_shutdown_settlement_record(
+        &channel_id,
+        &ShutdownSettlementRecord {
+            shutdown_tx_hash: closed.shutdown_transaction_hash.clone().unwrap(),
+            for_remote: true,
+            commitment_number: 2,
+            settlement_data: SettlementData {
+                local_amount: 100_000,
+                remote_amount: 100_000,
+                tlcs: vec![settlement_tlc_for(&received)],
+            },
+        },
+    );
+    node.store.insert_onchain_tlc_settlement(
+        &NodeId::local(),
+        &channel_id,
+        TLCId::Received(0),
+        OnChainTlcSettlement {
+            payment_hash,
+            hash_algorithm: HashAlgorithm::CkbHash,
+            tlc_index: 0,
+            preimage: None,
+            tx_hash: gen_rand_sha256_hash(),
+        },
+    );
+
+    for _ in 0..3 {
+        node.network_actor
+            .send_message(NetworkActorMessage::new_command(
+                FiberActorCommand::CheckChannels,
+            ))
+            .unwrap();
+        node.node_info().await;
+    }
+
+    assert_ne!(
+        node.store.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Paid),
+        "on-chain timeout settlement (SettledWithoutPreimage) must never fall back to AppliedFlags::REMOVE and mark invoice Paid"
+    );
+
+    // A Received invoice whose sole received TLC times out on-chain without pre-existing
+    // AppliedFlags::REMOVE must transition out of Received to Expired.
+    let timeout_channel_id = gen_rand_sha256_hash();
+    let timeout_preimage = gen_rand_sha256_hash();
+    let timeout_hash: Hash256 = HashAlgorithm::CkbHash.hash(timeout_preimage).into();
+    let timeout_invoice = InvoiceBuilder::new(Currency::Fibb)
+        .amount(Some(1_000))
+        .payment_hash(timeout_hash)
+        .expiry_time(Duration::from_secs(3600))
+        .build()
+        .expect("build timeout invoice");
+    node.store
+        .insert_invoice(timeout_invoice, Some(timeout_preimage))
+        .expect("insert timeout invoice");
+    node.store
+        .update_invoice_status(&timeout_hash, CkbInvoiceStatus::Received)
+        .expect("mark timeout invoice Received");
+    let mut timeout_tlc = tlc_info(
+        TLCId::Received(0),
+        TlcStatus::Inbound(InboundTlcStatus::LocalRemoved),
+        timeout_hash,
+        HashAlgorithm::CkbHash,
+    );
+    timeout_tlc.amount = 1_000;
+    timeout_tlc.applied_flags = AppliedFlags::ADD;
+    timeout_tlc.removed_reason = Some(RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
+        payment_preimage: timeout_preimage,
+    }));
+    let mut timeout_closed = empty_channel_state(timeout_channel_id);
+    timeout_closed.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_REMOTE
+            | CloseFlags::WAITING_ONCHAIN_SETTLEMENT
+            | CloseFlags::ONCHAIN_SETTLEMENT_CONFIRMED,
+    );
+    timeout_closed.shutdown_transaction_hash = Some(gen_rand_sha256_hash().into());
+    timeout_closed
+        .tlc_state
+        .add_received_tlc(timeout_tlc.clone());
+    node.store
+        .insert_channel_actor_state_for_test(timeout_closed.clone());
+    node.store.store_shutdown_settlement_record(
+        &timeout_channel_id,
+        &ShutdownSettlementRecord {
+            shutdown_tx_hash: timeout_closed.shutdown_transaction_hash.clone().unwrap(),
+            for_remote: true,
+            commitment_number: 2,
+            settlement_data: SettlementData {
+                local_amount: 100_000,
+                remote_amount: 100_000,
+                tlcs: vec![settlement_tlc_for(&timeout_tlc)],
+            },
+        },
+    );
+    node.store.insert_onchain_tlc_settlement(
+        &NodeId::local(),
+        &timeout_channel_id,
+        TLCId::Received(0),
+        OnChainTlcSettlement {
+            payment_hash: timeout_hash,
+            hash_algorithm: HashAlgorithm::CkbHash,
+            tlc_index: 0,
+            preimage: None,
+            tx_hash: gen_rand_sha256_hash(),
+        },
+    );
+    for _ in 0..3 {
+        node.network_actor
+            .send_message(NetworkActorMessage::new_command(
+                FiberActorCommand::CheckChannels,
+            ))
+            .unwrap();
+        node.node_info().await;
+    }
+    assert_eq!(
+        node.store.get_invoice_status(&timeout_hash),
+        Some(CkbInvoiceStatus::Expired),
+        "Received invoice whose sole received TLC timed out on-chain must advance to Expired"
+    );
+
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn test_offchain_remove_tlc_fail_expires_unfulfillable_received_invoice() {
+    use crate::invoice::{CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore};
+    use std::time::Duration;
+
+    let mut node = NetworkNode::new().await;
+    let payment_hash = gen_rand_sha256_hash();
+    let invoice = InvoiceBuilder::new(Currency::Fibb)
+        .amount(Some(1_000))
+        .payment_hash(payment_hash)
+        .expiry_time(Duration::from_secs(3600))
+        .build()
+        .expect("build invoice");
+    node.store.insert_invoice(invoice, None).unwrap();
+    node.store
+        .update_invoice_status(&payment_hash, CkbInvoiceStatus::Received)
+        .unwrap();
+
+    // Persist an open channel with an active received TLC for `payment_hash`.
+    let channel_id = gen_rand_sha256_hash();
+    let mut state = empty_channel_state(channel_id);
+    state.state = ChannelState::ChannelReady;
+    let mut tlc = tlc_info(
+        TLCId::Received(0),
+        TlcStatus::Inbound(InboundTlcStatus::Committed),
+        payment_hash,
+        HashAlgorithm::CkbHash,
+    );
+    tlc.amount = 1_000;
+    tlc.applied_flags = AppliedFlags::ADD;
+    state.tlc_state.add_received_tlc(tlc);
+    node.store
+        .insert_channel_actor_state_for_test(state.clone());
+
+    // Add a live sibling received TLC on a second channel; failing only channel 1 must NOT expire
+    // the `Received` invoice.
+    let sibling_channel_id = gen_rand_sha256_hash();
+    let mut sibling_state = empty_channel_state(sibling_channel_id);
+    sibling_state.state = ChannelState::ChannelReady;
+    let mut sibling_tlc = tlc_info(
+        TLCId::Received(1),
+        TlcStatus::Inbound(InboundTlcStatus::Committed),
+        payment_hash,
+        HashAlgorithm::CkbHash,
+    );
+    sibling_tlc.amount = 1_000;
+    sibling_tlc.applied_flags = AppliedFlags::ADD;
+    sibling_state.tlc_state.add_received_tlc(sibling_tlc);
+    node.store
+        .insert_channel_actor_state_for_test(sibling_state.clone());
+
+    // Mark channel 1's TLC failed in-memory (before persisting `state` back to the store).
+    state.tlc_state.received_tlcs.tlcs[0].removed_reason =
+        Some(RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+            TlcErr::new(TlcErrorCode::ExpiryTooSoon),
+            &TEST_SHARED_SECRET,
+        )));
+    state.tlc_state.received_tlcs.tlcs[0].applied_flags |= AppliedFlags::REMOVE;
+
+    assert!(
+        !crate::fiber::settle_tlc_set_command::expire_unfulfillable_received_invoice_with_state(
+            &node.store,
+            &payment_hash,
+            Some(&state),
+        ),
+        "live sibling received TLC must keep the Received invoice alive"
+    );
+    assert_eq!(
+        node.store.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Received)
+    );
+
+    // Persist channel 1's failed state and fail sibling channel 2 in-memory: now zero fulfillable
+    // received TLCs remain, so the Received invoice must advance to Expired even before channel 2
+    // is persisted.
+    node.store.insert_channel_actor_state_for_test(state);
+    let mut sibling_failed = sibling_state;
+    sibling_failed.tlc_state.received_tlcs.tlcs[0].removed_reason =
+        Some(RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+            TlcErr::new(TlcErrorCode::ExpiryTooSoon),
+            &TEST_SHARED_SECRET,
+        )));
+    sibling_failed.tlc_state.received_tlcs.tlcs[0].applied_flags |= AppliedFlags::REMOVE;
+
+    assert!(
+        crate::fiber::settle_tlc_set_command::expire_unfulfillable_received_invoice_with_state(
+            &node.store,
+            &payment_hash,
+            Some(&sibling_failed),
+        ),
+        "failing the last live received TLC must advance the Received invoice to Expired"
+    );
+    assert_eq!(
+        node.store.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Expired)
+    );
+
+    node.stop().await;
 }
