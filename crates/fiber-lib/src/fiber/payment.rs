@@ -1884,13 +1884,7 @@ where
                     channel_stats.clone(),
                 ))?
             };
-            if path_max
-                .checked_mul(session.max_parts() as u128)
-                .ok_or_else(|| {
-                    Error::SendPaymentError("MPP path capacity calculation overflows".to_string())
-                })?
-                < remain_amount
-            {
+            if path_max.saturating_mul(session.max_parts() as u128) < remain_amount {
                 let error = MPP_INSUFFICIENT_ROUTES.to_string();
                 return Err(Error::SendPaymentError(error));
             }

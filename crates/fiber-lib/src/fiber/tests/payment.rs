@@ -13486,3 +13486,129 @@ async fn test_direct_channel_final_incorrect_expiry_does_not_block_next_payment(
         Some(CkbInvoiceStatus::Paid)
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn test_mpp_payment_with_private_channel_hop_hints() {
+    init_tracing();
+
+    // Two public channels node1 -> node2 (150 CKB each), plus one private channel node2 -> node3 (250 CKB).
+    let (nodes, _channels) = create_n_nodes_network(
+        &[
+            (
+                (0, 1),
+                (MIN_RESERVED_CKB + 15_000_000_000, MIN_RESERVED_CKB),
+            ),
+            (
+                (0, 1),
+                (MIN_RESERVED_CKB + 15_000_000_000, MIN_RESERVED_CKB),
+            ),
+        ],
+        3,
+    )
+    .await;
+    let [node1, mut node2, mut node3] = nodes.try_into().expect("3 nodes");
+
+    let (_private_channel_id, funding_tx_hash) = establish_channel_between_nodes(
+        &mut node2,
+        &mut node3,
+        ChannelParameters {
+            public: false,
+            node_a_funding_amount: MIN_RESERVED_CKB + 25_000_000_000,
+            node_b_funding_amount: MIN_RESERVED_CKB,
+            ..Default::default()
+        },
+    )
+    .await;
+    let funding_tx = node2
+        .get_transaction_view_from_hash(funding_tx_hash)
+        .await
+        .expect("get funding tx");
+    let private_outpoint = funding_tx.output_pts_iter().next().unwrap();
+
+    let preimage = gen_rand_sha256_hash();
+    let invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(20_000_000_000))
+        .payment_preimage(preimage)
+        .payee_pub_key(node3.pubkey.into())
+        .allow_mpp(true)
+        .allow_trampoline_routing(true)
+        .payment_secret(gen_rand_sha256_hash())
+        .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &node3.private_key.0))
+        .expect("build MPP invoice");
+    let payment_hash = *invoice.payment_hash();
+    node3.insert_invoice(invoice.clone(), Some(preimage));
+
+    let res = node1
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_parts: Some(3),
+            hop_hints: Some(vec![HopHint {
+                pubkey: node2.pubkey,
+                channel_outpoint: private_outpoint,
+                fee_rate: DEFAULT_TLC_FEE_PROPORTIONAL_MILLIONTHS as u64,
+                tlc_expiry_delta: DEFAULT_TLC_EXPIRY_DELTA,
+            }]),
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        res.is_ok(),
+        "MPP payment with private channel hop hint failed: {:?}",
+        res
+    );
+    node1.wait_until_success(payment_hash).await;
+    assert_eq!(
+        node3.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Paid)
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn test_mpp_direct_private_hop_hint_no_capacity_overflow() {
+    init_tracing();
+
+    // Give node1 outbound liquidity via an unrelated channel to node3 so the only route
+    // to node2 is the direct 1-hop private hint (path_max = u128::MAX).
+    let (nodes, _channels) = create_n_nodes_network(
+        &[((0, 2), (MIN_RESERVED_CKB + 2_000_000_000, MIN_RESERVED_CKB))],
+        3,
+    )
+    .await;
+    let [node1, node2, _node3] = nodes.try_into().expect("3 nodes");
+
+    let preimage = gen_rand_sha256_hash();
+    let invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(1_000_000_000))
+        .payment_preimage(preimage)
+        .payee_pub_key(node2.pubkey.into())
+        .allow_mpp(true)
+        .allow_trampoline_routing(true)
+        .payment_secret(gen_rand_sha256_hash())
+        .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &node2.private_key.0))
+        .expect("build MPP invoice");
+    let payment_hash = *invoice.payment_hash();
+    node2.insert_invoice(invoice.clone(), Some(preimage));
+
+    let res = node1
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_parts: Some(3),
+            dry_run: true,
+            hop_hints: Some(vec![HopHint {
+                pubkey: node1.pubkey,
+                channel_outpoint: OutPoint::new(gen_rand_sha256_hash().into(), 0),
+                fee_rate: DEFAULT_TLC_FEE_PROPORTIONAL_MILLIONTHS as u64,
+                tlc_expiry_delta: DEFAULT_TLC_EXPIRY_DELTA,
+            }]),
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        res.is_ok(),
+        "dry-run MPP with direct 1-hop hint should not overflow: {:?}",
+        res
+    );
+    assert_eq!(res.unwrap().payment_hash, payment_hash);
+}
