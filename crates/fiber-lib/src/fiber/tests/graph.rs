@@ -4339,7 +4339,7 @@ fn test_select_auto_trampoline_hop_skips_history_penalized_peer() {
         Some(hub_primary.into())
     );
 
-    // Penalize hub_primary in PaymentHistory via TemporaryNodeFailure on source -> hub_primary.
+    // Penalize hub_primary in PaymentHistory via TemporaryChannelFailure on source -> hub_primary.
     let attempt = fiber_types::Attempt {
         id: 1,
         try_limit: 1,
@@ -4351,12 +4351,12 @@ fn test_select_auto_trampoline_hop_skips_history_penalized_peer() {
             nodes: vec![
                 fiber_types::SessionRouteNode {
                     pubkey: source.into(),
-                    amount: 1_100,
-                    channel_outpoint: primary_outpoint,
+                    amount: 1_000,
+                    channel_outpoint: primary_outpoint.clone(),
                 },
                 fiber_types::SessionRouteNode {
                     pubkey: hub_primary.into(),
-                    amount: 1_100,
+                    amount: 1_000,
                     channel_outpoint: OutPoint::default(),
                 },
             ],
@@ -4371,9 +4371,11 @@ fn test_select_auto_trampoline_hop_skips_history_penalized_peer() {
     };
     network.graph.record_attempt_fail(
         &attempt,
-        fiber_types::TlcErr::new_node_fail(
-            fiber_types::TlcErrorCode::TemporaryNodeFailure,
+        fiber_types::TlcErr::new_channel_fail(
+            fiber_types::TlcErrorCode::TemporaryChannelFailure,
             hub_primary.into(),
+            primary_outpoint,
+            None,
         ),
         false,
     );
@@ -4405,6 +4407,14 @@ fn test_fiber_config_default_trampoline_nodes_parsing_and_default() {
         hub
     );
     assert!(Pubkey::from_str("not-a-pubkey").is_err());
+
+    // Valid 65-byte uncompressed secp256k1 keys must be rejected cleanly without panicking.
+    let uncompressed = secp256k1::PublicKey::from(hub).serialize_uncompressed();
+    assert_eq!(uncompressed.len(), 65);
+    assert!(Pubkey::from_slice(&uncompressed).is_err());
+    let uncompressed_hex = hex::encode(uncompressed);
+    assert!(Pubkey::from_str(&uncompressed_hex).is_err());
+    assert!(Pubkey::from_str(&format!("0x{uncompressed_hex}")).is_err());
 
     let yaml = format!("default_trampoline_nodes:\n  - \"{hex_no_prefix}\"\n");
     let opt: <crate::FiberConfig as ClapSerde>::Opt =

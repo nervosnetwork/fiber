@@ -507,10 +507,11 @@ impl Pubkey {
     }
 
     pub fn from_slice(slice: &[u8]) -> Result<Self, secp256k1::Error> {
-        // Validate by parsing, then store the bytes directly
-        let _ = PublicKey::from_slice(slice)?;
-        let mut bytes = [0u8; PUBKEY_SIZE];
-        bytes.copy_from_slice(slice);
+        let bytes: [u8; PUBKEY_SIZE] = slice
+            .try_into()
+            .map_err(|_| secp256k1::Error::InvalidPublicKey)?;
+        // Validate by parsing, then store the compressed bytes directly.
+        let _ = PublicKey::from_slice(&bytes)?;
         Ok(Pubkey(bytes))
     }
 
