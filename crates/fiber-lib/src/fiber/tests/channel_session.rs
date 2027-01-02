@@ -3343,12 +3343,15 @@ async fn test_forward_add_rejects_unbacked_or_already_forwarded_upstream() {
         "missing_channel",
         "same_channel_queued_remove",
         "hosted_channel",
+        "hosted_over_balance",
+        "hosted_disabled",
+        "hosted_removed",
         "valid",
     ] {
         let mut state = initial.clone();
         state.network = Some(network.clone().into());
         let mut command = retry_batch_add(42, 1000);
-        state.ephemeral_config.is_internal_channel = case == "hosted_channel";
+        state.ephemeral_config.is_internal_channel = case.starts_with("hosted_");
         let upstream_id = if case == "same_channel_queued_remove" {
             id
         } else {
@@ -3372,7 +3375,12 @@ async fn test_forward_add_rejects_unbacked_or_already_forwarded_upstream() {
             &[7; 32],
         ));
         match case {
-            "removed" => {
+            "hosted_over_balance" => {
+                let balance = std::mem::take(&mut state.to_local_amount);
+                state.to_remote_amount += balance;
+            }
+            "hosted_disabled" => state.local_tlc_info.enabled = false,
+            "removed" | "hosted_removed" => {
                 upstream
                     .tlc_state
                     .get_mut(&fiber_types::TLCId::Received(0))
@@ -3430,6 +3438,19 @@ async fn test_forward_add_rejects_unbacked_or_already_forwarded_upstream() {
         captured.lock().unwrap().clear();
         let offered_before = state.tlc_state.offered_tlcs.tlcs.len();
         let result = actor.add_tlc_update(&mut state, &command);
+        if state.ephemeral_config.is_internal_channel {
+            // A relay must reveal neither private channel limits nor upstream state.
+            let err = result.as_ref().unwrap_err();
+            assert!(
+                matches!(err, ProcessingChannelError::InvalidParameter(_)),
+                "{case}: {err:?}"
+            );
+            assert_eq!(
+                actor.get_tlc_error(&mut state, err).error_code,
+                fiber_types::TlcErrorCode::IncorrectOrUnknownPaymentDetails,
+                "{case}"
+            );
+        }
         assert_eq!(result.is_ok(), case == "valid", "{case}: {result:?}");
         assert_eq!(
             state.tlc_state.offered_tlcs.tlcs.len(),

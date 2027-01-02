@@ -2268,14 +2268,11 @@ where
         state: &mut ChannelActorState,
         command: &AddTlcCommand,
     ) -> Result<u64, ProcessingChannelError> {
-        let readiness = state.check_for_tlc_update(TlcUpdateAction::AddTlcCommand {
+        // Reject relays before revealing private channel limits or queuing the Add for retry.
+        self.check_hosted_channel_relay(command, state)?;
+        state.check_for_tlc_update(TlcUpdateAction::AddTlcCommand {
             amount: command.amount,
-        });
-        // WaitingTlcAck queues the Add without reaching the admission checks below.
-        if matches!(readiness, Err(ProcessingChannelError::WaitingTlcAck)) {
-            self.check_hosted_channel_relay(command, state)?;
-        }
-        readiness?;
+        })?;
         state.check_tlc_expiry(command.expiry)?;
         state.check_tlc_forward_amount(
             command.amount,
@@ -2284,7 +2281,6 @@ where
         let tlc = state.create_outbounding_tlc(command);
         state.check_insert_tlc(&tlc)?;
         self.check_add_tlc_consistent(command, state)?;
-        self.check_hosted_channel_relay(command, state)?;
 
         let tlc_id = tlc.tlc_id;
         state.tlc_state.add_offered_tlc(tlc);
