@@ -969,3 +969,137 @@ fn test_udt_reserve_exposure_with_long_shutdown_script() {
     );
     assert_eq!(exposure(99), 42 * CKB_SHANNONS);
 }
+
+#[tokio::test]
+async fn test_tx_complete_persists_bootstrap_settlement_for_watchtower_replay_before_commitment_signed(
+) {
+    type RecordedRegistration = (Hash256, SettlementData, ChannelFeatures);
+
+    struct RecordingNetworkActor {
+        tx: tokio::sync::mpsc::UnboundedSender<RecordedRegistration>,
+    }
+
+    #[async_trait::async_trait]
+    impl Actor for RecordingNetworkActor {
+        type Msg = FiberActorMessage;
+        type State = ();
+        type Arguments = ();
+
+        async fn pre_start(&self, _: ActorRef<Self::Msg>, _: ()) -> Result<(), ActorProcessingErr> {
+            Ok(())
+        }
+
+        async fn handle(
+            &self,
+            _: ActorRef<Self::Msg>,
+            message: Self::Msg,
+            _: &mut (),
+        ) -> Result<(), ActorProcessingErr> {
+            if let FiberActorMessage::Notification(NetworkServiceEvent::RemoteTxComplete(
+                _,
+                channel_id,
+                _,
+                _,
+                settlement_data,
+                channel_features,
+            )) = message
+            {
+                let _ = self
+                    .tx
+                    .send((channel_id, settlement_data, channel_features));
+            }
+            Ok(())
+        }
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (network, net_task) = Actor::spawn(None, RecordingNetworkActor { tx }, ())
+        .await
+        .unwrap();
+    let (myself, channel_task) = Actor::spawn(None, NoticeChannelMailbox, ()).await.unwrap();
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+
+    let mut state =
+        channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+    state.network = Some(network.clone().into());
+    state.state = ChannelState::CollaboratingFundingTx(
+        CollaboratingFundingTxFlags::AWAITING_REMOTE_TX_COLLABORATION_MSG
+            | CollaboratingFundingTxFlags::OUR_TX_COMPLETE_SENT,
+    );
+    state.to_local_amount = 100_000_000_000;
+    state.to_remote_amount = 100_000_000_000;
+    state.local_reserved_ckb_amount = 10_000_000_000;
+    state.remote_reserved_ckb_amount = 10_000_000_000;
+    let total_funding = state.to_local_amount as u64
+        + state.to_remote_amount as u64
+        + state.local_reserved_ckb_amount
+        + state.remote_reserved_ckb_amount;
+    let funding_output = ckb_types::packed::CellOutput::new_builder()
+        .lock(state.get_funding_lock_script())
+        .capacity(total_funding)
+        .build();
+    let funding_tx = ckb_types::core::TransactionBuilder::default()
+        .output(funding_output)
+        .output_data(ckb_types::packed::Bytes::default())
+        .build()
+        .data();
+    state.funding_tx = Some(funding_tx);
+    assert!(state.session.bootstrap_settlement.is_none());
+
+    // Process peer's TxComplete before receiving peer's first CommitmentSignedV2.
+    let tx_complete = TxCollaborationMsg::TxComplete(TxCompleteV2 {
+        channel_id: state.id,
+        initial_commitment_nonce: state.session.own.public_nonce.clone(),
+    });
+    state
+        .handle_tx_collaboration_msg(&myself, tx_complete)
+        .await
+        .expect("TxComplete should succeed");
+
+    let original = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+        .await
+        .expect("timed out waiting for initial RemoteTxComplete")
+        .expect("TxComplete must emit initial RemoteTxComplete watchtower registration");
+    assert!(
+        rx.try_recv().is_err(),
+        "TxComplete must emit exactly one initial RemoteTxComplete"
+    );
+
+    // Persist immediately after TxComplete and reload from store (simulating crash & restart
+    // before receiving peer's CommitmentSignedV2).
+    store.insert_channel_actor_state_for_test(state.clone());
+    let restored = store
+        .get_channel_actor_state(&state.id)
+        .expect("persisted channel state");
+    assert!(
+        restored.session.bootstrap_settlement.is_some(),
+        "bootstrap_settlement must be persisted on TxComplete"
+    );
+
+    let actor = ChannelActor::new(
+        restored.local_pubkey,
+        restored.remote_pubkey,
+        network.clone(),
+        store,
+        None,
+    );
+    actor.replay_effects_v2(&restored);
+
+    let replayed = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+        .await
+        .expect("timed out waiting for replayed RemoteTxComplete")
+        .expect("replay_effects_v2 must emit RemoteTxComplete after restart");
+    assert_eq!(
+        replayed, original,
+        "replayed watchtower registration after restart before CommitmentSignedV2 must match original"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "replay_effects_v2 must emit exactly one RemoteTxComplete"
+    );
+
+    myself.stop(None);
+    channel_task.await.unwrap();
+    network.stop(None);
+    net_task.await.unwrap();
+}
