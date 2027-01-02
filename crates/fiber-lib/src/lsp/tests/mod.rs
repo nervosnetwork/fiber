@@ -995,7 +995,7 @@ fn hosted_invoice_hint_detects_tampering_and_expiry() {
 }
 
 #[test]
-fn hosted_invoice_buffer_duration_is_capped_at_seven_days() {
+fn hosted_invoice_buffer_duration_must_be_positive_and_at_most_seven_days() {
     let root = tempdir().expect("temporary directory");
     let config = lsp_config(root.path().join("lsp"));
     let store = open_lsp_store(&config);
@@ -1010,6 +1010,18 @@ fn hosted_invoice_buffer_duration_is_capped_at_seven_days() {
         token_epoch: 0,
     };
 
+    assert_eq!(
+        invoices
+            .register(
+                &tenant,
+                signed_invoice(&tenant_key, Hash256::from([15; 32])),
+                Some(0),
+                lsp_key.pubkey(),
+                &lsp_key,
+            )
+            .unwrap_err(),
+        "hosted invoice buffer duration must be positive"
+    );
     let result = invoices.register(
         &tenant,
         signed_invoice(&tenant_key, Hash256::from([15; 32])),
@@ -1092,7 +1104,7 @@ fn hosted_forwarding_request(
     payment_hash: Hash256,
     now: u64,
 ) -> TrampolineForwardingRequest {
-    let downstream_expiry = 60_000;
+    let downstream_expiry = crate::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA;
     let incoming_tlc_id = u64::from_be_bytes(
         payment_hash.as_ref()[..8]
             .try_into()
@@ -1102,10 +1114,10 @@ fn hosted_forwarding_request(
         payment_hash,
         next_node_id: tenant.tenant_pubkey,
         amount_to_forward: 1_000,
-        hash_algorithm: HashAlgorithm::Sha256,
+        hash_algorithm: HashAlgorithm::CkbHash,
         build_max_fee_amount: 10,
         tlc_expiry_delta: downstream_expiry,
-        tlc_expiry_limit: 60 * 60 * 1_000,
+        tlc_expiry_limit: crate::fiber::config::MAX_PAYMENT_TLC_EXPIRY_LIMIT,
         max_parts: None,
         udt_type_script: None,
         remaining_trampoline_onion: vec![1, 2, 3],
@@ -1510,7 +1522,7 @@ fn payment_delivery_status_accepts_only_declared_transitions() {
 }
 
 #[test]
-fn payment_delivery_accepts_downstream_mpp_and_rejects_invalid_state_transition() {
+fn payment_delivery_requires_a_single_part_and_rejects_invalid_state_transition() {
     let root = tempdir().expect("temporary directory");
     let config = lsp_config(root.path().join("lsp"));
     let store = open_lsp_store(&config);
@@ -1538,6 +1550,17 @@ fn payment_delivery_accepts_downstream_mpp_and_rejects_invalid_state_transition(
     let now = crate::now_timestamp_as_millis_u64();
     let mut request = hosted_forwarding_request(&tenant, payment_hash, now);
     request.max_parts = Some(2);
+    assert!(deliveries
+        .accept(
+            &registration,
+            &tenant,
+            Hash256::from([21; 32]),
+            request.clone(),
+            now,
+        )
+        .is_err());
+    assert!(deliveries.list_pending().unwrap().is_empty());
+    request.max_parts = Some(1);
     let delivery = deliveries
         .accept(
             &registration,
@@ -1547,8 +1570,14 @@ fn payment_delivery_accepts_downstream_mpp_and_rejects_invalid_state_transition(
             now,
         )
         .unwrap();
-    assert_eq!(delivery.request.max_parts, Some(2));
-    assert!(request.into_send_payment_data().unwrap().allow_mpp);
+    assert!(
+        !delivery
+            .request
+            .clone()
+            .into_send_payment_data()
+            .unwrap()
+            .allow_mpp
+    );
     assert!(deliveries
         .transition(
             &delivery.key(),
@@ -2362,24 +2391,7 @@ async fn register_test_invoice(
     tenant_key: &Privkey,
     payment_hash: Hash256,
 ) {
-    register_test_invoice_with_buffer(service, tenant_id, tenant_key, payment_hash, None).await;
-}
-
-async fn register_test_invoice_with_buffer(
-    service: &ActorRef<LspServiceMessage>,
-    tenant_id: TenantId,
-    tenant_key: &Privkey,
-    payment_hash: Hash256,
-    buffer_duration_ms: Option<u64>,
-) {
-    register_test_invoice_for_tenant(
-        service,
-        tenant_id,
-        tenant_key,
-        payment_hash,
-        buffer_duration_ms,
-    )
-    .await;
+    register_test_invoice_for_tenant(service, tenant_id, tenant_key, payment_hash, None).await;
 }
 
 async fn register_test_invoice_for_tenant(
@@ -2389,13 +2401,23 @@ async fn register_test_invoice_for_tenant(
     payment_hash: Hash256,
     buffer_duration_ms: Option<u64>,
 ) {
-    ractor::call!(service, |reply| LspServiceMessage::RegisterInvoice {
-        tenant_id,
+    let registration = ractor::call!(service, |reply| LspServiceMessage::RegisterInvoice {
+        tenant_id: tenant_id.clone(),
         invoice: signed_invoice(tenant_key, payment_hash),
         buffer_duration_ms,
         reply,
     })
     .unwrap()
+    .unwrap();
+    // Mirror new_invoice: registration and the tenant's invoice status live in
+    // different namespaces. Access the latter without activating a cold tenant.
+    ractor::call!(service, |reply| {
+        LspServiceMessage::GetTenantSubscriptionContext(tenant_id, reply)
+    })
+    .unwrap()
+    .unwrap()
+    .store
+    .insert_invoice(registration.invoice, None)
     .unwrap();
 }
 
@@ -2505,18 +2527,10 @@ impl BufferedDeliveryTest {
             .insert_channel_actor_state(channel);
     }
 
-    fn cancel_invoice(&self) {
-        let tenant_store = self
-            .store
-            .namespaced(NodeNamespace::hosted_tenant(self.tenant.tenant_id.as_str()));
-        let invoice = LspInvoiceRegistry::new(self.store.clone())
-            .get(&self.tenant.tenant_pubkey, &self.request.payment_hash)
-            .unwrap()
-            .unwrap()
-            .invoice;
-        tenant_store.insert_invoice(invoice, None).unwrap();
-        tenant_store
-            .update_invoice_status(&self.request.payment_hash, CkbInvoiceStatus::Cancelled)
+    fn set_invoice_status(&self, status: CkbInvoiceStatus) {
+        self.store
+            .namespaced(NodeNamespace::hosted_tenant(self.tenant.tenant_id.as_str()))
+            .update_invoice_status(&self.request.payment_hash, status)
             .unwrap();
     }
 
@@ -2528,14 +2542,18 @@ impl BufferedDeliveryTest {
         self.store.insert_channel_actor_state(channel);
     }
 
+    async fn admit(&self, request: TrampolineForwardingRequest) -> DeliveryDecision {
+        ractor::call!(self.service, |reply| {
+            LspServiceMessage::AcceptTrampolineDelivery(request, reply)
+        })
+        .unwrap()
+        .unwrap()
+    }
+
     async fn accept(&self) -> crate::lsp::LspPaymentDelivery {
         assert_eq!(
-            ractor::call!(self.service, |reply| {
-                LspServiceMessage::AcceptTrampolineDelivery(self.request.clone(), reply)
-            })
-            .unwrap()
-            .unwrap(),
-            DeliveryDecision::Buffered,
+            self.admit(self.request.clone()).await,
+            DeliveryDecision::Buffered
         );
         self.manager
             .get_by_payment_hash(&self.request.payment_hash)
@@ -2582,23 +2600,65 @@ impl BufferedDeliveryTest {
 }
 
 #[tokio::test]
-async fn cancelled_hosted_invoice_fails_new_delivery_without_dispatch() {
+async fn hosted_admission_rejects_mismatched_invoice_terms() {
     let test = BufferedDeliveryTest::new().await;
-    test.cancel_invoice();
-    let accepted = test.accept().await;
+    for field in ["hash_algorithm", "expiry", "max_parts", "amount", "asset"] {
+        let mut request = test.request.clone();
+        match field {
+            "hash_algorithm" => request.hash_algorithm = HashAlgorithm::Sha256,
+            "expiry" => request.tlc_expiry_delta -= 1,
+            "max_parts" => request.max_parts = Some(2),
+            "amount" => request.amount_to_forward -= 1,
+            "asset" => request.udt_type_script = Some(Script::default()),
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            test.admit(request).await,
+            DeliveryDecision::Rejected,
+            "{field}"
+        );
+        assert!(test.manager.list_pending().unwrap().is_empty());
+    }
+    // The exact minimum expiry is valid and a refusal did not consume the invoice.
+    test.accept().await;
+}
 
-    wait_for_delivery_status(
-        &test.manager,
-        accepted.payment_hash,
-        LspPaymentDeliveryStatus::Failed {
-            reason: "hosted invoice was cancelled".to_string(),
-        },
-    )
-    .await;
+#[tokio::test]
+async fn hosted_admission_requires_an_open_tenant_invoice() {
+    let test = BufferedDeliveryTest::new().await;
+    for status in [
+        CkbInvoiceStatus::Paid,
+        CkbInvoiceStatus::Received,
+        CkbInvoiceStatus::Cancelled,
+        CkbInvoiceStatus::Expired,
+    ] {
+        test.set_invoice_status(status);
+        assert_eq!(
+            test.admit(test.request.clone()).await,
+            DeliveryDecision::Rejected,
+            "{status}"
+        );
+    }
+    assert!(test.manager.list_pending().unwrap().is_empty());
+    assert_eq!(test.dispatches.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn buffered_delivery_stops_if_the_invoice_was_paid_locally() {
+    let test = BufferedDeliveryTest::new().await;
+    let accepted = test.accept().await;
+    test.resume(accepted.key()).await;
+    test.set_invoice_status(CkbInvoiceStatus::Paid);
+    test.online(accepted.private_channel_id).await;
+    test.resume(accepted.key()).await;
     let delivery = test.manager.get(&accepted.key()).unwrap().unwrap();
+    assert!(matches!(
+        delivery.status,
+        LspPaymentDeliveryStatus::Failed { .. }
+    ));
     assert_eq!(
         delivery.last_error_code,
-        Some(TlcErrorCode::InvoiceCancelled)
+        Some(TlcErrorCode::IncorrectOrUnknownPaymentDetails)
     );
     assert_eq!(test.dispatches.load(Ordering::Relaxed), 0);
     assert_eq!(test.failures.load(Ordering::Relaxed), 1);
@@ -2609,7 +2669,7 @@ async fn cancelling_buffered_hosted_invoice_fails_upstream_without_waiting_for_d
     let test = BufferedDeliveryTest::new().await;
     let accepted = test.accept().await;
     assert_eq!(accepted.status, LspPaymentDeliveryStatus::Deferred);
-    test.cancel_invoice();
+    test.set_invoice_status(CkbInvoiceStatus::Cancelled);
     test.service
         .send_message(LspServiceMessage::InvoiceCancelled {
             tenant_id: test.tenant.tenant_id.clone(),
@@ -2659,7 +2719,7 @@ async fn restart_fails_buffered_delivery_for_cancelled_hosted_invoice() {
     let mut test = BufferedDeliveryTest::new().await;
     let accepted = test.accept().await;
     test.service.stop_and_wait(None, None).await.unwrap();
-    test.cancel_invoice();
+    test.set_invoice_status(CkbInvoiceStatus::Cancelled);
     test.service = start_test_lsp_service(
         test.store.clone(),
         test.config.clone(),
@@ -2793,6 +2853,8 @@ async fn buffered_delivery_replay_preserves_existing_execution_without_eligible_
 
     // A becomes the selector's preferred channel, but is not a new execution identity.
     test.online(BufferedDeliveryTest::channel_a()).await;
+    // A replay of the same TLC still belongs to the in-flight payment.
+    test.set_invoice_status(CkbInvoiceStatus::Received);
     assert_eq!(test.accept().await, dispatched);
     for channel_id in [
         BufferedDeliveryTest::channel_a(),
@@ -3310,77 +3372,66 @@ async fn restart_fails_deferred_delivery_after_upstream_tlc_removal() {
 }
 
 #[tokio::test]
-async fn zero_buffer_hint_keeps_immediate_trampoline_behavior() {
-    let root = tempdir().expect("temporary directory");
-    let config = lsp_config(root.path().join("lsp"));
-    let store = open_lsp_store(&config);
-    let manager = LspPaymentDeliveryManager::new(store.clone());
-    let starts = Arc::new(AtomicUsize::new(0));
-    let factory = Arc::new(FakeRuntimeFactory::new(starts.clone()));
-    let dispatches = Arc::new(AtomicUsize::new(0));
-    let failures = Arc::new(AtomicUsize::new(0));
-    let tenant_key = Privkey::from(&[1; 32]);
-    let service = start_test_lsp_service(
-        store,
-        config,
-        factory,
-        Privkey::from(&[9; 32]),
-        dispatches.clone(),
-        failures.clone(),
-    )
-    .await;
-    let lsp_key = Privkey::from(&[9; 32]);
-    let tenant_id =
-        register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer()).await;
-    let payment_hash = Hash256::from([20; 32]);
-    register_test_invoice_with_buffer(
-        &service,
-        tenant_id.clone(),
-        &tenant_key,
-        payment_hash,
-        Some(0),
-    )
-    .await;
-    let private_channel_id = Hash256::from([27; 32]);
-    service
-        .send_message(LspServiceMessage::TenantChannelOnline(
-            tenant_key.pubkey(),
-            private_channel_id,
-        ))
-        .unwrap();
-    service
-        .send_message(LspServiceMessage::TenantChannelOffline(
-            tenant_key.pubkey(),
-            private_channel_id,
-        ))
-        .unwrap();
-    let tenant = HostedTenantRecord {
-        tenant_id: tenant_id.clone(),
-        root_signer_pubkey: None,
-        tenant_pubkey: tenant_key.pubkey(),
-        created_at: 42,
-        token_epoch: 0,
-    };
+async fn hosted_trampoline_requires_a_registered_invoice_even_when_cold() {
+    use crate::fiber::delivery::HostedDeliveryPort;
+    use crate::lsp::LspDeliveryPort;
 
+    let test = BufferedDeliveryTest::new().await;
+    let request = hosted_forwarding_request(
+        &test.tenant,
+        Hash256::from([20; 32]),
+        crate::now_timestamp_as_millis_u64(),
+    );
+    for port in [
+        LspDeliveryPort::new(test.service.clone(), test.store.clone()),
+        LspDeliveryPort::without_fast_path(test.service.clone()),
+    ] {
+        assert_eq!(
+            port.accept_trampoline_delivery(request.clone())
+                .await
+                .unwrap(),
+            DeliveryDecision::Rejected
+        );
+    }
+    assert!(!test
+        .manager
+        .has_pending_for_tenant(&test.tenant.tenant_id)
+        .unwrap());
+    assert_eq!(test.dispatches.load(Ordering::Relaxed), 0);
+
+    // The next payment to the same tenant still uses its registered invoice.
+    test.accept().await;
+}
+
+#[tokio::test]
+async fn stored_zero_buffer_hint_cannot_fall_back_to_ordinary_forwarding() {
+    use crate::lsp::{LspInvoiceHint, LspInvoiceStore};
+
+    let test = BufferedDeliveryTest::new().await;
+    let key = test.tenant.tenant_pubkey;
+    // Simulate a registration written before zero-duration hints were rejected.
+    let mut registration = test
+        .store
+        .get_lsp_invoice(&key, &test.request.payment_hash)
+        .unwrap()
+        .unwrap();
+    registration.hint.payload.buffer_duration_ms = 0;
+    registration.hint =
+        LspInvoiceHint::sign(registration.hint.payload, &Privkey::from(&[9; 32])).unwrap();
+    test.store.put_lsp_invoice(&key, &registration).unwrap();
     assert_eq!(
-        ractor::call!(service, |reply| {
-            LspServiceMessage::AcceptTrampolineDelivery(
-                hosted_forwarding_request(
-                    &tenant,
-                    payment_hash,
-                    crate::now_timestamp_as_millis_u64(),
-                ),
-                reply,
-            )
+        ractor::call!(test.service, |reply| {
+            LspServiceMessage::AcceptTrampolineDelivery(test.request.clone(), reply)
         })
         .unwrap()
         .unwrap(),
-        DeliveryDecision::NotHosted
+        DeliveryDecision::Rejected
     );
-    assert_eq!(manager.get_by_payment_hash(&payment_hash).unwrap(), None);
-    assert_eq!(starts.load(Ordering::Relaxed), 0);
-    assert_eq!(dispatches.load(Ordering::Relaxed), 0);
-    assert_eq!(failures.load(Ordering::Relaxed), 0);
+    assert!(!test
+        .manager
+        .has_pending_for_tenant(&test.tenant.tenant_id)
+        .unwrap());
+    assert_eq!(test.dispatches.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
@@ -6785,6 +6836,14 @@ async fn non_hosted_trampoline_delivery_port_bypasses_stalled_lsp_past_timeout()
     let port = crate::lsp::LspDeliveryPort::new(service.clone(), store.clone());
     let now = crate::now_timestamp_as_millis_u64();
 
+    let unregistered = hosted_forwarding_request(&tenant, Hash256::from([0x74; 32]), now);
+    assert_eq!(
+        port.accept_trampoline_delivery(unregistered)
+            .await
+            .expect("an invoice miss must not wait for the stalled LSP actor"),
+        DeliveryDecision::Rejected
+    );
+
     // Non-hosted trampoline forward must short-circuit via metadata_store without touching
     // the stalled LspService actor.
     let unrelated_target = HostedTenantRecord {
@@ -7585,10 +7644,6 @@ async fn lsp_service_isolates_shared_payment_hash_across_hosted_tenants() {
 
     // Persist cancellation only in tenant A's store, then notify LspService for tenant A.
     let tenant_a_store = store.namespaced(NodeNamespace::hosted_tenant(tenant_a_id.as_str()));
-    let inv_a = signed_invoice(&key_a, shared_hash);
-    tenant_a_store
-        .insert_invoice(inv_a, None)
-        .expect("insert tenant A invoice");
     tenant_a_store
         .update_invoice_status(&shared_hash, CkbInvoiceStatus::Cancelled)
         .expect("cancel tenant A invoice");

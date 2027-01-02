@@ -624,19 +624,12 @@ impl<S: LspPaymentDeliveryStore> LspPaymentDeliveryManager<S> {
         if channel.funding_udt_type_script != request.udt_type_script {
             return Err("selected hosted channel asset does not match delivery asset".to_string());
         }
+        if !registration.matches_delivery(&request) {
+            return Err("delivery does not match hosted invoice terms".to_string());
+        }
         let private_channel_id = channel.channel_id;
         request.next_node_id = tenant.tenant_pubkey;
         request.clone().into_send_payment_data()?;
-        if registration
-            .invoice
-            .amount()
-            .is_some_and(|amount| amount != request.amount_to_forward)
-        {
-            return Err("delivery amount does not match hosted invoice".to_string());
-        }
-        if registration.invoice.udt_type_script() != request.udt_type_script.as_ref() {
-            return Err("delivery asset does not match hosted invoice".to_string());
-        }
         if let Some(existing) = self.existing_request(tenant, &request)? {
             return Ok(existing);
         }

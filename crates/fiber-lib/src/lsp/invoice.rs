@@ -3,6 +3,7 @@ use ckb_hash::blake2b_256;
 use fiber_store::backend::StorageBackend;
 use serde::{Deserialize, Serialize};
 
+use crate::fiber::delivery::TrampolineForwardingRequest;
 use crate::fiber_types::{EcdsaSignature, Hash256, Privkey, Pubkey};
 use crate::invoice::CkbInvoice;
 use crate::store::Store;
@@ -140,6 +141,18 @@ impl LspInvoiceRegistration {
             .ok_or_else(|| "hosted invoice expiry overflows u64 milliseconds".to_string())
     }
 
+    /// A hosted invoice authorizes one final TLC, not an MPP split at Public T.
+    pub(super) fn matches_delivery(&self, request: &TrampolineForwardingRequest) -> bool {
+        let invoice = &self.invoice;
+        matches!(request.max_parts, None | Some(1))
+            && invoice
+                .amount()
+                .is_none_or(|amount| amount == request.amount_to_forward)
+            && invoice.udt_type_script() == request.udt_type_script.as_ref()
+            && invoice.hash_algorithm().copied().unwrap_or_default() == request.hash_algorithm
+            && request.tlc_expiry_delta >= invoice.final_tlc_minimum_expiry_delta_or_default()
+    }
+
     /// Returns whether `candidate` is an idempotent retry of the same hosted
     /// invoice terms (differing only in build timestamp/signature) while this
     /// registration is still unexpired.
@@ -263,6 +276,9 @@ impl<S: LspInvoiceStore> LspInvoiceRegistry<S> {
             ));
         }
         let buffer_duration_ms = requested_buffer_duration_ms.min(self.max_buffer_duration_ms);
+        if buffer_duration_ms == 0 {
+            return Err("hosted invoice buffer duration must be positive".to_string());
+        }
         if signer.pubkey() != lsp_node_id {
             return Err("LSP hint signing key does not match Public T identity".to_string());
         }

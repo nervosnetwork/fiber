@@ -15,8 +15,22 @@ use crate::fiber_types::{Hash256, PaymentSessionKey, Pubkey};
 use crate::store::{NodeNamespace, Store};
 
 use super::{
-    LspInvoiceRegistry, LspPaymentDeliveryKey, LspPaymentDeliveryManager, LspServiceMessage,
+    LspInvoiceStore, LspPaymentDeliveryKey, LspPaymentDeliveryManager, LspServiceMessage,
+    TenantRegistryStore,
 };
+
+/// An invoice miss only permits ordinary forwarding to a non-tenant. The
+/// persistent key index also covers tenants whose runtime has been evicted.
+pub(super) fn missing_invoice_decision(
+    store: &Store,
+    target: &Pubkey,
+) -> Result<DeliveryDecision, String> {
+    if store.tenant_id_by_tenant_pubkey(target)?.is_some() {
+        Ok(DeliveryDecision::Rejected)
+    } else {
+        Ok(DeliveryDecision::NotHosted)
+    }
+}
 
 /// Upper bound on how long the core waits for a delivery decision.
 /// Must exceed slow downstream RPC waits inside `LspService` (such as 10s dispatch calls).
@@ -68,10 +82,11 @@ impl HostedDeliveryPort for LspDeliveryPort {
         request: TrampolineForwardingRequest,
     ) -> Result<DeliveryDecision, String> {
         if let Some(store) = &self.metadata_store {
-            if let Ok(None) = LspInvoiceRegistry::new(store.clone())
-                .get(&request.next_node_id, &request.payment_hash)
+            if store
+                .get_lsp_invoice(&request.next_node_id, &request.payment_hash)?
+                .is_none()
             {
-                return Ok(DeliveryDecision::NotHosted);
+                return missing_invoice_decision(store, &request.next_node_id);
             }
         }
         ractor::call_t!(

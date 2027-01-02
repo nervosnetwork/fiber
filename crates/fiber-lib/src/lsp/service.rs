@@ -257,12 +257,69 @@ impl LspServiceState {
         Ok(channels)
     }
 
-    fn invoice_cancelled(&self, delivery: &LspPaymentDelivery) -> bool {
+    fn invoice_status(
+        &self,
+        tenant_id: &TenantId,
+        payment_hash: &Hash256,
+    ) -> Option<CkbInvoiceStatus> {
         // Registration records do not track lifecycle changes; the tenant's invoice store does.
         self.store
-            .namespaced(NodeNamespace::hosted_tenant(delivery.tenant_id.as_str()))
-            .get_invoice_status(&delivery.payment_hash)
-            == Some(CkbInvoiceStatus::Cancelled)
+            .namespaced(NodeNamespace::hosted_tenant(tenant_id.as_str()))
+            .get_invoice_status(payment_hash)
+    }
+
+    fn accept_trampoline_delivery(
+        &self,
+        myself: &ActorRef<LspServiceMessage>,
+        request: TrampolineForwardingRequest,
+    ) -> Result<DeliveryDecision, String> {
+        let Some(registration) = self
+            .invoice_registry
+            .get(&request.next_node_id, &request.payment_hash)?
+        else {
+            return super::port::missing_invoice_decision(&self.store, &request.next_node_id);
+        };
+        let tenant = self
+            .registry
+            .get(&registration.tenant_id)?
+            .ok_or_else(|| format!("tenant {} is not registered", registration.tenant_id))?;
+        if request.next_node_id != tenant.tenant_pubkey
+            || registration.hint.payload.buffer_duration_ms == 0
+        {
+            return Ok(DeliveryDecision::Rejected);
+        }
+
+        // An exact upstream replay must reconcile its own session, which may
+        // already have paid the invoice. Only a new TLC needs an open invoice.
+        let delivery =
+            if let Some(existing) = self.delivery_manager.existing_request(&tenant, &request)? {
+                existing
+            } else {
+                if !registration.matches_delivery(&request)
+                    || registration.invoice.is_expired()
+                    || self.invoice_status(&tenant.tenant_id, &request.payment_hash)
+                        != Some(CkbInvoiceStatus::Open)
+                {
+                    return Ok(DeliveryDecision::Rejected);
+                }
+                let channels = self.tenant_delivery_channels(&tenant.tenant_id)?;
+                let channel = select_tenant_channel(
+                    &channels,
+                    self.ready_tenants.get(&tenant.tenant_id),
+                    request.udt_type_script.as_ref(),
+                )?;
+                self.delivery_manager.accept_on_channel(
+                    &registration,
+                    &tenant,
+                    channel,
+                    request,
+                    crate::now_timestamp_as_millis_u64(),
+                )?
+            };
+        let key = delivery.key();
+        Self::schedule_delivery_deadline(myself, key, delivery.buffer_deadline);
+        let _ = myself.send_message(LspServiceMessage::ResumeDelivery(key));
+        Ok(DeliveryDecision::Buffered)
     }
 
     async fn ensure_tenant(
@@ -1131,64 +1188,7 @@ impl Actor for LspService {
                     );
                     return Ok(());
                 }
-                let result = match state
-                    .invoice_registry
-                    .get(&request.next_node_id, &request.payment_hash)
-                {
-                    Ok(None) => Ok(DeliveryDecision::NotHosted),
-                    Ok(Some(registration)) => match state.registry.get(&registration.tenant_id) {
-                        Ok(Some(_)) if registration.hint.payload.buffer_duration_ms == 0 => {
-                            Ok(DeliveryDecision::NotHosted)
-                        }
-                        // A hosted invoice is only the target when the trampoline hop
-                        // asks for this tenant. Another node may issue an invoice that
-                        // reuses a hosted payment hash; taking that delivery over sends
-                        // an onion the tenant cannot peel, failing a payment that was
-                        // never ours. Hosted invoices are minted by the tenant runtime,
-                        // so their payee is the tenant and this is the same check.
-                        Ok(Some(tenant)) if request.next_node_id != tenant.tenant_pubkey => {
-                            Ok(DeliveryDecision::NotHosted)
-                        }
-                        Ok(Some(tenant)) => (|| {
-                            if let Some(existing) =
-                                state.delivery_manager.existing_request(&tenant, &request)?
-                            {
-                                return Ok(existing);
-                            }
-                            let channels = state.tenant_delivery_channels(&tenant.tenant_id)?;
-                            let ready = state.ready_tenants.get(&tenant.tenant_id);
-                            let channel = select_tenant_channel(
-                                &channels,
-                                ready,
-                                request.udt_type_script.as_ref(),
-                            )?;
-                            state.delivery_manager.accept_on_channel(
-                                &registration,
-                                &tenant,
-                                channel,
-                                request,
-                                crate::now_timestamp_as_millis_u64(),
-                            )
-                        })()
-                        .map(|delivery| {
-                            let key = delivery.key();
-                            LspServiceState::schedule_delivery_deadline(
-                                &myself,
-                                key,
-                                delivery.buffer_deadline,
-                            );
-                            let _ = myself.send_message(LspServiceMessage::ResumeDelivery(key));
-                            DeliveryDecision::Buffered
-                        }),
-                        Ok(None) => Err(format!(
-                            "tenant {} is not registered",
-                            registration.tenant_id
-                        )),
-                        Err(error) => Err(error),
-                    },
-                    Err(error) => Err(error),
-                };
-                let _ = reply.send(result);
+                let _ = reply.send(state.accept_trampoline_delivery(&myself, request));
             }
             LspServiceMessage::ResumeDelivery(key) => {
                 state.cancel_reconciliation_retry(&key);
@@ -1402,24 +1402,35 @@ impl LspService {
     const EXPIRATION_REASON: &'static str =
         "hosted tenant was unavailable before the buffer deadline";
 
-    async fn fail_cancelled_invoice(
+    async fn fail_unpayable_invoice(
         myself: &ActorRef<LspServiceMessage>,
         state: &mut LspServiceState,
         delivery: &LspPaymentDelivery,
     ) -> Result<bool, String> {
-        if !state.invoice_cancelled(delivery) {
-            return Ok(false);
-        }
+        let (reason, code) = match state.invoice_status(&delivery.tenant_id, &delivery.payment_hash)
+        {
+            Some(CkbInvoiceStatus::Open) => return Ok(false),
+            Some(CkbInvoiceStatus::Cancelled) => (
+                "hosted invoice was cancelled",
+                TlcErrorCode::InvoiceCancelled,
+            ),
+            Some(CkbInvoiceStatus::Expired) => {
+                ("hosted invoice expired", TlcErrorCode::InvoiceExpired)
+            }
+            Some(CkbInvoiceStatus::Paid | CkbInvoiceStatus::Received) | None => (
+                "hosted invoice is not open",
+                TlcErrorCode::IncorrectOrUnknownPaymentDetails,
+            ),
+        };
         // Keep settlement recoverable across restarts. The final Failed state is
         // recorded only after Public T confirms upstream settlement was persisted.
-        let reason = "hosted invoice was cancelled".to_string();
         let delivery = state.delivery_manager.transition_with_error(
             &delivery.key(),
             LspPaymentDeliveryStatus::SettlingUpstream {
                 payment_status: PaymentStatus::Failed,
-                failure: Some(reason.clone()),
+                failure: Some(reason.to_string()),
             },
-            Some((reason, Some(TlcErrorCode::InvoiceCancelled))),
+            Some((reason.to_string(), Some(code))),
             crate::now_timestamp_as_millis_u64(),
         )?;
         Self::finish_failed_delivery(myself, state, delivery).await?;
@@ -1641,7 +1652,7 @@ impl LspService {
         }
 
         // Check before waiting for the tenant channel or the buffer deadline.
-        if Self::fail_cancelled_invoice(&myself, state, &delivery).await? {
+        if Self::fail_unpayable_invoice(&myself, state, &delivery).await? {
             return Ok(());
         }
 
@@ -1686,8 +1697,8 @@ impl LspService {
             return Ok(());
         }
 
-        // Cancellation may have been persisted while cold tenant activation was awaited.
-        if Self::fail_cancelled_invoice(&myself, state, &delivery).await? {
+        // A local payment or cancellation can complete during cold tenant activation.
+        if Self::fail_unpayable_invoice(&myself, state, &delivery).await? {
             return Ok(());
         }
 

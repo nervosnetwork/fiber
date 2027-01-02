@@ -2258,14 +2258,6 @@ where
         state: &mut ChannelActorState,
         command: &AddTlcCommand,
     ) -> Result<u64, ProcessingChannelError> {
-        // A hosted tenant channel is paid only by its LSP's own delivery, which adds TLCs without
-        // an upstream TLC. A relayed one cannot be authorized by the tenant's signer and stalls the
-        // channel, so refuse it here rather than at each relaying call site.
-        if command.previous_tlc.is_some() && state.ephemeral_config.is_internal_channel {
-            return Err(ProcessingChannelError::InvalidParameter(
-                "refusing to relay a TLC into a hosted tenant channel".to_string(),
-            ));
-        }
         let tlc_id = self.add_tlc_update(state, command)?;
         self.handle_commitment_signed_command(myself, state).await?;
         Ok(tlc_id)
@@ -2276,6 +2268,8 @@ where
         state: &mut ChannelActorState,
         command: &AddTlcCommand,
     ) -> Result<u64, ProcessingChannelError> {
+        // Reject relays before revealing private channel limits or queuing the Add for retry.
+        self.check_hosted_channel_relay(command, state)?;
         state.check_for_tlc_update(TlcUpdateAction::AddTlcCommand {
             amount: command.amount,
         })?;
@@ -4861,6 +4855,32 @@ where
         self.check_ordinary_trampoline_tlc_consistent(command, current_state)
     }
 
+    fn check_hosted_channel_relay(
+        &self,
+        command: &AddTlcCommand,
+        state: &ChannelActorState,
+    ) -> ProcessingChannelResult {
+        if !state.ephemeral_config.is_internal_channel {
+            return Ok(());
+        }
+
+        // Ordinary trampoline forwards have no previous_tlc: their upstream is
+        // recorded in the payment session. Local payments have no such context.
+        if command.previous_tlc.is_some()
+            || (command.upstream_tlc_key.is_none()
+                && command.attempt_id.is_some()
+                && self
+                    .store
+                    .get_ordinary_trampoline_context(command.payment_hash)
+                    .is_some())
+        {
+            return Err(ProcessingChannelError::InvalidParameter(
+                "refusing to relay a TLC into a hosted tenant channel".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     fn check_normal_forward_tlc_consistent(
         &self,
         command: &AddTlcCommand,
@@ -4960,7 +4980,8 @@ where
         command: &AddTlcCommand,
         current_state: &ChannelActorState,
     ) -> ProcessingChannelResult {
-        if command.attempt_id.is_some()
+        if !current_state.ephemeral_config.is_internal_channel
+            && command.attempt_id.is_some()
             && command.upstream_tlc_key.is_none()
             && command.previous_tlc.is_none()
         {
