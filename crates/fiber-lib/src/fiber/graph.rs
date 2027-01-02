@@ -696,6 +696,10 @@ where
                 // so we can just overwrite the old channel info.
                 self.history
                     .remove_channel_history(&channel_info.channel_outpoint);
+                self.history
+                    .add_node_channel_map(channel_info.node1(), channel_info.out_point().clone());
+                self.history
+                    .add_node_channel_map(channel_info.node2(), channel_info.out_point().clone());
                 // Update node_channels index
                 self.node_channels
                     .entry(channel_info.node1())
@@ -712,6 +716,10 @@ where
                 self.offline_owned_channels.insert(channel_outpoint.clone());
                 // Remove from node_channels index
                 if let Some(channel) = self.channels.get(&channel_outpoint) {
+                    self.history
+                        .remove_node_channel_map(&channel.node1(), &channel_outpoint);
+                    self.history
+                        .remove_node_channel_map(&channel.node2(), &channel_outpoint);
                     if let Some(set) = self.node_channels.get_mut(&channel.node1()) {
                         set.remove(&channel_outpoint);
                         if set.is_empty() {
@@ -3424,6 +3432,12 @@ pub trait NetworkGraphStateStore {
         direction: Direction,
         result: TimedResult,
     );
+    /// Persist multiple payment history results in a single batch commit.
+    fn insert_payment_history_results(&mut self, results: Vec<(OutPoint, Direction, TimedResult)>) {
+        for (channel_outpoint, direction, result) in results {
+            self.insert_payment_history_result(channel_outpoint, direction, result);
+        }
+    }
     fn remove_channel_history(&mut self, channel_outpoint: &OutPoint);
     fn get_payment_history_results(&self) -> Vec<(OutPoint, Direction, TimedResult)>;
     fn get_attempt(

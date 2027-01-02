@@ -4422,3 +4422,193 @@ fn test_fiber_config_default_trampoline_nodes_parsing_and_default() {
     let parsed = crate::FiberConfig::from(opt);
     assert_eq!(parsed.default_trampoline_nodes(), &[hub]);
 }
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_graph_fail_node_avoids_unattempted_public_and_owned_sibling_channels() {
+    use crate::fiber::graph::{ChannelInfo, OwnedChannelUpdateEvent};
+    use fiber_types::{
+        Attempt, AttemptStatus, ChannelUpdateInfo, Hash256, SessionRoute, SessionRouteNode, TlcErr,
+        TlcErrorCode,
+    };
+
+    struct ClearMockedTime;
+    impl Drop for ClearMockedTime {
+        fn drop(&mut self) {
+            crate::clear_mocked_time();
+        }
+    }
+    let _clear_mocked_time = ClearMockedTime;
+
+    let mut network = MockNetworkGraph::new(4);
+    let source: Pubkey = network.keys[0].into();
+    let hub: Pubkey = network.keys[1].into();
+    let alt_hub: Pubkey = network.keys[2].into();
+    let target: Pubkey = network.keys[3].into();
+
+    network.graph.always_process_gossip_message = false;
+
+    // Add two cheap public channels hub -> target (pub_ch1, pub_ch2) and a pricier fallback alt_hub -> target.
+    network.add_edge_with_config(1, 3, Some(1_000_000_000), Some(0), None, None, None, None);
+    network.add_edge_with_config(1, 3, Some(1_000_000_000), Some(100), None, None, None, None);
+    network.add_edge_with_config(2, 3, Some(1_000_000_000), Some(500), None, None, None, None);
+    let pub_ch2 = network.edges[1].2.clone();
+
+    let now = now_timestamp_as_millis_u64();
+    let mk_owned_channel = |seed: u8, peer: Pubkey, fee_rate: u64| {
+        let outpoint = OutPoint::from_slice(&[seed; 36]).unwrap();
+        let (node1, node2) = if source < peer {
+            (source, peer)
+        } else {
+            (peer, source)
+        };
+        let update = ChannelUpdateInfo {
+            timestamp: now,
+            enabled: true,
+            outbound_liquidity: Some(1_000_000_000),
+            tlc_expiry_delta: TLC_EXPIRY_DELTA_IN_TESTS,
+            tlc_minimum_value: 0,
+            fee_rate,
+        };
+        ChannelInfo {
+            channel_outpoint: outpoint,
+            timestamp: now,
+            features: 0,
+            node1,
+            node2,
+            capacity: 1_000_000_000,
+            udt_type_script: None,
+            update_of_node1: Some(update),
+            update_of_node2: Some(update),
+        }
+    };
+
+    let owned_ch1 = mk_owned_channel(0xA1, hub, 0);
+    let owned_ch2 = mk_owned_channel(0xA2, hub, 100);
+    let owned_alt = mk_owned_channel(0xA3, alt_hub, 500);
+    let owned_ch2_outpoint = owned_ch2.channel_outpoint.clone();
+    for ch in [owned_ch1, owned_ch2, owned_alt] {
+        network
+            .graph
+            .process_owned_channel_update_event(OwnedChannelUpdateEvent::Up(ch));
+    }
+
+    let initial_route = network
+        .graph
+        .find_path(
+            source,
+            target,
+            Some(1_000_000),
+            Some(100_000),
+            None,
+            FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+            MAX_PAYMENT_TLC_EXPIRY_LIMIT,
+            false,
+            &[],
+            &Default::default(),
+            false,
+        )
+        .expect("initial route via hub should exist");
+    assert_eq!(initial_route.len(), 2);
+    assert_eq!(initial_route[0].target, hub);
+
+    let attempt = Attempt {
+        upstream_tlc_key: None,
+        id: 1,
+        hash: Hash256::default(),
+        try_limit: 3,
+        tried_times: 1,
+        payment_hash: Hash256::default(),
+        route: SessionRoute {
+            nodes: vec![
+                SessionRouteNode {
+                    pubkey: source,
+                    amount: initial_route[0].amount_received,
+                    channel_outpoint: initial_route[0].channel_outpoint.clone(),
+                },
+                SessionRouteNode {
+                    pubkey: hub,
+                    amount: initial_route[1].amount_received,
+                    channel_outpoint: initial_route[1].channel_outpoint.clone(),
+                },
+                SessionRouteNode {
+                    pubkey: target,
+                    amount: 1_000_000,
+                    channel_outpoint: OutPoint::default(),
+                },
+            ],
+        },
+        route_hops: vec![],
+        session_key: [0; 32],
+        preimage: None,
+        created_at: now,
+        last_updated_at: now,
+        last_error: None,
+        status: AttemptStatus::Created,
+    };
+
+    let need_retry = network.graph.record_attempt_fail_at_hop(
+        &attempt,
+        TlcErr::new(TlcErrorCode::PermanentNodeFailure),
+        1,
+    );
+    assert!(need_retry);
+    crate::set_mocked_time(now_timestamp_as_millis_u64());
+
+    // Both the unattempted owned sibling channel and unattempted public sibling channel are penalized.
+    assert_eq!(
+        network.graph.history.eval_probability(
+            source,
+            hub,
+            &owned_ch2_outpoint,
+            1_000_000,
+            1_000_000_000
+        ),
+        0.0
+    );
+    assert_eq!(
+        network
+            .graph
+            .history
+            .eval_probability(hub, target, &pub_ch2, 1_000_000, 1_000_000_000),
+        0.0
+    );
+
+    let retry_route = network
+        .graph
+        .find_path(
+            source,
+            target,
+            Some(1_000_000),
+            Some(100_000),
+            None,
+            FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+            MAX_PAYMENT_TLC_EXPIRY_LIMIT,
+            false,
+            &[],
+            &Default::default(),
+            false,
+        )
+        .expect("fallback route via alt_hub should succeed");
+    assert_eq!(retry_route.len(), 2);
+    assert_eq!(retry_route[0].target, alt_hub);
+
+    // OwnedChannelUpdateEvent::Down removes the owned channel from history's node map.
+    network
+        .graph
+        .process_owned_channel_update_event(OwnedChannelUpdateEvent::Down(
+            owned_ch2_outpoint.clone(),
+        ));
+    assert!(!network
+        .graph
+        .history
+        .nodes_to_channel_map
+        .get(&hub)
+        .is_some_and(|set| set.contains(&owned_ch2_outpoint)));
+    assert!(!network
+        .graph
+        .history
+        .nodes_to_channel_map
+        .get(&source)
+        .is_some_and(|set| set.contains(&owned_ch2_outpoint)));
+}
