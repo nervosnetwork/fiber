@@ -509,6 +509,15 @@ where
             .insert(channel);
     }
 
+    pub(crate) fn remove_node_channel_map(&mut self, node: &Pubkey, channel: &OutPoint) {
+        if let Some(channels) = self.nodes_to_channel_map.get_mut(node) {
+            channels.remove(channel);
+            if channels.is_empty() {
+                self.nodes_to_channel_map.remove(node);
+            }
+        }
+    }
+
     pub(crate) fn load_from_store(&mut self) {
         let results = self.store.get_payment_history_results();
         for (channel, direction, result) in results.into_iter() {
@@ -596,24 +605,12 @@ where
                 .extend(channels);
         }
         if let Some(fail_node) = fail_node {
-            let channels = self
-                .nodes_to_channel_map
-                .get(&fail_node)
-                .expect("channels not found");
-            let pairs: Vec<(OutPoint, Direction)> = self
-                .inner
-                .iter()
-                .flat_map(|((outpoint, direction), _)| {
-                    if channels.contains(outpoint) {
-                        Some((outpoint.clone(), *direction))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-
-            for (channel, direction) in pairs.into_iter() {
-                self.apply_pair_result(channel, direction, 0, false, now_timestamp_as_millis_u64());
+            if let Some(channels) = self.nodes_to_channel_map.get(&fail_node).cloned() {
+                let now = now_timestamp_as_millis_u64();
+                for channel in channels {
+                    self.apply_pair_result(channel.clone(), Direction::Forward, 0, false, now);
+                    self.apply_pair_result(channel, Direction::Backward, 0, false, now);
+                }
             }
         }
     }

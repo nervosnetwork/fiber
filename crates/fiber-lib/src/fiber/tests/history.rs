@@ -896,13 +896,25 @@ fn test_history_fail_node_with_multiple_channels() {
         })
     ));
 
-    assert!(history
-        .get_result(&channel_outpoint1, rev_direction1)
-        .is_none());
+    assert!(matches!(
+        history.get_result(&channel_outpoint1, rev_direction1),
+        Some(&TimedResult {
+            fail_amount: 0,
+            fail_time,
+            success_amount: 0,
+            ..
+        }) if fail_time > 0
+    ));
 
-    assert!(history
-        .get_result(&channel_outpoint2, rev_direction2)
-        .is_none());
+    assert!(matches!(
+        history.get_result(&channel_outpoint2, rev_direction2),
+        Some(&TimedResult {
+            fail_amount: 0,
+            fail_time,
+            success_amount: 0,
+            ..
+        }) if fail_time > 0
+    ));
 
     assert!(matches!(
         history.get_result(&channel_outpoint3, direction1),
@@ -939,6 +951,98 @@ fn test_history_fail_node_with_multiple_channels() {
             ..
         })
     ));
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_history_fail_node_penalizes_unattempted_channels_and_reverse_directions() {
+    struct ClearMockedTime;
+    impl Drop for ClearMockedTime {
+        fn drop(&mut self) {
+            crate::clear_mocked_time();
+        }
+    }
+    let _clear_mocked_time = ClearMockedTime;
+
+    let mock = MockHistory::new();
+    let mut history = mock.history;
+    let node1 = gen_rand_fiber_public_key();
+    let node2 = gen_rand_fiber_public_key();
+    let node3 = gen_rand_fiber_public_key();
+    let node4 = gen_rand_fiber_public_key();
+    let node5 = gen_rand_fiber_public_key();
+    let ch1 = gen_rand_channel_outpoint();
+    let ch2 = gen_rand_channel_outpoint();
+    let ch_unattempted = gen_rand_channel_outpoint();
+    let ch_one_dir = gen_rand_channel_outpoint();
+
+    // Register an unattempted sibling channel and a single-direction sibling channel on node2.
+    history.add_node_channel_map(node2, ch_unattempted.clone());
+    history.add_node_channel_map(node4, ch_unattempted.clone());
+    history.add_node_channel_map(node2, ch_one_dir.clone());
+    history.add_node_channel_map(node5, ch_one_dir.clone());
+
+    let (one_dir_fwd, _one_dir_rev) = output_direction(node2, node5);
+    let now = now_timestamp_as_millis_u64();
+    history.apply_pair_result(ch_one_dir.clone(), one_dir_fwd, 500, true, now);
+
+    let route = vec![
+        SessionRouteNode {
+            pubkey: node1,
+            amount: 100,
+            channel_outpoint: ch1.clone(),
+        },
+        SessionRouteNode {
+            pubkey: node2,
+            amount: 90,
+            channel_outpoint: ch2.clone(),
+        },
+        SessionRouteNode {
+            pubkey: node3,
+            amount: 80,
+            channel_outpoint: OutPoint::default(),
+        },
+    ];
+
+    let mut internal_result = InternalResult::default();
+    internal_result.fail_node(&route, 1);
+    history.apply_internal_result(internal_result);
+    crate::set_mocked_time(now_timestamp_as_millis_u64());
+
+    for (a, b, ch) in [
+        (node1, node2, &ch1),
+        (node2, node3, &ch2),
+        (node2, node4, &ch_unattempted),
+        (node2, node5, &ch_one_dir),
+    ] {
+        for dir in [Direction::Forward, Direction::Backward] {
+            assert!(matches!(
+                history.get_result(ch, dir),
+                Some(&TimedResult {
+                    fail_amount: 0,
+                    fail_time,
+                    success_amount: 0,
+                    ..
+                }) if fail_time > 0
+            ));
+        }
+        assert_eq!(history.eval_probability(a, b, ch, 100, 1_000), 0.0);
+        assert_eq!(history.eval_probability(b, a, ch, 100, 1_000), 0.0);
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_history_apply_internal_result_fail_node_without_mapped_channels_does_not_panic() {
+    let mock = MockHistory::new();
+    let mut history = mock.history;
+
+    history.apply_internal_result(InternalResult {
+        fail_node: Some(gen_rand_fiber_public_key()),
+        ..Default::default()
+    });
+
+    assert!(history.inner.is_empty());
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), test)]
