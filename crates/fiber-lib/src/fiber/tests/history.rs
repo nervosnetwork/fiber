@@ -2232,3 +2232,211 @@ fn test_multihop_final_hop_errors_preserve_seeded_sibling_channel() {
         }
     }
 }
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_fail_node_persists_all_channel_directions_in_single_batch_commit() {
+    use crate::fiber::graph::NetworkGraphStateStore;
+    use crate::fiber::payment::PaymentSession;
+    use crate::fiber_types::PaymentSessionKey;
+    use crate::store::Store;
+    use fiber_types::{Attempt, Hash256, PaymentStatus};
+    use std::collections::HashSet;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    #[derive(Clone)]
+    struct CountingHistoryStore {
+        inner: Store,
+        single_writes: Arc<AtomicUsize>,
+        batch_commits: Arc<AtomicUsize>,
+        batch_items: Arc<AtomicUsize>,
+    }
+
+    impl NetworkGraphStateStore for CountingHistoryStore {
+        fn get_payment_session(
+            &self,
+            payment_hash: impl Into<PaymentSessionKey>,
+        ) -> Option<PaymentSession> {
+            self.inner.get_payment_session(payment_hash)
+        }
+        fn get_persisted_payment_status(
+            &self,
+            payment_hash: impl Into<PaymentSessionKey>,
+        ) -> Option<PaymentStatus> {
+            self.inner.get_persisted_payment_status(payment_hash)
+        }
+        fn get_all_payment_sessions(&self) -> Vec<PaymentSession> {
+            self.inner.get_all_payment_sessions()
+        }
+        fn get_payment_hashes_with_channel_index(&self) -> HashSet<Hash256> {
+            self.inner.get_payment_hashes_with_channel_index()
+        }
+        fn reconcile_attempts_channel_index(&self) -> HashSet<PaymentSessionKey> {
+            self.inner.reconcile_attempts_channel_index()
+        }
+        fn insert_payment_session(&self, session: PaymentSession) {
+            self.inner.insert_payment_session(session)
+        }
+        fn publish_payment_result(&self, payment_hash: impl Into<PaymentSessionKey>) {
+            self.inner.publish_payment_result(payment_hash)
+        }
+        fn get_payment_sessions_with_status(&self, status: PaymentStatus) -> Vec<PaymentSession> {
+            self.inner.get_payment_sessions_with_status(status)
+        }
+        fn scan_payment_sessions_by_created_at(
+            &self,
+            scan_limit: usize,
+            result_limit: usize,
+            created_at_start: Option<u64>,
+            created_at_end: Option<u64>,
+            after: Option<(u64, Hash256)>,
+            descending: bool,
+            statuses: Option<&HashSet<PaymentStatus>>,
+        ) -> (Vec<PaymentSession>, Option<(u64, Hash256)>, bool) {
+            self.inner.scan_payment_sessions_by_created_at(
+                scan_limit,
+                result_limit,
+                created_at_start,
+                created_at_end,
+                after,
+                descending,
+                statuses,
+            )
+        }
+        fn insert_payment_history_result(
+            &mut self,
+            channel_outpoint: OutPoint,
+            direction: Direction,
+            result: TimedResult,
+        ) {
+            self.single_writes.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .insert_payment_history_result(channel_outpoint, direction, result);
+        }
+        fn insert_payment_history_results(
+            &mut self,
+            results: Vec<(OutPoint, Direction, TimedResult)>,
+        ) {
+            self.batch_commits.fetch_add(1, Ordering::Relaxed);
+            self.batch_items.fetch_add(results.len(), Ordering::Relaxed);
+            self.inner.insert_payment_history_results(results);
+        }
+        fn remove_channel_history(&mut self, channel_outpoint: &OutPoint) {
+            self.inner.remove_channel_history(channel_outpoint)
+        }
+        fn get_payment_history_results(&self) -> Vec<(OutPoint, Direction, TimedResult)> {
+            self.inner.get_payment_history_results()
+        }
+        fn get_attempt(
+            &self,
+            payment_hash: impl Into<PaymentSessionKey>,
+            attempt_id: u64,
+        ) -> Option<Attempt> {
+            self.inner.get_attempt(payment_hash, attempt_id)
+        }
+        fn insert_attempt(&self, attempt: Attempt) {
+            self.inner.insert_attempt(attempt)
+        }
+        fn get_attempts(&self, payment_hash: impl Into<PaymentSessionKey>) -> Vec<Attempt> {
+            self.inner.get_attempts(payment_hash)
+        }
+        fn delete_attempts(&self, payment_hash: impl Into<PaymentSessionKey>) {
+            self.inner.delete_attempts(payment_hash)
+        }
+        fn delete_unsettled_attempts(&self, payment_hash: impl Into<PaymentSessionKey>) {
+            self.inner.delete_unsettled_attempts(payment_hash)
+        }
+        fn clear_attempts_channel_index(&self, payment_hash: impl Into<PaymentSessionKey>) {
+            self.inner.clear_attempts_channel_index(payment_hash)
+        }
+        fn get_pending_attempts_by_channel_outpoint(
+            &self,
+            channel_outpoint: &OutPoint,
+        ) -> Vec<Attempt> {
+            self.inner
+                .get_pending_attempts_by_channel_outpoint(channel_outpoint)
+        }
+    }
+
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let single_writes = Arc::new(AtomicUsize::new(0));
+    let batch_commits = Arc::new(AtomicUsize::new(0));
+    let batch_items = Arc::new(AtomicUsize::new(0));
+    let counting = CountingHistoryStore {
+        inner: store.clone(),
+        single_writes: Arc::clone(&single_writes),
+        batch_commits: Arc::clone(&batch_commits),
+        batch_items: Arc::clone(&batch_items),
+    };
+
+    let source = gen_rand_fiber_public_key();
+    let fail_node = gen_rand_fiber_public_key();
+    let target = gen_rand_fiber_public_key();
+    let ch1 = gen_rand_channel_outpoint();
+    let ch2 = gen_rand_channel_outpoint();
+    let ch3 = gen_rand_channel_outpoint();
+
+    let mut history = PaymentHistory::new(source, None, counting);
+    history.add_node_channel_map(fail_node, ch1.clone());
+    history.add_node_channel_map(fail_node, ch2.clone());
+    history.add_node_channel_map(fail_node, ch3.clone());
+
+    let route = vec![
+        SessionRouteNode {
+            pubkey: source,
+            amount: 1_000,
+            channel_outpoint: ch1.clone(),
+        },
+        SessionRouteNode {
+            pubkey: fail_node,
+            amount: 900,
+            channel_outpoint: ch2.clone(),
+        },
+        SessionRouteNode {
+            pubkey: target,
+            amount: 800,
+            channel_outpoint: OutPoint::default(),
+        },
+    ];
+    let mut result = InternalResult::default();
+    result.record_payment_fail_at_hop(&route, 1, TlcErr::new(TlcErrorCode::PermanentNodeFailure));
+    assert_eq!(result.fail_node, Some(fail_node));
+
+    history.apply_internal_result(result);
+
+    assert_eq!(
+        single_writes.load(Ordering::Relaxed),
+        0,
+        "apply_internal_result must not commit per-channel/per-direction"
+    );
+    assert_eq!(
+        batch_commits.load(Ordering::Relaxed),
+        1,
+        "all fail_node channel directions must be persisted in a single batch commit"
+    );
+    assert_eq!(
+        batch_items.load(Ordering::Relaxed),
+        6,
+        "all 3 mapped channels x 2 directions must be persisted in the single batch"
+    );
+
+    // Reload from underlying Store to verify every directional penalty persisted with shared timestamp.
+    let reloaded = PaymentHistory::new(source, None, store);
+    let expected_time = reloaded
+        .get_result(&ch1, Direction::Forward)
+        .expect("ch1 forward persisted")
+        .fail_time;
+    assert_ne!(expected_time, 0);
+    for ch in [&ch1, &ch2, &ch3] {
+        for dir in [Direction::Forward, Direction::Backward] {
+            let entry = reloaded
+                .get_result(ch, dir)
+                .expect("directional penalty persisted");
+            assert_eq!(entry.fail_amount, 0);
+            assert_eq!(entry.fail_time, expected_time);
+        }
+    }
+}

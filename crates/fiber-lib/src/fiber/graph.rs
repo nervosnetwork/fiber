@@ -3432,6 +3432,12 @@ pub trait NetworkGraphStateStore {
         direction: Direction,
         result: TimedResult,
     );
+    /// Persist multiple payment history results in a single batch commit.
+    fn insert_payment_history_results(&mut self, results: Vec<(OutPoint, Direction, TimedResult)>) {
+        for (channel_outpoint, direction, result) in results {
+            self.insert_payment_history_result(channel_outpoint, direction, result);
+        }
+    }
     fn remove_channel_history(&mut self, channel_outpoint: &OutPoint);
     fn get_payment_history_results(&self) -> Vec<(OutPoint, Direction, TimedResult)>;
     fn get_attempt(

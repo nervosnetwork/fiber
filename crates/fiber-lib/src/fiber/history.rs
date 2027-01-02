@@ -487,6 +487,7 @@ where
         self.nodes_to_channel_map.clear();
     }
 
+    #[cfg(test)]
     pub(crate) fn add_result(
         &mut self,
         channel: OutPoint,
@@ -497,6 +498,7 @@ where
         self.save_result(channel, direction, result);
     }
 
+    #[cfg(test)]
     fn save_result(&mut self, channel: OutPoint, direction: Direction, result: TimedResult) {
         self.store
             .insert_payment_history_result(channel, direction, result);
@@ -531,14 +533,14 @@ where
             .retain(|(outpoint, _), _| outpoint != channel_outpoint);
     }
 
-    pub(crate) fn apply_pair_result(
+    fn apply_pair_result_in_memory(
         &mut self,
         channel: OutPoint,
         direction: Direction,
         amount: u128,
         success: bool,
         time: u64,
-    ) {
+    ) -> Option<TimedResult> {
         let min_fail_relax_interval = self.min_fail_relax_interval;
         let result = if let Some(current) = self.get_mut_result(channel.clone(), direction) {
             if success {
@@ -558,7 +560,7 @@ where
                     && current.fail_time != 0
                     && time.saturating_sub(current.fail_time) < min_fail_relax_interval
                 {
-                    return;
+                    return None;
                 }
                 current.fail_amount = amount;
                 current.fail_time = time;
@@ -580,7 +582,24 @@ where
                 success_amount: if success { amount } else { 0 },
             }
         };
-        self.add_result(channel, direction, result);
+        self.inner.insert((channel, direction), result);
+        Some(result)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_pair_result(
+        &mut self,
+        channel: OutPoint,
+        direction: Direction,
+        amount: u128,
+        success: bool,
+        time: u64,
+    ) {
+        if let Some(result) =
+            self.apply_pair_result_in_memory(channel.clone(), direction, amount, success, time)
+        {
+            self.save_result(channel, direction, result);
+        }
     }
 
     pub(crate) fn apply_internal_result(&mut self, result: InternalResult) {
@@ -589,14 +608,17 @@ where
             fail_node,
             nodes_to_channel_map,
         } = result;
+        let mut pending_writes: HashMap<(OutPoint, Direction), TimedResult> = HashMap::new();
         for ((channel, direction), pair_result) in pairs.into_iter() {
-            self.apply_pair_result(
-                channel,
+            if let Some(updated) = self.apply_pair_result_in_memory(
+                channel.clone(),
                 direction,
                 pair_result.amount,
                 pair_result.success,
                 pair_result.time,
-            );
+            ) {
+                pending_writes.insert((channel, direction), updated);
+            }
         }
         for (node, channels) in nodes_to_channel_map.into_iter() {
             self.nodes_to_channel_map
@@ -608,10 +630,26 @@ where
             if let Some(channels) = self.nodes_to_channel_map.get(&fail_node).cloned() {
                 let now = now_timestamp_as_millis_u64();
                 for channel in channels {
-                    self.apply_pair_result(channel.clone(), Direction::Forward, 0, false, now);
-                    self.apply_pair_result(channel, Direction::Backward, 0, false, now);
+                    for direction in [Direction::Forward, Direction::Backward] {
+                        if let Some(updated) = self.apply_pair_result_in_memory(
+                            channel.clone(),
+                            direction,
+                            0,
+                            false,
+                            now,
+                        ) {
+                            pending_writes.insert((channel.clone(), direction), updated);
+                        }
+                    }
                 }
             }
+        }
+        if !pending_writes.is_empty() {
+            let batch = pending_writes
+                .into_iter()
+                .map(|((channel, direction), result)| (channel, direction, result))
+                .collect();
+            self.store.insert_payment_history_results(batch);
         }
     }
 

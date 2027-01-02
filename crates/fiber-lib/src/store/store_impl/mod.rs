@@ -2868,6 +2868,18 @@ impl NetworkGraphStateStore for Store {
         batch.commit();
     }
 
+    fn insert_payment_history_results(&mut self, results: Vec<(OutPoint, Direction, TimedResult)>) {
+        if results.is_empty() {
+            return;
+        }
+        let mut batch = self.batch();
+        for (channel_outpoint, direction, result) in results {
+            let kv = KeyValue::PaymentHistoryTimedResult((channel_outpoint, direction), result);
+            batch.put(kv.key(), kv.value());
+        }
+        batch.commit();
+    }
+
     fn remove_channel_history(&mut self, channel_outpoint: &OutPoint) {
         let prefix = [
             &[PAYMENT_HISTORY_TIMED_RESULT_PREFIX],
