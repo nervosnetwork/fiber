@@ -297,7 +297,37 @@ pub(crate) async fn resolve_tenant_rpc_context(
     Ok(None)
 }
 
-/// Resolve a query target for `get_invoice`, `list_invoices`, and `get_payment`.
+/// Resolve the requested tenant id for query RPCs, enforcing tenant isolation
+/// and operator `read("lsp")` authorization.
+#[cfg(feature = "lsp")]
+fn resolve_query_tenant_id(
+    extensions: &Extensions,
+    requested_tenant: Option<&str>,
+) -> Result<Option<TenantId>, ErrorObjectOwned> {
+    let requested = requested_tenant
+        .map(TenantId::new)
+        .transpose()
+        .map_err(rpc_error)?;
+
+    match (extensions.get::<AuthenticatedTenant>(), requested) {
+        (Some(authenticated), None) => Ok(Some(authenticated.0.clone())),
+        (Some(authenticated), Some(requested)) => {
+            if authenticated.0 != requested {
+                return Err(rpc_error(
+                    "tenant token cannot query another tenant's state",
+                ));
+            }
+            Ok(Some(requested))
+        }
+        (None, None) => Ok(None),
+        (None, Some(requested)) => {
+            authorize_explicit_tenant_query(extensions)?;
+            Ok(Some(requested))
+        }
+    }
+}
+
+/// Resolve an active tenant RPC context for actor-backed queries (such as `get_payment`).
 ///
 /// Tenant tokens default to their own namespace and may only name themselves.
 /// Operator requests without a target use the public namespace; selecting any
@@ -310,35 +340,12 @@ pub(crate) async fn resolve_tenant_query_rpc_context(
     lsp_actor: &LspActorHandle,
     requested_tenant: Option<&str>,
 ) -> Result<Option<HostedTenantRpcContext>, ErrorObjectOwned> {
-    let requested = requested_tenant
-        .map(TenantId::new)
-        .transpose()
-        .map_err(rpc_error)?;
-
-    match (extensions.get::<AuthenticatedTenant>(), requested) {
-        (Some(authenticated), None) => {
-            resolve_tenant_rpc_context_for(lsp_actor.as_ref(), authenticated.0.clone())
-                .await
-                .map(Some)
-        }
-        (Some(authenticated), Some(requested)) => {
-            if authenticated.0 != requested {
-                return Err(rpc_error(
-                    "tenant token cannot query another tenant's state",
-                ));
-            }
-            resolve_tenant_rpc_context_for(lsp_actor.as_ref(), requested)
-                .await
-                .map(Some)
-        }
-        (None, None) => Ok(None),
-        (None, Some(requested)) => {
-            authorize_explicit_tenant_query(extensions)?;
-            resolve_tenant_rpc_context_for(lsp_actor.as_ref(), requested)
-                .await
-                .map(Some)
-        }
-    }
+    let Some(tenant) = resolve_query_tenant_id(extensions, requested_tenant)? else {
+        return Ok(None);
+    };
+    resolve_tenant_rpc_context_for(lsp_actor.as_ref(), tenant)
+        .await
+        .map(Some)
 }
 
 /// Without the `lsp` feature no tenant backend can exist.
@@ -348,6 +355,40 @@ pub(crate) async fn resolve_tenant_query_rpc_context(
     _lsp_actor: &LspActorHandle,
     requested_tenant: Option<&str>,
 ) -> Result<Option<HostedTenantRpcContext>, ErrorObjectOwned> {
+    if extensions.get::<AuthenticatedTenant>().is_some() || requested_tenant.is_some() {
+        return Err(rpc_error("hosted LSP service is not enabled"));
+    }
+    Ok(None)
+}
+
+/// Resolve a tenant's namespaced store for read-only store-backed queries
+/// (`get_invoice`, `list_invoices`, `list_payments`) without activating cold
+/// tenant runtimes or triggering idle-tenant eviction.
+#[cfg(feature = "lsp")]
+pub(crate) async fn resolve_tenant_query_store(
+    extensions: &Extensions,
+    lsp_actor: &LspActorHandle,
+    requested_tenant: Option<&str>,
+) -> Result<Option<Store>, ErrorObjectOwned> {
+    let Some(tenant) = resolve_query_tenant_id(extensions, requested_tenant)? else {
+        return Ok(None);
+    };
+    let actor = lsp_actor
+        .as_ref()
+        .ok_or_else(|| rpc_error("hosted LSP service is not enabled"))?;
+    call!(actor, LspServiceMessage::GetTenantStore, tenant)
+        .rpc_err()?
+        .rpc_err()
+        .map(Some)
+}
+
+/// Without the `lsp` feature no tenant store can exist.
+#[cfg(not(feature = "lsp"))]
+pub(crate) async fn resolve_tenant_query_store(
+    extensions: &Extensions,
+    _lsp_actor: &LspActorHandle,
+    requested_tenant: Option<&str>,
+) -> Result<Option<Store>, ErrorObjectOwned> {
     if extensions.get::<AuthenticatedTenant>().is_some() || requested_tenant.is_some() {
         return Err(rpc_error("hosted LSP service is not enabled"));
     }

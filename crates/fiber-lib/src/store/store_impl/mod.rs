@@ -224,6 +224,12 @@ impl Store {
         run_auto_migrate(self, Box::new(|_| true), Box::new(|_| {}))
     }
 
+    /// Whether this store namespace is already stamped at `LATEST_DB_VERSION`.
+    pub fn is_current_schema(&self) -> bool {
+        self.get(MIGRATION_VERSION_KEY).as_deref()
+            == Some(fiber_store::migration::LATEST_DB_VERSION.as_bytes())
+    }
+
     fn namespace_prefix(&self) -> Option<Vec<u8>> {
         self.namespace.as_ref().map(NodeNamespace::key_prefix)
     }
@@ -247,21 +253,36 @@ impl Store {
         session: PaymentSession,
         status: Option<PaymentStatus>,
     ) -> Option<PaymentSession> {
-        if session.status.is_final()
-            && status.is_some_and(|wanted| {
-                session.status != wanted
-                    && !(session.status == PaymentStatus::Failed
-                        && matches!(wanted, PaymentStatus::Success | PaymentStatus::Inflight))
+        let statuses = status.map(|wanted| HashSet::from([wanted]));
+        self.filter_payment_session_with_statuses(session, statuses.as_ref())
+    }
+
+    fn filter_payment_session_with_statuses(
+        &self,
+        session: PaymentSession,
+        statuses: Option<&HashSet<PaymentStatus>>,
+    ) -> Option<PaymentSession> {
+        let can_match_after_restore = |status: PaymentStatus| {
+            statuses.is_none_or(|wanted| {
+                wanted.contains(&status)
+                    || (status == PaymentStatus::Failed
+                        && (wanted.contains(&PaymentStatus::Success)
+                            || wanted.contains(&PaymentStatus::Inflight)))
             })
-        {
+        };
+        if session.status.is_final() && !can_match_after_restore(session.status) {
             return None;
         }
         let mut session = self.restore_payment_session(session);
         // Channel work can only promote Failed to Inflight, never to Success.
-        if status.is_some_and(|wanted| {
-            session.status != wanted
-                && !(session.status == PaymentStatus::Failed && wanted == PaymentStatus::Inflight)
-        }) {
+        let can_match_after_channel_probe = |status: PaymentStatus| {
+            statuses.is_none_or(|wanted| {
+                wanted.contains(&status)
+                    || (status == PaymentStatus::Failed
+                        && wanted.contains(&PaymentStatus::Inflight))
+            })
+        };
+        if !can_match_after_channel_probe(session.status) {
             return None;
         }
         if session.status == PaymentStatus::Failed {
@@ -284,11 +305,85 @@ impl Store {
                 session.status = PaymentStatus::Inflight;
             }
         }
-        if status.is_some_and(|wanted| session.status != wanted) {
+        if statuses.is_some_and(|wanted| !wanted.contains(&session.status)) {
             None
         } else {
             Some(session)
         }
+    }
+
+    /// Scan a fixed-length time-ordered secondary index of the form
+    /// `[prefix, created_at_be, payment_hash (32B)]` within `[lower_key, upper_key]`.
+    ///
+    /// Both `lower_key` and `upper_key` are inclusive bounds sharing the same 1-byte prefix.
+    /// When `after_key` is provided, results start strictly after `after_key` in the scan
+    /// direction (`>` when ascending, `<` when descending).
+    fn collect_time_index_keys(
+        &self,
+        lower_key: Vec<u8>,
+        upper_key: Vec<u8>,
+        after_key: Option<Vec<u8>>,
+        descending: bool,
+        limit: usize,
+    ) -> Vec<Vec<u8>> {
+        if limit == 0 || lower_key > upper_key {
+            return Vec::new();
+        }
+        let prefix = lower_key[0];
+        let (direction, start, exclusive_cursor) = if descending {
+            match after_key {
+                Some(cursor) => {
+                    if cursor <= lower_key {
+                        return Vec::new();
+                    }
+                    if cursor > upper_key {
+                        (IteratorDirection::Reverse, upper_key.clone(), None)
+                    } else {
+                        (IteratorDirection::Reverse, cursor.clone(), Some(cursor))
+                    }
+                }
+                None => (IteratorDirection::Reverse, upper_key.clone(), None),
+            }
+        } else {
+            match after_key {
+                Some(cursor) => {
+                    if cursor >= upper_key {
+                        return Vec::new();
+                    }
+                    if cursor < lower_key {
+                        (IteratorDirection::Forward, lower_key.clone(), None)
+                    } else {
+                        (IteratorDirection::Forward, cursor.clone(), Some(cursor))
+                    }
+                }
+                None => (IteratorDirection::Forward, lower_key.clone(), None),
+            }
+        };
+
+        let fetch_limit = if exclusive_cursor.is_some() {
+            limit.saturating_add(1)
+        } else {
+            limit
+        };
+
+        let take_while: TakeWhileFn = if descending {
+            let min_key = lower_key;
+            Box::new(move |key: &[u8]| key.first() == Some(&prefix) && key >= min_key.as_slice())
+        } else {
+            let max_key = upper_key;
+            Box::new(move |key: &[u8]| key.first() == Some(&prefix) && key <= max_key.as_slice())
+        };
+
+        let mut results = self.collect_iterator(start, direction, take_while, fetch_limit);
+        if let Some(cursor) = exclusive_cursor {
+            if results.first().is_some_and(|kv| kv.key == cursor) {
+                results.remove(0);
+            }
+            if results.len() > limit {
+                results.truncate(limit);
+            }
+        }
+        results.into_iter().map(|kv| kv.key).collect()
     }
 
     /// Shut down the browser database after all actors and background writes stop.
@@ -856,6 +951,22 @@ pub fn check_validate<P: AsRef<Path>>(path: P) -> Result<(), String> {
             }
             INVOICE_PREIMAGE_PREFIX => {
                 check_deserialization::<()>(&value, "INVOICE_PREIMAGE_PREFIX", &mut errors);
+            }
+            INVOICE_CREATED_AT_INDEX_PREFIX
+                if key.len() != INVOICE_CREATED_AT_INDEX_KEY_LEN || !value.is_empty() =>
+            {
+                errors.insert(
+                    "INVOICE_CREATED_AT_INDEX_PREFIX: invalid key length or non-empty value"
+                        .to_string(),
+                );
+            }
+            PAYMENT_SESSION_CREATED_AT_INDEX_PREFIX
+                if key.len() != PAYMENT_SESSION_CREATED_AT_INDEX_KEY_LEN || !value.is_empty() =>
+            {
+                errors.insert(
+                    "PAYMENT_SESSION_CREATED_AT_INDEX_PREFIX: invalid key length or non-empty value"
+                        .to_string(),
+                );
             }
             PUBKEY_CHANNEL_ID_PREFIX | PAYMENT_HASH_CHANNEL_ID_PREFIX => {}
             CHANNEL_PAYMENT_HASHES_PREFIX => {
@@ -2088,44 +2199,84 @@ impl ChannelOpenRecordStore for Store {
     }
 }
 
+/// Striped locks keyed by payment hash to serialize `Store::insert_invoice`
+/// duplicate checks against primary + creation-time index writes.
+struct InvoiceIndexLocks([parking_lot::Mutex<()>; 64]);
+
+static INVOICE_INDEX_LOCKS: InvoiceIndexLocks =
+    InvoiceIndexLocks([const { parking_lot::const_mutex(()) }; 64]);
+
+impl InvoiceIndexLocks {
+    fn lock(&self, payment_hash: &Hash256) -> parking_lot::MutexGuard<'_, ()> {
+        let stripe = payment_hash.as_ref()[0] as usize % self.0.len();
+        self.0[stripe].lock()
+    }
+}
+
 impl InvoiceStore for Store {
     fn get_invoice(&self, id: &Hash256) -> Option<CkbInvoice> {
         let key = [&[CKB_INVOICE_PREFIX], id.as_ref()].concat();
         self.get(key).map(|v| deserialize_from(&v, "CkbInvoice"))
     }
 
-    fn get_invoices_with_limit(
+    fn get_invoices_by_created_at(
         &self,
         limit: usize,
-        after: Option<Hash256>,
-    ) -> Result<Vec<(CkbInvoice, CkbInvoiceStatus)>, InvoiceError> {
-        let prefix = [CKB_INVOICE_PREFIX];
-        let iter = match after {
-            Some(hash) => self.prefix_iterator_from(prefix, [&prefix[..], hash.as_ref()].concat()),
-            None => self.prefix_iterator(prefix),
-        };
-        let invoices: Vec<CkbInvoice> = iter
-            .take(limit)
-            .map(|(_, value)| deserialize_from(&value, "CkbInvoice"))
-            .collect();
-        let keys: Vec<_> = invoices
-            .iter()
-            .map(|invoice| {
-                [
-                    &[CKB_INVOICE_STATUS_PREFIX],
-                    invoice.payment_hash().as_ref(),
-                ]
-                .concat()
-            })
-            .collect();
-        invoices
-            .into_iter()
-            .zip(self.multi_get(&keys))
-            .map(|(invoice, status)| {
-                let status = status.ok_or(InvoiceError::InvoiceNotFound)?;
-                Ok((invoice, deserialize_from(&status, "CkbInvoiceStatus")))
-            })
-            .collect()
+        created_at_start: Option<u128>,
+        created_at_end: Option<u128>,
+        after: Option<(u128, Hash256)>,
+        descending: bool,
+    ) -> Result<
+        (
+            Vec<((u128, Hash256), CkbInvoice, CkbInvoiceStatus)>,
+            Option<(u128, Hash256)>,
+            bool,
+        ),
+        InvoiceError,
+    > {
+        if limit == 0 {
+            return Ok((Vec::new(), None, false));
+        }
+        let lower_key =
+            invoice_created_at_index_key(created_at_start.unwrap_or(0), &Hash256::from([0x00; 32]));
+        let upper_key = invoice_created_at_index_key(
+            created_at_end.unwrap_or(u128::MAX),
+            &Hash256::from([0xFF; 32]),
+        );
+        let after_key = after.map(|(ts, hash)| invoice_created_at_index_key(ts, &hash));
+        let index_keys =
+            self.collect_time_index_keys(lower_key, upper_key, after_key, descending, limit);
+        let exhausted = index_keys.len() < limit;
+        if index_keys.is_empty() {
+            return Ok((Vec::new(), None, true));
+        }
+
+        let mut parsed_keys = Vec::with_capacity(index_keys.len());
+        let mut fetch_keys = Vec::with_capacity(index_keys.len() * 2);
+        for key in &index_keys {
+            let (created_at, payment_hash) = parse_invoice_created_at_index_key(key)
+                .expect("valid invoice created_at index key");
+            parsed_keys.push((created_at, payment_hash));
+            fetch_keys.push([&[CKB_INVOICE_PREFIX][..], payment_hash.as_ref()].concat());
+            fetch_keys.push([&[CKB_INVOICE_STATUS_PREFIX][..], payment_hash.as_ref()].concat());
+        }
+        let last_scanned = parsed_keys.last().copied();
+        let values = self.multi_get(&fetch_keys);
+        let mut results = Vec::with_capacity(index_keys.len());
+        for (cursor, pair) in parsed_keys.into_iter().zip(values.chunks_exact(2)) {
+            let invoice_bytes = pair[0].as_ref().ok_or(InvoiceError::InvoiceNotFound)?;
+            let status_bytes = pair[1].as_ref().ok_or(InvoiceError::InvoiceNotFound)?;
+            let invoice: CkbInvoice = deserialize_from(invoice_bytes, "CkbInvoice");
+            if invoice.data.timestamp != cursor.0 {
+                continue;
+            }
+            results.push((
+                cursor,
+                invoice,
+                deserialize_from(status_bytes, "CkbInvoiceStatus"),
+            ));
+        }
+        Ok((results, last_scanned, exhausted))
     }
 
     fn insert_invoice(
@@ -2134,24 +2285,29 @@ impl InvoiceStore for Store {
         preimage: Option<Hash256>,
     ) -> Result<(), InvoiceError> {
         let payment_hash = *invoice.payment_hash();
-        if self.get_invoice(&payment_hash).is_some() {
-            return Err(InvoiceError::DuplicatedInvoice(payment_hash.to_string()));
-        }
+        let created_at = invoice.data.timestamp;
+        {
+            let _guard = INVOICE_INDEX_LOCKS.lock(&payment_hash);
+            if self.get_invoice(&payment_hash).is_some() {
+                return Err(InvoiceError::DuplicatedInvoice(payment_hash.to_string()));
+            }
 
-        let mut batch = self.batch();
-        let kv = KeyValue::CkbInvoice(payment_hash, invoice);
-        batch.put(kv.key(), kv.value());
-        let kv = KeyValue::CkbInvoiceStatus(payment_hash, CkbInvoiceStatus::Open);
-        batch.put(kv.key(), kv.value());
-        if let Some(preimage) = preimage {
-            let kv = KeyValue::Preimage(payment_hash, preimage);
+            let mut batch = self.batch();
+            let kv = KeyValue::CkbInvoice(payment_hash, invoice);
             batch.put(kv.key(), kv.value());
-            batch.put(
-                [&[INVOICE_PREIMAGE_PREFIX], payment_hash.as_ref()].concat(),
-                serialize_to_vec(&(), "invoice preimage marker"),
-            );
+            let kv = KeyValue::CkbInvoiceStatus(payment_hash, CkbInvoiceStatus::Open);
+            batch.put(kv.key(), kv.value());
+            batch.put(invoice_created_at_index_key(created_at, &payment_hash), []);
+            if let Some(preimage) = preimage {
+                let kv = KeyValue::Preimage(payment_hash, preimage);
+                batch.put(kv.key(), kv.value());
+                batch.put(
+                    [&[INVOICE_PREIMAGE_PREFIX], payment_hash.as_ref()].concat(),
+                    serialize_to_vec(&(), "invoice preimage marker"),
+                );
+            }
+            batch.commit();
         }
-        batch.commit();
         self.notify(StoreChange::PutCkbInvoiceStatus {
             payment_hash,
             invoice_status: CkbInvoiceStatus::Open,
@@ -2381,36 +2537,103 @@ impl NetworkGraphStateStore for Store {
             .collect()
     }
 
-    fn get_payment_sessions_with_limit(
+    fn scan_payment_sessions_by_created_at(
         &self,
-        limit: usize,
-        after: Option<Hash256>,
-        status: Option<PaymentStatus>,
-    ) -> Vec<PaymentSession> {
-        let prefix = [PAYMENT_SESSION_PREFIX];
-        let start_key = after.map(|h| [&[PAYMENT_SESSION_PREFIX], h.as_ref()].concat());
-        let iter = match start_key {
-            Some(key) => self.prefix_iterator_from(prefix, key),
-            None => self.prefix_iterator(prefix),
-        };
+        scan_limit: usize,
+        match_limit: usize,
+        created_at_start: Option<u64>,
+        created_at_end: Option<u64>,
+        after: Option<(u64, Hash256)>,
+        descending: bool,
+        statuses: Option<&HashSet<PaymentStatus>>,
+    ) -> (Vec<PaymentSession>, Option<(u64, Hash256)>, bool) {
+        if scan_limit == 0 || match_limit == 0 {
+            return (Vec::new(), None, true);
+        }
+        let lower_key = payment_session_created_at_index_key(
+            created_at_start.unwrap_or(0),
+            &Hash256::from([0x00; 32]),
+        );
+        let upper_key = payment_session_created_at_index_key(
+            created_at_end.unwrap_or(u64::MAX),
+            &Hash256::from([0xFF; 32]),
+        );
+        let after_key = after.map(|(ts, hash)| payment_session_created_at_index_key(ts, &hash));
+        let index_keys =
+            self.collect_time_index_keys(lower_key, upper_key, after_key, descending, scan_limit);
+        let batch_exhausted = index_keys.len() < scan_limit;
+        if index_keys.is_empty() {
+            return (Vec::new(), None, true);
+        }
 
-        iter.filter_map(|(_key, value)| {
-            let session: PaymentSession = deserialize_from(&value, "PaymentSession");
-            if session.request.upstream_tlc_key.is_some() {
-                return None;
+        let parsed: Vec<(u64, Hash256)> = index_keys
+            .iter()
+            .map(|key| {
+                parse_payment_session_created_at_index_key(key)
+                    .expect("valid payment session created_at index key")
+            })
+            .collect();
+        let session_keys: Vec<Vec<u8>> = parsed
+            .iter()
+            .map(|(_, hash)| [&[PAYMENT_SESSION_PREFIX][..], hash.as_ref()].concat())
+            .collect();
+        let raw_sessions = self.multi_get(&session_keys);
+
+        let mut matched = Vec::with_capacity(match_limit.min(parsed.len()));
+        let mut last_scanned = None;
+        for ((created_at, payment_hash), raw_session) in parsed.into_iter().zip(raw_sessions) {
+            let cursor = (created_at, payment_hash);
+            let Some(bytes) = raw_session else {
+                last_scanned = Some(cursor);
+                continue;
+            };
+            let session: PaymentSession = deserialize_from(&bytes, "PaymentSession");
+            // Skip hosted relay sessions and any stale index entry whose primary
+            // row was concurrently replaced by a retried payment with a newer created_at.
+            if session.request.upstream_tlc_key.is_some() || session.created_at != created_at {
+                last_scanned = Some(cursor);
+                continue;
             }
-            self.filter_payment_session(session, status)
-        })
-        .take(limit)
-        .collect()
+            if let Some(session) = self.filter_payment_session_with_statuses(session, statuses) {
+                if matched.len() == match_limit {
+                    // Another matching session exists after this page; leave `last_scanned`
+                    // strictly before this entry so the next page resumes here.
+                    return (matched, last_scanned, false);
+                }
+                last_scanned = Some(cursor);
+                matched.push(session);
+            } else {
+                last_scanned = Some(cursor);
+            }
+        }
+        (matched, last_scanned, batch_exhausted)
     }
 
     fn insert_payment_session(&self, session: PaymentSession) {
         let payment_hash = session.payment_hash();
+        let created_at = session.created_at;
         let is_public = session.request.upstream_tlc_key.is_none();
-        let mut batch = self.batch();
         let kv = KeyValue::PaymentSession(session.session_key(), session);
-        batch.put(kv.key(), kv.value());
+        let session_key = kv.key();
+        let mut batch = self.batch();
+        if is_public {
+            // A retried payment can replace an earlier failed session for the same
+            // payment_hash with a newer created_at; retire the old index entry atomically.
+            if let Some(existing_bytes) = self.get(&session_key) {
+                let existing: PaymentSession = deserialize_from(&existing_bytes, "PaymentSession");
+                if existing.created_at != created_at {
+                    batch.delete(payment_session_created_at_index_key(
+                        existing.created_at,
+                        &payment_hash,
+                    ));
+                }
+            }
+            batch.put(
+                payment_session_created_at_index_key(created_at, &payment_hash),
+                [],
+            );
+        }
+        batch.put(session_key, kv.value());
         batch.commit();
         if is_public {
             self.publish_payment_result(payment_hash);

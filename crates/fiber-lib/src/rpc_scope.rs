@@ -187,6 +187,38 @@ impl<S: RpcBackendStore> BackendResolver<S> {
         )
     }
 
+    /// Resolve a store-only query target without activating a cold tenant runtime.
+    pub(crate) async fn resolve_store_query(
+        &self,
+        extensions: &jsonrpsee::Extensions,
+        requested_tenant: Option<&str>,
+    ) -> Result<ScopedBackend<S>, ErrorObjectOwned> {
+        Ok(
+            match crate::rpc::tenant::resolve_tenant_query_store(
+                extensions,
+                &self.lsp_actor,
+                requested_tenant,
+            )
+            .await?
+            {
+                Some(store) => ScopedBackend {
+                    actor: None,
+                    store: self.public_store.for_tenant(store),
+                    tenant: None,
+                    runtime_lease: None,
+                    _sealed: (),
+                },
+                None => ScopedBackend {
+                    actor: self.public_actor.clone(),
+                    store: self.public_store.clone(),
+                    tenant: None,
+                    runtime_lease: None,
+                    _sealed: (),
+                },
+            },
+        )
+    }
+
     fn for_tenant(context: HostedTenantRpcContext, public_store: S) -> ScopedBackend<S> {
         ScopedBackend {
             actor: Some(context.fiber_actor),

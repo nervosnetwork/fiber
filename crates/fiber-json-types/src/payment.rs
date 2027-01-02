@@ -1,8 +1,9 @@
 //! Payment types for the Fiber Network JSON-RPC API.
 
+use crate::common::SortOrder;
 use crate::schema_helpers::*;
 use crate::serde_utils::{EntityHex, Hash256, Pubkey, SliceHex, U128Hex, U32Hex, U64Hex};
-use ckb_jsonrpc_types::Script;
+use ckb_jsonrpc_types::{JsonBytes, Script};
 use ckb_types::packed::OutPoint;
 use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,7 @@ use std::collections::HashMap;
 /// The transfer path for payment status is `Created -> Inflight -> Success | Failed`.
 ///
 /// **MPP Behavior**: A single session may involve multiple attempts (HTLCs) to fulfill the total amount.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum PaymentStatus {
     /// Initial status. A payment session is created, but no HTLC has been dispatched.
     Created,
@@ -99,27 +100,44 @@ pub struct GetPaymentCommandResult {
     pub routers: Vec<SessionRoute>,
 }
 
-/// Parameters for listing payments.
+/// Parameters for listing payments ordered by creation time.
 #[serde_as]
 #[derive(Serialize, Deserialize, Debug, Default, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ListPaymentsParams {
-    /// Filter payments by status. If not set, all payments are returned.
-    pub status: Option<PaymentStatus>,
-    /// The maximum number of payments to return. Default is 15.
+    /// Match any of these statuses. Omit to include all statuses. Must not be empty.
+    pub statuses: Option<Vec<PaymentStatus>>,
+    /// Inclusive lower bound on payment creation time, in Unix milliseconds.
+    #[serde_as(as = "Option<U128Hex>")]
+    #[schemars(schema_with = "schema_as_uint_hex_optional")]
+    pub created_at_start: Option<u128>,
+    /// Inclusive upper bound on payment creation time, in Unix milliseconds.
+    #[serde_as(as = "Option<U128Hex>")]
+    #[schemars(schema_with = "schema_as_uint_hex_optional")]
+    pub created_at_end: Option<u128>,
+    /// Sort order by creation time (`desc` newest first, `asc` oldest first). Defaults to `desc`.
+    pub order: Option<SortOrder>,
+    /// Maximum number of matches to return. Defaults to 15, capped at 500. Must be positive.
     #[serde_as(as = "Option<U64Hex>")]
     #[schemars(schema_with = "schema_as_uint_hex_optional")]
     pub limit: Option<u64>,
-    /// The payment hash to start returning payments after (exclusive cursor for pagination).
-    pub after: Option<Hash256>,
+    /// Opaque pagination cursor from the previous page's `last_cursor`. Must match `order`.
+    pub after: Option<JsonBytes>,
+    /// Hosted tenant to query. Tenant tokens can only select themselves. With
+    /// authentication enabled, operators need both `read("lsp")` and `read("payments")`
+    /// to select a tenant. Omit to query the caller's own payments.
+    pub tenant_id: Option<String>,
 }
 
-/// Result of listing payments.
+/// One page of payments from the selected node or hosted tenant.
 #[derive(Serialize, Deserialize, Debug, Clone, JsonSchema)]
 pub struct ListPaymentsResult {
-    /// The list of payments.
+    /// Matching payments, in the same format as [get_payment](#payment-get_payment).
     pub payments: Vec<GetPaymentCommandResult>,
-    /// The last cursor for pagination. Use this as `after` in the next request to get more results.
-    pub last_cursor: Option<Hash256>,
+    /// Opaque cursor for the last payment examined, or null when the scan is complete.
+    /// Continue with the same filters and `order` while this is non-null, even if
+    /// filtering produced an empty page.
+    pub last_cursor: Option<JsonBytes>,
 }
 
 /// The custom records to be included in the payment.

@@ -9,7 +9,9 @@ use crate::fiber::{FiberActorCommand, FiberActorMessage, FiberActorRef, NetworkA
 use crate::invoice::{
     CkbInvoice as InternalCkbInvoice, CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore,
 };
-use crate::rpc::utils::{rpc_error, RpcResultExt};
+use crate::rpc::utils::{
+    decode_invoice_list_cursor, encode_invoice_list_cursor, rpc_error, RpcResultExt,
+};
 use crate::{gen_rand_sha256_hash, handle_actor_call, log_and_error, FiberConfig};
 use fiber_types::{FeatureVector, Privkey};
 
@@ -31,7 +33,7 @@ mod tests;
 pub use fiber_json_types::{
     Attribute, CkbInvoice, GetInvoiceParams, GetInvoiceResult, InvoiceData, InvoiceParams,
     InvoiceResult, ListInvoicesParams, ListInvoicesResult, NewInvoiceParams, ParseInvoiceParams,
-    ParseInvoiceResult, SettleInvoiceParams, SettleInvoiceResult,
+    ParseInvoiceResult, SettleInvoiceParams, SettleInvoiceResult, SortOrder,
 };
 
 /// RPC module for invoice management.
@@ -61,11 +63,12 @@ trait InvoiceRpc {
 
     /// Lists locally issued invoices, including hold invoices without a live TLC.
     /// To recover pending invoices, use `{"statuses":["Open","Received"],"limit":"0x32"}`.
-    /// Results are ordered by payment hash, not creation time. Each call examines
-    /// at most 1,000 invoices. Keep the same filters and pass `last_cursor` as
-    /// `after` until the cursor is null, even when a page has no matches. The
-    /// cursor is not a creation watermark: start a fresh scan to find new invoices.
-    /// Reduce `limit` if large invoices exceed the RPC response size limit.
+    /// Results are ordered by creation time (`desc` newest first by default, or `asc` oldest
+    /// first), breaking timestamp ties by payment hash. Time-range bounds (`created_at_start`
+    /// and `created_at_end`) seek directly in the creation-time index. Each call examines at
+    /// most 1,000 invoices. Keep the same filters and `order` and pass `last_cursor` as `after`
+    /// until the cursor is null, even when a page has no matches. Reduce `limit` if large
+    /// invoices exceed the RPC response size limit.
     #[method(name = "list_invoices", with_extensions)]
     async fn list_invoices(
         &self,
@@ -220,7 +223,8 @@ impl<S: crate::rpc_scope::RpcBackendStore> InvoiceRpcServerImpl<S> {
         Ok(self.for_scope(&self.backend.resolve(extensions).await?))
     }
 
-    /// Resolve a query target that may name a tenant explicitly.
+    /// Resolve a store-only query target that may name a tenant explicitly
+    /// without activating cold tenant runtimes.
     #[cfg(not(target_arch = "wasm32"))]
     async fn backend_for_query(
         &self,
@@ -230,7 +234,7 @@ impl<S: crate::rpc_scope::RpcBackendStore> InvoiceRpcServerImpl<S> {
         Ok(self.for_scope(
             &self
                 .backend
-                .resolve_query(extensions, requested_tenant)
+                .resolve_store_query(extensions, requested_tenant)
                 .await?,
         ))
     }
@@ -352,9 +356,15 @@ where
         extensions: &Extensions,
         params: ListInvoicesParams,
     ) -> Result<ListInvoicesResult, ErrorObjectOwned> {
-        self.backend_for_query(extensions, params.tenant_id.as_deref())
-            .await?
-            .list_invoices(params)
+        validate_list_invoices_params(&params)?;
+        let backend = self
+            .backend_for_query(extensions, params.tenant_id.as_deref())
+            .await?;
+        let params = ListInvoicesParams {
+            tenant_id: None,
+            ..params
+        };
+        backend.list_invoices(params)
     }
 
     /// Cancels an `Open` or `Expired` invoice. A `Received` invoice can also be cancelled
@@ -608,72 +618,78 @@ where
         Ok(invoice_result(invoice, status))
     }
 
-    /// Scan a bounded range of the existing payment-hash index, without reading preimages.
+    /// Scan a bounded range of the creation-time index, without reading preimages.
     pub fn list_invoices(
         &self,
         params: ListInvoicesParams,
     ) -> Result<ListInvoicesResult, ErrorObjectOwned> {
         const BATCH_SIZE: usize = 100;
         const MAX_SCAN: usize = 1_000;
-        let limit = params.limit.unwrap_or(15).min(500) as usize;
-        if limit == 0 {
-            return Err(rpc_error("limit must be positive"));
+        if params.tenant_id.is_some() {
+            return Err(rpc_error(
+                "tenant_id is only supported by the native list_invoices RPC",
+            ));
         }
-        let start = params.created_at_start.unwrap_or_default();
-        let end = params.created_at_end.unwrap_or(u128::MAX);
-        if start > end {
-            return Err(rpc_error("created_at_start must not exceed created_at_end"));
-        }
-        let statuses = params
-            .statuses
-            .map(|values| values.into_iter().collect::<HashSet<_>>());
-        if statuses.as_ref().is_some_and(HashSet::is_empty) {
-            return Err(rpc_error("statuses must not be empty"));
-        }
+        let (limit, statuses, order, mut after) = validate_list_invoices_params(&params)?;
+        let descending = order == SortOrder::Desc;
 
-        let filtered = statuses.is_some()
-            || params.created_at_start.is_some()
-            || params.created_at_end.is_some();
-        let mut after = params.after.map(Into::into);
+        let filtered = statuses.is_some();
         let mut invoices = Vec::with_capacity(limit);
         'scan: for _ in 0..MAX_SCAN / BATCH_SIZE {
+            let remaining = limit - invoices.len();
+            // When unfiltered, fetch one extra entry on the final batch so an
+            // exact-limit page can detect EOF and return `last_cursor: None`.
             let batch_size = if filtered {
                 BATCH_SIZE
+            } else if remaining <= BATCH_SIZE {
+                remaining + 1
             } else {
-                BATCH_SIZE.min(limit - invoices.len())
+                BATCH_SIZE
             };
-            let batch = self
+            let (batch, last_scanned, exhausted) = self
                 .store
-                .get_invoices_with_limit(batch_size, after)
+                .get_invoices_by_created_at(
+                    batch_size,
+                    params.created_at_start,
+                    params.created_at_end,
+                    after,
+                    descending,
+                )
                 .rpc_err()?;
-            let exhausted = batch.len() < batch_size;
-            for (invoice, stored_status) in batch {
-                // Sparse filters can exhaust the scan budget without a match. Advance
-                // past rejected rows too, so the next request always makes progress.
-                after = Some(*invoice.payment_hash());
-                if !(start..=end).contains(&invoice.data.timestamp) {
-                    continue;
-                }
+            for (cursor, invoice, stored_status) in batch {
                 let status = effective_invoice_status(&invoice, stored_status);
                 if statuses
                     .as_ref()
                     .is_some_and(|allowed| !allowed.contains(&status))
                 {
+                    // Sparse filters can exhaust the scan budget without a match. Advance
+                    // past rejected rows too, so the next request always makes progress.
+                    after = Some(cursor);
                     continue;
                 }
-                invoices.push(invoice_result(invoice, status));
                 if invoices.len() == limit {
+                    // Another matching entry exists after this page; leave `after`
+                    // strictly before this entry so the next page resumes here.
                     break 'scan;
                 }
+                after = Some(cursor);
+                invoices.push(invoice_result(invoice, status));
             }
             if exhausted {
                 after = None;
                 break;
             }
+            if let Some(cursor) = last_scanned {
+                after = Some(cursor);
+            }
+            if invoices.len() == limit {
+                break;
+            }
         }
         Ok(ListInvoicesResult {
             invoices,
-            last_cursor: after.map(Into::into),
+            last_cursor: after
+                .map(|(created_at, hash)| encode_invoice_list_cursor(order, created_at, hash)),
         })
     }
 
@@ -725,4 +741,41 @@ where
 
         handle_actor_call!(fiber_actor, message, params).map(|_| SettleInvoiceResult {})
     }
+}
+
+#[allow(clippy::type_complexity)]
+fn validate_list_invoices_params(
+    params: &ListInvoicesParams,
+) -> Result<
+    (
+        usize,
+        Option<HashSet<fiber_json_types::CkbInvoiceStatus>>,
+        SortOrder,
+        Option<(u128, fiber_types::Hash256)>,
+    ),
+    ErrorObjectOwned,
+> {
+    let limit = params.limit.unwrap_or(15).min(500) as usize;
+    if limit == 0 {
+        return Err(rpc_error("limit must be positive"));
+    }
+    if let (Some(start), Some(end)) = (params.created_at_start, params.created_at_end) {
+        if start > end {
+            return Err(rpc_error("created_at_start must not exceed created_at_end"));
+        }
+    }
+    let statuses = params
+        .statuses
+        .as_ref()
+        .map(|values| values.iter().copied().collect::<HashSet<_>>());
+    if statuses.as_ref().is_some_and(HashSet::is_empty) {
+        return Err(rpc_error("statuses must not be empty"));
+    }
+    let order = params.order.unwrap_or_default();
+    let after = params
+        .after
+        .as_ref()
+        .map(|cursor| decode_invoice_list_cursor(cursor, order))
+        .transpose()?;
+    Ok((limit, statuses, order, after))
 }

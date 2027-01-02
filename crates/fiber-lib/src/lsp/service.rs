@@ -128,6 +128,8 @@ pub enum LspServiceMessage {
         TenantId,
         RpcReplyPort<Result<HostedTenantRpcContext, String>>,
     ),
+    /// Returns a registered tenant's namespaced store without activating its runtime.
+    GetTenantStore(TenantId, RpcReplyPort<Result<Store, String>>),
     /// Reads a tenant's channel signing status directly from store without activating runtime.
     GetTenantSigningStatus {
         tenant_id: TenantId,
@@ -1104,6 +1106,21 @@ impl Actor for LspService {
                     Ok(None) => Err(format!("tenant {tenant_id} is not registered")),
                     Err(error) => Err(error),
                 };
+                let _ = reply.send(result);
+            }
+            LspServiceMessage::GetTenantStore(tenant_id, reply) => {
+                let result = (|| {
+                    if state.registry.get(&tenant_id)?.is_none() {
+                        return Err(format!("tenant {tenant_id} is not registered"));
+                    }
+                    let store = state
+                        .store
+                        .namespaced(NodeNamespace::hosted_tenant(tenant_id.as_str()));
+                    if !state.supervisor.is_active(&tenant_id) && !store.is_current_schema() {
+                        store.ensure_current_schema()?;
+                    }
+                    Ok(store)
+                })();
                 let _ = reply.send(result);
             }
             LspServiceMessage::GetTenantSigningStatus {

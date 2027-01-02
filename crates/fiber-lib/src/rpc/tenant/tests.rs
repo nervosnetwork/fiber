@@ -294,10 +294,11 @@ fn tenant_tokens_are_limited_to_the_declared_scopes() {
 #[test]
 fn tenant_token_cannot_call_public_rpc_without_lsp() {
     let root = KeyPair::new();
-    let tenant = biscuit!(r#"tenant("u1"); write("payments"); read("invoices");"#)
-        .build(&root)
-        .unwrap();
-    let operator = biscuit!(r#"write("payments"); read("invoices");"#)
+    let tenant =
+        biscuit!(r#"tenant("u1"); write("payments"); read("payments"); read("invoices");"#)
+            .build(&root)
+            .unwrap();
+    let operator = biscuit!(r#"write("payments"); read("payments"); read("invoices");"#)
         .build(&root)
         .unwrap();
     let auth = BiscuitAuth::from_pubkey(root.public().to_string()).unwrap();
@@ -307,7 +308,12 @@ fn tenant_token_cannot_call_public_rpc_without_lsp() {
     let tenant_token = tenant.to_base64().unwrap();
     let operator_token = operator.to_base64().unwrap();
 
-    for method in ["send_payment", "get_invoice", "list_invoices"] {
+    for method in [
+        "send_payment",
+        "get_invoice",
+        "list_invoices",
+        "list_payments",
+    ] {
         let err = auth
             .check_permission(method, &tenant_token)
             .err()

@@ -36,6 +36,7 @@ pub mod convert;
 #[cfg(feature = "cch")]
 pub mod cch;
 pub mod channel;
+pub mod common;
 pub mod context;
 pub mod dev;
 pub mod graph;
@@ -52,6 +53,7 @@ pub mod watchtower;
 #[cfg(feature = "cch")]
 pub use cch::*;
 pub use channel::*;
+pub use common::*;
 pub use context::*;
 pub use dev::*;
 pub use graph::*;

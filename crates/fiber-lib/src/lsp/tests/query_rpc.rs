@@ -190,6 +190,42 @@ async fn query_rpcs_resolve_tenant_scope_and_operator_lsp_permission() {
         assert!(err.to_string().contains(expected), "{err}");
     }
 
+    // `list_payments` enforces the exact same namespace scoping and tenant_id authorization.
+    let list_payments = async |client: &HttpClient, tenant_id: Option<&str>| {
+        client
+            .request::<fiber_json_types::ListPaymentsResult, _>(
+                "list_payments",
+                rpc_params![fiber_json_types::ListPaymentsParams {
+                    tenant_id: tenant_id.map(str::to_owned),
+                    ..Default::default()
+                }],
+            )
+            .await
+    };
+    for (client, target, expected) in [
+        (&tenant_a.client, None, tenant_a_payment_hash),
+        (&tenant_a.client, a, tenant_a_payment_hash),
+        (&tenant_b.client, None, tenant_b_payment_hash),
+        (&query_client, None, public_payment_hash),
+        (&lsp_query_client, b, tenant_b_payment_hash),
+    ] {
+        let page = list_payments(client, target).await.unwrap();
+        assert_eq!(page.payments.len(), 1);
+        assert_eq!(page.payments[0].payment_hash, expected.into());
+        assert_eq!(page.last_cursor, None);
+    }
+    for (client, target, expected) in [
+        (&tenant_a.client, b, "another tenant"),
+        (&query_client, a, "explicit tenant_id requires"),
+        (&lsp.client, a, "Unauthorized"), // read("lsp") without read("payments")
+        (&lsp_query_client, Some("missing"), "not registered"),
+    ] {
+        let err = list_payments(client, target)
+            .await
+            .expect_err("must deny payment listing");
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+
     // Tenant tokens default to their own namespace and may repeat their own id.
     for tenant_id in [None, Some(tenant_a.tenant_id.as_str())] {
         let invoice: GetInvoiceResult = tenant_a
@@ -410,5 +446,407 @@ async fn query_rpcs_resolve_tenant_scope_and_operator_lsp_permission() {
 
     local_handle.stop().expect("stop local RPC server");
     local_handle.stopped().await;
+    network.stop().await;
+}
+
+#[tokio::test]
+async fn cold_tenant_store_queries_do_not_activate_or_evict_tenants() {
+    use crate::rpc::lsp::{
+        ListLspTenantsResult, LspServiceStatus, LspTenantParams, LspTenantRuntimeStatus,
+        LspTenantStatus,
+    };
+    use fiber_json_types::{ListPaymentsParams, ListPaymentsResult};
+
+    init_tracing();
+
+    let network = create_lsp_test_network_inner(
+        &[],
+        2,
+        &[
+            ((0, "u1"), (HUGE_CKB_AMOUNT, HUGE_CKB_AMOUNT)),
+            ((0, "u2"), (HUGE_CKB_AMOUNT, HUGE_CKB_AMOUNT)),
+        ],
+        false,
+    )
+    .await;
+    let lsp = network.lsp(0);
+    let tenant_a = network.tenant(0, "u1");
+    let tenant_b = network.tenant(0, "u2");
+
+    let tenant_b_invoice_hash = Hash256::from([0xD1; 32]);
+    let tenant_b_payment_hash = Hash256::from([0xD2; 32]);
+    tenant_b
+        .node
+        .store
+        .insert_invoice(invoice(tenant_b_invoice_hash), None)
+        .expect("insert tenant B invoice");
+    tenant_b
+        .node
+        .store
+        .insert_payment_session(payment_session(tenant_b_payment_hash, tenant_b.node.pubkey));
+
+    // Evict tenant B so it is cold while tenant A remains active.
+    let evicted: LspTenantStatus = lsp
+        .client
+        .request(
+            "lsp_evict_tenant",
+            rpc_params![LspTenantParams {
+                tenant_id: tenant_b.tenant_id.as_str().to_string(),
+            }],
+        )
+        .await
+        .expect("evict tenant B to cold");
+    assert!(matches!(
+        evicted.runtime_status,
+        LspTenantRuntimeStatus::Cold
+    ));
+
+    let status_before: LspServiceStatus = lsp
+        .client
+        .request("lsp_get_status", rpc_params![])
+        .await
+        .expect("status before queries");
+    assert_eq!(status_before.active_tenants, 1);
+
+    let private_key =
+        PrivateKey::from_str(&lsp.biscuit_private_key).expect("parse test Biscuit key");
+    let biscuit_root = KeyPair::from(&private_key);
+    let readonly_lsp_token = biscuit!(r#"read("invoices"); read("payments"); read("lsp");"#)
+        .build(&biscuit_root)
+        .expect("build read-only lsp query token")
+        .to_base64()
+        .expect("encode read-only lsp query token");
+    let readonly_client = authenticated_client(lsp.rpc_addr, &readonly_lsp_token);
+
+    // Invalid params (limit = 0) are rejected before touching tenant state.
+    let err = readonly_client
+        .request::<ListInvoicesResult, _>(
+            "list_invoices",
+            rpc_params![ListInvoicesParams {
+                tenant_id: Some(tenant_b.tenant_id.as_str().to_string()),
+                limit: Some(0),
+                ..Default::default()
+            }],
+        )
+        .await
+        .err()
+        .expect("limit=0 must fail for list_invoices");
+    assert!(err.to_string().contains("limit must be positive"), "{err}");
+
+    let err = readonly_client
+        .request::<ListPaymentsResult, _>(
+            "list_payments",
+            rpc_params![ListPaymentsParams {
+                tenant_id: Some(tenant_b.tenant_id.as_str().to_string()),
+                limit: Some(0),
+                ..Default::default()
+            }],
+        )
+        .await
+        .expect_err("limit=0 must fail for list_payments");
+    assert!(err.to_string().contains("limit must be positive"), "{err}");
+
+    // Valid store-only queries against cold tenant B succeed without activating tenant B.
+    let inv_page: ListInvoicesResult = readonly_client
+        .request(
+            "list_invoices",
+            rpc_params![ListInvoicesParams {
+                tenant_id: Some(tenant_b.tenant_id.as_str().to_string()),
+                ..Default::default()
+            }],
+        )
+        .await
+        .expect("list_invoices on cold tenant B");
+    assert_eq!(inv_page.invoices.len(), 1);
+    assert_eq!(
+        inv_page.invoices[0].invoice.data.payment_hash,
+        tenant_b_invoice_hash.into()
+    );
+
+    let pay_page: ListPaymentsResult = readonly_client
+        .request(
+            "list_payments",
+            rpc_params![ListPaymentsParams {
+                tenant_id: Some(tenant_b.tenant_id.as_str().to_string()),
+                ..Default::default()
+            }],
+        )
+        .await
+        .expect("list_payments on cold tenant B");
+    assert_eq!(pay_page.payments.len(), 1);
+    assert_eq!(
+        pay_page.payments[0].payment_hash,
+        tenant_b_payment_hash.into()
+    );
+
+    let inv: GetInvoiceResult = readonly_client
+        .request(
+            "get_invoice",
+            rpc_params![invoice_params(
+                tenant_b_invoice_hash,
+                Some(tenant_b.tenant_id.as_str())
+            )],
+        )
+        .await
+        .expect("get_invoice on cold tenant B");
+    assert_eq!(inv.invoice.data.payment_hash, tenant_b_invoice_hash.into());
+
+    // Tenant B must still be cold and tenant A must still be active.
+    let status_after: LspServiceStatus = lsp
+        .client
+        .request("lsp_get_status", rpc_params![])
+        .await
+        .expect("status after queries");
+    assert_eq!(status_after.active_tenants, 1);
+
+    let listed: ListLspTenantsResult = lsp
+        .client
+        .request("lsp_list_tenants", rpc_params![])
+        .await
+        .expect("list tenants");
+    let status_a = listed
+        .tenants
+        .iter()
+        .find(|t| t.tenant_id == tenant_a.tenant_id.as_str())
+        .expect("tenant A listed");
+    let status_b = listed
+        .tenants
+        .iter()
+        .find(|t| t.tenant_id == tenant_b.tenant_id.as_str())
+        .expect("tenant B listed");
+    assert!(matches!(
+        status_a.runtime_status,
+        LspTenantRuntimeStatus::Active
+    ));
+    assert!(matches!(
+        status_b.runtime_status,
+        LspTenantRuntimeStatus::Cold
+    ));
+
+    network.stop().await;
+}
+
+#[tokio::test]
+async fn active_tenant_store_queries_skip_migration_scan_during_concurrent_channel_writes() {
+    use crate::fiber::channel::{ChannelActorState, ChannelActorStateStore};
+    use crate::store::sample::StoreSample;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    init_tracing();
+
+    let network = create_lsp_test_network_inner(
+        &[],
+        2,
+        &[((0, "u1"), (HUGE_CKB_AMOUNT, HUGE_CKB_AMOUNT))],
+        false,
+    )
+    .await;
+    let lsp = network.lsp(0);
+    let tenant_a = network.tenant(0, "u1");
+    let inv_hash = Hash256::from([0xE1; 32]);
+    tenant_a
+        .node
+        .store
+        .insert_invoice(invoice(inv_hash), None)
+        .expect("insert tenant A invoice");
+
+    let template = ChannelActorState::samples(1)
+        .into_iter()
+        .next()
+        .expect("valid sample channel state");
+
+    // Seed several synthetic channels and churn their IDs concurrently via
+    // `move_channel_actor_state` while `GetTenantStore` / `list_invoices` run.
+    let writer_store = tenant_a.node.store.clone();
+    let mut churn_states: Vec<_> = (0..12)
+        .map(|_| {
+            let mut state = template.clone();
+            state.core.id = crate::gen_rand_sha256_hash();
+            writer_store.move_channel_actor_state(&state.id.clone(), state.clone());
+            state
+        })
+        .collect();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_writer = Arc::clone(&stop);
+    let writer = std::thread::spawn(move || {
+        let mut idx = 0usize;
+        while !stop_writer.load(Ordering::Relaxed) {
+            let slot = idx % churn_states.len();
+            let old_id = churn_states[slot].id;
+            churn_states[slot].core.id = crate::gen_rand_sha256_hash();
+            writer_store.move_channel_actor_state(&old_id, churn_states[slot].clone());
+            idx += 1;
+        }
+    });
+
+    for _ in 0..80 {
+        let store = ractor::call!(
+            lsp.actor,
+            crate::lsp::LspServiceMessage::GetTenantStore,
+            tenant_a.tenant_id.clone()
+        )
+        .expect("LspService alive")
+        .expect("active tenant GetTenantStore must not race with channel writes");
+        assert!(store.get_invoice(&inv_hash).is_some());
+    }
+
+    for _ in 0..20 {
+        let page: ListInvoicesResult = tenant_a
+            .client
+            .request("list_invoices", rpc_params![ListInvoicesParams::default()])
+            .await
+            .expect("list_invoices on active tenant must succeed under concurrent channel churn");
+        assert_eq!(page.invoices.len(), 1);
+        assert_eq!(page.invoices[0].invoice.data.payment_hash, inv_hash.into());
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    writer.join().expect("channel writer thread exits cleanly");
+    network.stop().await;
+}
+
+#[tokio::test]
+async fn cold_pre_migration_tenant_queries_backfill_indexes_without_activating() {
+    use crate::rpc::lsp::{
+        ListLspTenantsResult, LspServiceStatus, LspTenantParams, LspTenantRuntimeStatus,
+        LspTenantStatus,
+    };
+    use fiber_json_types::{ListPaymentsParams, ListPaymentsResult};
+    use fiber_store::{
+        migration::{LATEST_DB_VERSION, MIGRATION_VERSION_KEY},
+        StorageBackend,
+    };
+    use fiber_types::schema::{
+        INVOICE_CREATED_AT_INDEX_PREFIX, PAYMENT_SESSION_CREATED_AT_INDEX_PREFIX,
+    };
+
+    init_tracing();
+
+    let network = create_lsp_test_network_inner(
+        &[],
+        2,
+        &[
+            ((0, "u1"), (HUGE_CKB_AMOUNT, HUGE_CKB_AMOUNT)),
+            ((0, "u2"), (HUGE_CKB_AMOUNT, HUGE_CKB_AMOUNT)),
+        ],
+        false,
+    )
+    .await;
+    let lsp = network.lsp(0);
+    let tenant_b = network.tenant(0, "u2");
+
+    let inv_hash = Hash256::from([0xE2; 32]);
+    let pay_hash = Hash256::from([0xE3; 32]);
+    tenant_b
+        .node
+        .store
+        .insert_invoice(invoice(inv_hash), None)
+        .expect("insert tenant B invoice");
+    tenant_b
+        .node
+        .store
+        .insert_payment_session(payment_session(pay_hash, tenant_b.node.pubkey));
+
+    // Evict tenant B so it is cold, then rewind its namespace to a pre-index schema version.
+    let evicted: LspTenantStatus = lsp
+        .client
+        .request(
+            "lsp_evict_tenant",
+            rpc_params![LspTenantParams {
+                tenant_id: tenant_b.tenant_id.as_str().to_string(),
+            }],
+        )
+        .await
+        .expect("evict tenant B");
+    assert!(matches!(
+        evicted.runtime_status,
+        LspTenantRuntimeStatus::Cold
+    ));
+
+    for prefix in [
+        INVOICE_CREATED_AT_INDEX_PREFIX,
+        PAYMENT_SESSION_CREATED_AT_INDEX_PREFIX,
+    ] {
+        for (key, _) in tenant_b.node.store.prefix_iterator(vec![prefix]) {
+            tenant_b.node.store.delete(key);
+        }
+    }
+    tenant_b
+        .node
+        .store
+        .put(MIGRATION_VERSION_KEY, b"20261202000001");
+    assert!(!tenant_b.node.store.is_current_schema());
+
+    let private_key =
+        PrivateKey::from_str(&lsp.biscuit_private_key).expect("parse test Biscuit key");
+    let biscuit_root = KeyPair::from(&private_key);
+    let readonly_lsp_token = biscuit!(r#"read("invoices"); read("payments"); read("lsp");"#)
+        .build(&biscuit_root)
+        .expect("build read-only lsp query token")
+        .to_base64()
+        .expect("encode read-only lsp query token");
+    let readonly_client = authenticated_client(lsp.rpc_addr, &readonly_lsp_token);
+
+    // Cold read queries must migrate/backfill time indexes and return data without activating.
+    let inv_page: ListInvoicesResult = readonly_client
+        .request(
+            "list_invoices",
+            rpc_params![ListInvoicesParams {
+                tenant_id: Some(tenant_b.tenant_id.as_str().to_string()),
+                ..Default::default()
+            }],
+        )
+        .await
+        .expect("list_invoices backfills cold pre-migration tenant");
+    assert_eq!(inv_page.invoices.len(), 1);
+    assert_eq!(
+        inv_page.invoices[0].invoice.data.payment_hash,
+        inv_hash.into()
+    );
+
+    let pay_page: ListPaymentsResult = readonly_client
+        .request(
+            "list_payments",
+            rpc_params![ListPaymentsParams {
+                tenant_id: Some(tenant_b.tenant_id.as_str().to_string()),
+                ..Default::default()
+            }],
+        )
+        .await
+        .expect("list_payments backfills cold pre-migration tenant");
+    assert_eq!(pay_page.payments.len(), 1);
+    assert_eq!(pay_page.payments[0].payment_hash, pay_hash.into());
+
+    assert_eq!(
+        tenant_b.node.store.get(MIGRATION_VERSION_KEY).as_deref(),
+        Some(LATEST_DB_VERSION.as_bytes())
+    );
+
+    let status_after: LspServiceStatus = lsp
+        .client
+        .request("lsp_get_status", rpc_params![])
+        .await
+        .expect("status after cold backfill");
+    assert_eq!(status_after.active_tenants, 1);
+
+    let listed: ListLspTenantsResult = lsp
+        .client
+        .request("lsp_list_tenants", rpc_params![])
+        .await
+        .expect("list tenants");
+    let status_b = listed
+        .tenants
+        .iter()
+        .find(|t| t.tenant_id == tenant_b.tenant_id.as_str())
+        .expect("tenant B listed");
+    assert!(matches!(
+        status_b.runtime_status,
+        LspTenantRuntimeStatus::Cold
+    ));
+
     network.stop().await;
 }

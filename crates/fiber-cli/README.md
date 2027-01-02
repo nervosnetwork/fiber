@@ -136,7 +136,7 @@ fnn-cli channel shutdown_channel --channel-id 0xabc...
 | `new_invoice` | Generate a new invoice |
 | `parse_invoice` | Parse an encoded invoice string |
 | `get_invoice` | Get an invoice by payment hash |
-| `list_invoices` | List invoices by payment hash, optionally filtering by status and creation time |
+| `list_invoices` | List invoices ordered by creation time (`desc` by default), optionally filtering by status and time range |
 | `cancel_invoice` | Cancel an invoice |
 | `settle_invoice` | Settle an invoice with a preimage |
 
@@ -145,13 +145,13 @@ fnn-cli invoice new_invoice --amount 1000 --currency fibb --description "test pa
 fnn-cli invoice parse_invoice --invoice fibb1...
 fnn-cli invoice get_invoice --payment-hash 0xabc...
 fnn-cli invoice list_invoices --statuses '["Open","Received"]' --limit 50
-fnn-cli invoice list_invoices --created-at-start 1735689600000 --created-at-end 1735775999999
+fnn-cli invoice list_invoices --created-at-start 1735689600000 --created-at-end 1735775999999 --order asc
 ```
 
-Pass creation times as Unix milliseconds. To continue, repeat the filters and pass
-`last_cursor` as `--after` until the cursor is null. An empty page can still have
-a cursor when the scan reaches its limit before finding a match. The cursor follows
-payment hash order, not creation time; start a fresh scan to find new invoices.
+Pass creation times as Unix milliseconds. Results are ordered newest first (`desc`) by
+default, or oldest first with `--order asc`. To continue, repeat the filters and `--order`
+and pass the opaque `last_cursor` as `--after` until the cursor is null. An empty page can
+still have a cursor when the scan reaches its limit before finding a match.
 Tenant tokens list only their own invoices. Operators with both `read("invoices")`
 and `read("lsp")` can select one tenant with `--tenant-id`.
 
@@ -161,14 +161,15 @@ and `read("lsp")` can select one tenant with `--tenant-id`.
 |---|---|
 | `send_payment` | Send a payment |
 | `get_payment` | Get a payment by hash |
-| `list_payments` | List all payments |
+| `list_payments` | List payments ordered by creation time (`desc` by default), optionally filtering by status and time range |
 | `build_router` | Build a payment route |
 | `send_payment_with_router` | Send a payment with a manually built route |
 
 ```bash
 fnn-cli payment send_payment --invoice fibb1...
 fnn-cli payment get_payment --payment-hash 0xabc...
-fnn-cli payment list_payments
+fnn-cli payment list_payments --statuses '["Success","Failed"]' --limit 50
+fnn-cli payment list_payments --created-at-start 1735689600000 --created-at-end 1735775999999 --order asc
 ```
 
 ### graph — Query the network graph
