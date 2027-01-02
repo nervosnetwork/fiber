@@ -46,6 +46,7 @@ pub const ACTION_RETRY_BASE_MILLIS: u64 = 1000; // 1 second initial delay
 pub const ACTION_RETRY_MAX_MILLIS: u64 = 600_000; // 10 minute max delay
 const STARTUP_RECOVERY_ITEM_DELAY_MILLIS: u64 = 1;
 pub(crate) const MAX_CONCURRENT_RECEIVE_BTC_CREATIONS: usize = MAX_TRACKED_INVOICES;
+pub(crate) const MAX_CONCURRENT_SEND_BTC_CREATIONS: usize = MAX_TRACKED_PAYMENTS;
 
 /// Average time per Bitcoin block in milliseconds (10 minutes = 600 seconds = 600,000 ms).
 pub const BTC_BLOCK_TIME_MILLIS: u64 = 600_000;
@@ -288,6 +289,14 @@ struct ValidatedReceiveBtcInvoice {
     wrapped_btc_type_script: ckb_jsonrpc_types::Script,
 }
 
+struct ValidatedSendBtcInvoice {
+    fee_sats: u128,
+    invoice_amount_sats: u128,
+    incoming_invoice_deadline: u64,
+    final_expiry_delta_ms: u64,
+    wrapped_btc_type_script: ckb_jsonrpc_types::Script,
+}
+
 #[async_trait::async_trait]
 impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
     type Msg = CchMessage;
@@ -488,13 +497,14 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
                     let _ = port.send(Err(err));
                     return Ok(());
                 }
-                let payment_hash = match Bolt11Invoice::from_str(&send_btc.btc_pay_req) {
-                    Ok(invoice) => Hash256::from(*invoice.payment_hash()),
+                let invoice = match Bolt11Invoice::from_str(&send_btc.btc_pay_req) {
+                    Ok(invoice) => invoice,
                     Err(err) => {
                         let _ = port.send(Err(err.into()));
                         return Ok(());
                     }
                 };
+                let payment_hash = Hash256::from(*invoice.payment_hash());
                 if state
                     .active_receive_btc_requests
                     .contains_key(&payment_hash)
@@ -555,6 +565,65 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
                     state.active_send_btc_requests.remove(&payment_hash);
                 }
 
+                // Preserve idempotency for already-persisted orders without spawning a worker
+                // or deferring live Fiber invoice status updates.
+                match state.get_order_or_none(&payment_hash) {
+                    Ok(Some(order)) => {
+                        let response = state
+                            .ensure_send_btc_request_matches_order(&send_btc.btc_pay_req, &order)
+                            .map(|()| order);
+                        let _ = port.send(response);
+                        return Ok(());
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let _ = port.send(Err(err));
+                        return Ok(());
+                    }
+                }
+
+                // For already-persisted creation intents, verify request identity and resume
+                // completion directly without re-validating as a fresh order. For brand-new
+                // requests, validate synchronously before allocating worker state or spawning.
+                enum SendBtcWork {
+                    Resume(CchSendBtcOrderCreation),
+                    New(ValidatedSendBtcInvoice, u64),
+                }
+                let work = match state.get_send_btc_order_creation_or_none(&payment_hash) {
+                    Ok(Some(creation)) => {
+                        if let Err(err) = state.ensure_send_btc_request_matches_creation(
+                            &send_btc.btc_pay_req,
+                            &creation,
+                        ) {
+                            let _ = port.send(Err(err));
+                            return Ok(());
+                        }
+                        SendBtcWork::Resume(creation)
+                    }
+                    Ok(None) => {
+                        let order_created_at = now_timestamp_as_millis_u64() / 1000;
+                        match state.validate_send_btc_invoice(&invoice, order_created_at) {
+                            Ok(validated) => SendBtcWork::New(validated, order_created_at),
+                            Err(err) => {
+                                let _ = port.send(Err(err));
+                                return Ok(());
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = port.send(Err(err));
+                        return Ok(());
+                    }
+                };
+
+                if state.active_send_btc_creation_workers.len() >= MAX_CONCURRENT_SEND_BTC_CREATIONS
+                {
+                    let _ = port.send(Err(CchError::LndPaymentTrackerCapacityExceeded(
+                        MAX_TRACKED_PAYMENTS,
+                    )));
+                    return Ok(());
+                }
+
                 let worker_ctx = state.ctx.clone();
                 state.active_send_btc_creation_workers.insert(payment_hash);
                 state
@@ -562,7 +631,17 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
                     .insert(payment_hash, send_btc.btc_pay_req.clone());
                 let myself = myself.clone();
                 state.task_tracker.spawn(async move {
-                    let result = worker_ctx.send_btc(send_btc).await;
+                    let result = match work {
+                        SendBtcWork::Resume(creation) => worker_ctx
+                            .complete_send_btc_order_creation_with_tracking(creation)
+                            .await
+                            .map(|order| (order, true)),
+                        SendBtcWork::New(validated, order_created_at) => {
+                            worker_ctx
+                                .send_btc(send_btc, payment_hash, validated, order_created_at)
+                                .await
+                        }
+                    };
                     let _ = myself.send_message(CchMessage::SendBTCWorkerCompleted {
                         payment_hash,
                         result,
@@ -576,6 +655,8 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
                 mut result,
                 port,
             } => {
+                state.active_send_btc_creation_workers.remove(&payment_hash);
+                state.active_send_btc_requests.remove(&payment_hash);
                 state
                     .pending_send_btc_creation_retries
                     .remove(&payment_hash);
@@ -617,18 +698,18 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
                                     err
                                 );
                             }
-                            state
-                                .deferred_send_btc_invoice_statuses
-                                .remove(&payment_hash);
+                            state.reconcile_or_discard_deferred_send_btc_invoice_status(
+                                myself.clone(),
+                                payment_hash,
+                            )?;
                         }
                     } else {
-                        state
-                            .deferred_send_btc_invoice_statuses
-                            .remove(&payment_hash);
+                        state.reconcile_or_discard_deferred_send_btc_invoice_status(
+                            myself.clone(),
+                            payment_hash,
+                        )?;
                     }
                 }
-                state.active_send_btc_creation_workers.remove(&payment_hash);
-                state.active_send_btc_requests.remove(&payment_hash);
                 if !port.is_closed() {
                     let _ = port.send(result.map(|(order, _)| order));
                 }
@@ -1064,6 +1145,14 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
                 state
                     .pending_send_btc_creation_retries
                     .remove(&payment_hash);
+                if state.get_order_or_none(&payment_hash)?.is_some() {
+                    state.store.delete_send_btc_order_creation(&payment_hash);
+                    state.reconcile_or_discard_deferred_send_btc_invoice_status(
+                        myself.clone(),
+                        payment_hash,
+                    )?;
+                    return Ok(());
+                }
                 if !state.active_send_btc_creation_workers.insert(payment_hash) {
                     return Ok(());
                 }
@@ -1088,6 +1177,7 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
                 retry_count,
                 result,
             } => {
+                state.active_send_btc_creation_workers.remove(&payment_hash);
                 match result {
                     Ok(Some(_)) => {
                         let (order, _) =
@@ -1097,9 +1187,10 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
                         append_actions(myself.clone(), order.payment_hash, actions)?;
                     }
                     Ok(None) => {
-                        state
-                            .deferred_send_btc_invoice_statuses
-                            .remove(&payment_hash);
+                        state.reconcile_or_discard_deferred_send_btc_invoice_status(
+                            myself.clone(),
+                            payment_hash,
+                        )?;
                     }
                     Err(err) if is_retryable_send_btc_creation_error(&err) => {
                         schedule_send_btc_creation_retry(
@@ -1116,12 +1207,12 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
                             payment_hash,
                             err
                         );
-                        state
-                            .deferred_send_btc_invoice_statuses
-                            .remove(&payment_hash);
+                        state.reconcile_or_discard_deferred_send_btc_invoice_status(
+                            myself.clone(),
+                            payment_hash,
+                        )?;
                     }
                 }
-                state.active_send_btc_creation_workers.remove(&payment_hash);
                 Ok(())
             }
             CchMessage::ExpireOrder(payment_hash) => {
@@ -1436,38 +1527,17 @@ impl<S: CchOrderStore> CchContext<S> {
         Ok(get_script_by_contract(Contract::SimpleUDT, &args).into())
     }
 
-    async fn send_btc(&self, send_btc: SendBTC) -> Result<(CchOrder, bool), CchError> {
-        self.ensure_send_btc_currency(send_btc.currency)?;
-        let invoice = Bolt11Invoice::from_str(&send_btc.btc_pay_req)?;
+    fn validate_send_btc_invoice(
+        &self,
+        invoice: &Bolt11Invoice,
+        order_created_at: u64,
+    ) -> Result<ValidatedSendBtcInvoice, CchError> {
         tracing::debug!(
             "BTC invoice parsed payment_hash={:x} currency={:?} has_amount={}",
             Hash256::from(*invoice.payment_hash()),
             invoice.currency(),
             invoice.amount_milli_satoshis().is_some()
         );
-        let payment_hash = Hash256::from(*invoice.payment_hash());
-
-        // A retry after an RPC timeout must return the durable result instead of reserving the
-        // same payment tracker a second time.
-        if let Some(order) = self.get_order_or_none(&payment_hash)? {
-            self.ensure_send_btc_request_matches_order(&send_btc.btc_pay_req, &order)?;
-            return Ok((order, false));
-        }
-        if let Some(creation) = self.get_send_btc_order_creation_or_none(&payment_hash)? {
-            self.ensure_send_btc_request_matches_creation(&send_btc.btc_pay_req, &creation)?;
-            return self
-                .complete_send_btc_order_creation_with_tracking(creation)
-                .await
-                .map(|order| (order, true));
-        }
-        if self
-            .get_receive_btc_order_creation_or_none(&payment_hash)?
-            .is_some()
-        {
-            return Err(CchError::ConflictingSendBTCRequest(payment_hash));
-        }
-
-        let order_created_at = now_timestamp_as_millis_u64() / 1000;
 
         // Validate that the BTC invoice network matches the expected BTC network (#978)
         let expected_ln_currency = expected_ln_currency(self.currency);
@@ -1529,22 +1599,48 @@ impl<S: CchOrderStore> CchContext<S> {
 
         let incoming_invoice_deadline = order_created_at
             .checked_add(incoming_invoice_expiry_delta_seconds)
-            .ok_or(CchError::SendBTCOrderCreationExpired(payment_hash))?;
+            .ok_or_else(|| {
+                CchError::SendBTCOrderCreationExpired(Hash256::from(*invoice.payment_hash()))
+            })?;
+        let final_expiry_delta_ms = self
+            .config
+            .ckb_final_tlc_expiry_delta_seconds
+            .checked_mul(1000)
+            .ok_or_else(|| {
+                CchError::ConfigError(format!(
+                    "ckb_final_tlc_expiry_delta_seconds ({}) is too large and causes overflow when converting to milliseconds",
+                    self.config.ckb_final_tlc_expiry_delta_seconds
+                ))
+            })?;
+
+        Ok(ValidatedSendBtcInvoice {
+            fee_sats,
+            invoice_amount_sats,
+            incoming_invoice_deadline,
+            final_expiry_delta_ms,
+            wrapped_btc_type_script,
+        })
+    }
+
+    async fn send_btc(
+        &self,
+        send_btc: SendBTC,
+        payment_hash: Hash256,
+        validated: ValidatedSendBtcInvoice,
+        order_created_at: u64,
+    ) -> Result<(CchOrder, bool), CchError> {
+        let ValidatedSendBtcInvoice {
+            fee_sats,
+            invoice_amount_sats,
+            incoming_invoice_deadline,
+            final_expiry_delta_ms,
+            wrapped_btc_type_script,
+        } = validated;
         let invoice_builder = InvoiceBuilder::new(send_btc.currency)
             .amount(Some(invoice_amount_sats))
             .payment_hash(payment_hash)
             .hash_algorithm(HashAlgorithm::Sha256)
-            .final_expiry_delta(
-                self.config
-                    .ckb_final_tlc_expiry_delta_seconds
-                    .checked_mul(1000)
-                    .ok_or_else(|| {
-                        CchError::ConfigError(format!(
-                            "ckb_final_tlc_expiry_delta_seconds ({}) is too large and causes overflow when converting to milliseconds",
-                            self.config.ckb_final_tlc_expiry_delta_seconds
-                        ))
-                    })?,
-            )
+            .final_expiry_delta(final_expiry_delta_ms)
             .udt_type_script(wrapped_btc_type_script.clone().into());
         let incoming_invoice = self.build_send_btc_fiber_invoice_until(
             invoice_builder,
@@ -2505,6 +2601,26 @@ impl<S: CchOrderStore> CchContext<S> {
 }
 
 impl<S: CchOrderStore> CchState<S> {
+    fn reconcile_or_discard_deferred_send_btc_invoice_status(
+        &mut self,
+        myself: ActorRef<CchMessage>,
+        payment_hash: Hash256,
+    ) -> Result<(), ActorProcessingErr> {
+        if self.get_order_or_none(&payment_hash)?.is_some() {
+            let (order, event_applied) =
+                self.reconcile_deferred_send_btc_invoice_status(payment_hash)?;
+            if event_applied {
+                self.schedule_job_on_entering(&order);
+                let actions = ActionDispatcher::on_entering(&order);
+                append_actions(myself, order.payment_hash, actions)?;
+            }
+        } else {
+            self.deferred_send_btc_invoice_statuses
+                .remove(&payment_hash);
+        }
+        Ok(())
+    }
+
     fn reconcile_deferred_send_btc_invoice_status(
         &mut self,
         payment_hash: Hash256,

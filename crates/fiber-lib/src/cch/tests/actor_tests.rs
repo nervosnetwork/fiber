@@ -14,7 +14,7 @@ use crate::cch::{
     actions::CchOrderAction,
     actor::{
         CchActor, CchArgs, CchMessage, LndInvoiceClient, BTC_BLOCK_TIME_MILLIS,
-        MAX_CONCURRENT_RECEIVE_BTC_CREATIONS,
+        MAX_CONCURRENT_RECEIVE_BTC_CREATIONS, MAX_CONCURRENT_SEND_BTC_CREATIONS,
     },
     config::{
         DEFAULT_BTC_FINAL_TLC_EXPIRY_DELTA_BLOCKS, DEFAULT_CKB_FINAL_TLC_EXPIRY_DELTA_SECONDS,
@@ -6094,4 +6094,197 @@ async fn test_payment_changed_ignores_mismatched_payment_source() {
         .wait_for_order_status(recv_hash, CchOrderStatus::OutgoingSuccess, 2_000)
         .await;
     assert_eq!(recv_after.payment_preimage, Some(recv_preimage));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_conflicting_send_btc_does_not_drop_deferred_invoice_status() {
+    let store = MockCchOrderStore::new();
+    let harness = setup_test_harness_with_store(store.clone()).await;
+    let payment_hash = create_valid_preimage_pair(249).1;
+    let btc_pay_req_a = create_test_lightning_invoice_with_payment_hash(payment_hash).to_string();
+    let btc_pay_req_b =
+        create_test_lightning_invoice_with_payment_hash_and_amount(payment_hash, 100_001)
+            .to_string();
+
+    let order = harness
+        .send_btc(btc_pay_req_a.clone(), Currency::Fibb)
+        .await
+        .expect("initial send_btc must succeed");
+    assert_eq!(order.status, CchOrderStatus::Pending);
+
+    // Widen the store lookup window so a StoreChange event arrives during handling.
+    // Because existing orders are now resolved synchronously without inserting into
+    // `active_send_btc_creation_workers`, the live status event must never be dropped.
+    store.set_get_order_delay(Duration::from_millis(200));
+    let actor = harness.actor.clone();
+    let conflict_task = tokio::spawn(async move {
+        call!(
+            actor,
+            CchMessage::SendBTC,
+            crate::cch::SendBTC {
+                btc_pay_req: btc_pay_req_b,
+                currency: Currency::Fibb,
+            }
+        )
+        .expect("actor call")
+    });
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    harness
+        .actor
+        .send_message(CchMessage::StoreChangeEvent(
+            StoreChange::PutCkbInvoiceStatus {
+                payment_hash,
+                invoice_status: CkbInvoiceStatus::Received,
+            },
+        ))
+        .expect("send StoreChangeEvent");
+
+    let conflict_err = conflict_task
+        .await
+        .expect("join conflict task")
+        .expect_err("conflicting send_btc must fail");
+    assert!(
+        matches!(conflict_err, CchError::ConflictingSendBTCRequest(h) if h == payment_hash),
+        "unexpected conflict error: {conflict_err:?}"
+    );
+    store.set_get_order_delay(Duration::ZERO);
+
+    let live_order = harness
+        .wait_for_order_status(payment_hash, CchOrderStatus::IncomingAccepted, 2_000)
+        .await;
+    assert_eq!(live_order.outgoing_pay_req, btc_pay_req_a);
+
+    // Matching idempotent retry returns the live order synchronously without spawning a worker.
+    let retry_order = harness
+        .send_btc(btc_pay_req_a, Currency::Fibb)
+        .await
+        .expect("matching send_btc retry must succeed");
+    assert_eq!(retry_order.status, CchOrderStatus::IncomingAccepted);
+}
+
+#[tokio::test]
+async fn test_send_btc_validates_synchronously_and_bounds_concurrent_workers() {
+    let store = MockCchOrderStore::new();
+    let harness = setup_test_harness_with_store(store.clone()).await;
+
+    // 1. Invalid BTC invoice (wrong network) is rejected synchronously without creating a Fiber invoice.
+    let (_, invalid_hash) = create_valid_preimage_pair(250);
+    let invalid_req = create_test_lightning_invoice_with_currency(
+        invalid_hash,
+        lightning_invoice::Currency::Regtest,
+    )
+    .to_string();
+    let invalid_err = harness
+        .send_btc(invalid_req, Currency::Fibb)
+        .await
+        .expect_err("invalid btc invoice must be rejected");
+    assert!(
+        matches!(invalid_err, CchError::BTCInvoiceNetworkMismatch { .. }),
+        "expected BTCInvoiceNetworkMismatch, got {:?}",
+        invalid_err
+    );
+    assert!(
+        harness.fiber_invoice(invalid_hash).is_none(),
+        "invalid send_btc invoice must not create a Fiber invoice"
+    );
+
+    // 2. Over-concurrency burst is rejected immediately without spawning a worker or calling add_invoice.
+    // Note: the mock network actor processes AddInvoice sequentially, so 80ms keeps all 100
+    // workers in flight during enqueue while finishing the drain in ~8s instead of 40s.
+    harness.set_add_invoice_delay(Duration::from_millis(80));
+    let mut receivers = Vec::with_capacity(MAX_CONCURRENT_SEND_BTC_CREATIONS + 1);
+    for idx in 1..=(MAX_CONCURRENT_SEND_BTC_CREATIONS + 1) {
+        let (_, payment_hash) = create_valid_preimage_pair(idx as u8);
+        let btc_pay_req = create_test_lightning_invoice_with_payment_hash(payment_hash).to_string();
+        let (tx, rx) = ractor::concurrency::oneshot();
+        let port = ractor::RpcReplyPort::from(tx);
+        harness
+            .actor
+            .send_message(CchMessage::SendBTC(
+                crate::cch::SendBTC {
+                    btc_pay_req,
+                    currency: Currency::Fibb,
+                },
+                port,
+            ))
+            .expect("enqueue SendBTC");
+        receivers.push((payment_hash, rx));
+    }
+
+    let (overflow_hash, overflow_rx) = receivers.pop().expect("overflow request");
+    let overflow_result = tokio::time::timeout(Duration::from_millis(200), overflow_rx)
+        .await
+        .expect("overflow rejection should return immediately without waiting for add_invoice")
+        .expect("reply port open");
+    assert!(
+        matches!(
+            overflow_result,
+            Err(CchError::LndPaymentTrackerCapacityExceeded(
+                MAX_TRACKED_PAYMENTS
+            ))
+        ),
+        "expected LndPaymentTrackerCapacityExceeded, got {:?}",
+        overflow_result
+    );
+    assert!(
+        harness.fiber_invoice(overflow_hash).is_none(),
+        "over-concurrency send_btc request must not invoke Fiber add_invoice"
+    );
+
+    for (_, rx) in receivers {
+        let _ = rx.await;
+    }
+}
+
+#[tokio::test]
+async fn test_resume_send_btc_creation_clears_stale_intent_for_existing_order() {
+    let store = MockCchOrderStore::new();
+    let harness = setup_test_harness_with_store(store.clone()).await;
+    let payment_hash = create_valid_preimage_pair(251).1;
+    let btc_pay_req = create_test_lightning_invoice_with_payment_hash(payment_hash).to_string();
+
+    let order = harness
+        .send_btc(btc_pay_req.clone(), Currency::Fibb)
+        .await
+        .expect("initial send_btc must succeed");
+    assert_eq!(order.status, CchOrderStatus::Pending);
+
+    // A stale creation intent alongside an already-persisted order must be deleted
+    // synchronously without spawning a worker that defers live invoice status events.
+    let stale_creation = CchSendBtcOrderCreation {
+        created_at: order.created_at,
+        order_expiry_delta_seconds: order.expiry_delta_seconds,
+        btc_pay_req,
+        payment_hash,
+        incoming_invoice: match &order.incoming_invoice {
+            CchInvoice::Fiber(invoice) => invoice.clone(),
+            _ => panic!("expected fiber invoice"),
+        },
+        fee_sats: order.fee_sats,
+        wrapped_btc_type_script: order.wrapped_btc_type_script.clone(),
+    };
+    store
+        .insert_send_btc_order_creation(stale_creation)
+        .expect("insert stale intent");
+
+    harness.resume_send_btc_creation(payment_hash);
+    harness
+        .actor
+        .send_message(CchMessage::StoreChangeEvent(
+            StoreChange::PutCkbInvoiceStatus {
+                payment_hash,
+                invoice_status: CkbInvoiceStatus::Received,
+            },
+        ))
+        .expect("send StoreChangeEvent");
+
+    let live_order = harness
+        .wait_for_order_status(payment_hash, CchOrderStatus::IncomingAccepted, 2_000)
+        .await;
+    assert_eq!(live_order.status, CchOrderStatus::IncomingAccepted);
+    assert!(matches!(
+        store.get_send_btc_order_creation(&payment_hash),
+        Err(CchStoreError::NotFound(_))
+    ));
 }
