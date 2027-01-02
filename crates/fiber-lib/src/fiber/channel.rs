@@ -7103,15 +7103,24 @@ impl ChannelActorState {
         self.do_generate_channel_update(|_update| {})
     }
 
-    fn next_monotonic_gossip_timestamp(&self) -> u64 {
-        let prev = self
-            .public_channel_info
+    fn prev_gossip_timestamp(&self) -> u64 {
+        self.public_channel_info
             .as_ref()
             .and_then(|info| info.channel_update.as_ref())
             .map(|update| update.timestamp)
             .unwrap_or(0)
-            .max(self.local_tlc_info.timestamp);
-        crate::next_monotonic_timestamp_ms(Some(prev))
+            .max(self.local_tlc_info.timestamp)
+    }
+
+    fn next_monotonic_gossip_timestamp(&self) -> u64 {
+        crate::next_monotonic_timestamp_ms(Some(self.prev_gossip_timestamp()))
+    }
+
+    fn next_monotonic_channel_update_timestamp(&self) -> u64 {
+        crate::next_monotonic_channel_update_timestamp_ms(
+            Some(self.prev_gossip_timestamp()),
+            self.local_is_node1(),
+        )
     }
 
     fn create_update_tlc_info_message(&mut self) -> UpdateTlcInfo {
@@ -7532,7 +7541,7 @@ impl ChannelActorState {
 
         self.is_public().then_some(new_channel_update_unsigned(
             self.must_get_funding_transaction_outpoint(),
-            self.next_monotonic_gossip_timestamp(),
+            self.next_monotonic_channel_update_timestamp(),
             message_flags,
             self.get_channel_update_channel_flags(),
             self.local_tlc_info.tlc_expiry_delta,

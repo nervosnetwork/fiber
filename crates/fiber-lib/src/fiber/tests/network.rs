@@ -3968,11 +3968,6 @@ async fn test_accept_channel_invalid_params_preserves_offer_and_allows_retry() {
 
 #[tokio::test]
 async fn test_node_announcement_timestamp_stays_monotonic_after_clock_step_back() {
-    use crate::fiber::gossip::GossipMessageStore;
-    use crate::fiber::network::PublicNetworkCommand;
-    use crate::fiber::types::NodeAnnouncement;
-    use crate::now_timestamp_as_millis_u64;
-
     init_tracing();
     let node = NetworkNode::new_with_node_name("monotonic-na-node").await;
 
@@ -4020,6 +4015,89 @@ async fn test_node_announcement_timestamp_stays_monotonic_after_clock_step_back(
         assert!(
             tokio::time::Instant::now() < deadline,
             "NodeAnnouncement timestamp did not advance past future_ts ({future_ts}) after clock step-back"
+        );
+        tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn test_node_announcement_does_not_cache_stale_drift_fallback() {
+    use crate::fiber::network::LocalInfoKind;
+    use fiber_store::StorageBackend;
+    use fiber_types::schema::BROADCAST_MESSAGE_PREFIX;
+
+    init_tracing();
+    let node = NetworkNode::new_with_node_name("fallback-na-cache-node").await;
+
+    // Seed the store with a NodeAnnouncement 65s in the future (beyond the 60s gossip
+    // drift ceiling), so the next announcement falls back to current wall-clock time.
+    let far_future_ts = now_timestamp_as_millis_u64().saturating_add(65_000);
+    let far_future_announcement = NodeAnnouncement::new_signed(
+        Default::default(),
+        FeatureVector::default(),
+        node.listening_addrs.clone(),
+        &node.private_key,
+        crate::fiber::network::get_chain_hash(),
+        far_future_ts,
+        0,
+        Default::default(),
+        env!("CARGO_PKG_VERSION").to_string(),
+    );
+    node.store.save_node_announcement(far_future_announcement);
+
+    // Trigger generation while `prev_timestamp` is beyond the drift ceiling.
+    node.network_actor
+        .send_message(NetworkActorMessage::new_command(
+            PublicNetworkCommand::UpdateFeatures(FeatureVector::default()),
+        ))
+        .expect("network actor alive");
+    // Synchronize with NetworkActor so UpdateFeatures has finished executing.
+    let _ = ractor::call!(node.network_actor, |reply| {
+        NetworkActorMessage::new_command(PublicNetworkCommand::NodeInfo((), reply))
+    })
+    .expect("network actor alive");
+    let after_fallback_ts = now_timestamp_as_millis_u64();
+
+    // Simulate the clock having caught up past the prior announcement by replacing the
+    // far-future store row with a row at `after_fallback_ts`. If the fallback announcement
+    // (timestamp <= after_fallback_ts) had been cached for 1 hour, BroadcastLocalInfo
+    // would keep returning it and the store timestamp would never advance past `after_fallback_ts`.
+    for (key, _) in node.store.prefix_iterator(vec![BROADCAST_MESSAGE_PREFIX]) {
+        node.store.delete(key);
+    }
+    let caught_up_announcement = NodeAnnouncement::new_signed(
+        Default::default(),
+        FeatureVector::default(),
+        node.listening_addrs.clone(),
+        &node.private_key,
+        crate::fiber::network::get_chain_hash(),
+        after_fallback_ts,
+        0,
+        Default::default(),
+        env!("CARGO_PKG_VERSION").to_string(),
+    );
+    node.store.save_node_announcement(caught_up_announcement);
+
+    tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
+    node.network_actor
+        .send_message(NetworkActorMessage::new_command(
+            PublicNetworkCommand::BroadcastLocalInfo(LocalInfoKind::NodeAnnouncement),
+        ))
+        .expect("network actor alive");
+
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
+    loop {
+        if let Some(latest_ts) = node
+            .store
+            .get_latest_node_announcement_timestamp(&node.pubkey)
+        {
+            if latest_ts > after_fallback_ts {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "BroadcastLocalInfo returned stale cached fallback instead of advancing past {after_fallback_ts}"
         );
         tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
     }

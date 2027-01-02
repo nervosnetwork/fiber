@@ -1048,3 +1048,45 @@ fn test_channel_update_and_tlc_info_timestamps_stay_monotonic_after_clock_step_b
         far_future_ts
     );
 }
+
+#[test]
+fn test_node1_channel_update_stays_strictly_monotonic_from_even_prev_timestamp() {
+    use crate::store::sample::StoreSample;
+
+    let mut state = ChannelActorState::samples(0).remove(0);
+    if state.public_channel_info.is_none() {
+        state.public_channel_info = Some(PublicChannelInfo::default());
+    }
+    if state.funding_tx.is_none() {
+        state.funding_tx = Some(Transaction::default());
+    }
+    // Ensure `local_is_node1() == true` (`local_pubkey < remote_pubkey`).
+    if !state.local_is_node1() {
+        std::mem::swap(&mut state.core.local_pubkey, &mut state.core.remote_pubkey);
+    }
+    assert!(
+        state.local_is_node1(),
+        "test must exercise UPDATE_OF_NODE1 even-parity masking"
+    );
+
+    // Start from an even ChannelUpdate timestamp 2k >= local_tlc_info.timestamp within the
+    // 60s drift window (such as after periodic BroadcastChannelUpdate + NTP step-back).
+    let even_prev = (now_timestamp_as_millis_u64().saturating_add(30_000)) & !1u64;
+    let mut prev_update = state
+        .get_unsigned_channel_update_message()
+        .expect("public channel can build channel update");
+    prev_update.timestamp = even_prev;
+    state.public_channel_state_mut().channel_update = Some(prev_update);
+    state.local_tlc_info.timestamp = even_prev.saturating_sub(1_000);
+
+    let next_update = state
+        .get_unsigned_channel_update_message()
+        .expect("node1 channel update must stay strictly monotonic");
+    assert_eq!(next_update.timestamp & 1, 0, "node1 timestamp must be even");
+    assert!(
+        next_update.timestamp > even_prev,
+        "UPDATE_OF_NODE1 must advance past even prev {even_prev}, got {}",
+        next_update.timestamp
+    );
+    assert_eq!(next_update.timestamp, even_prev + 2);
+}

@@ -8409,6 +8409,13 @@ where
                     "Created new node announcement message: {:?}, previous {:?}",
                     &announcement, self.public.last_node_announcement_message
                 );
+                if prev_timestamp.is_some_and(|prev| timestamp <= prev) {
+                    // Do not cache a drift-fallback announcement for 1 hour: once the
+                    // wall clock catches up past `prev`, the next broadcast must sign a
+                    // fresh timestamp instead of re-emitting this stale fallback.
+                    self.public.last_node_announcement_message = None;
+                    return Some(announcement);
+                }
                 self.public.last_node_announcement_message = Some(announcement);
             }
         }
