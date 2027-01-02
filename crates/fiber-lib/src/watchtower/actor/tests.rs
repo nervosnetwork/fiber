@@ -2290,10 +2290,7 @@ fn test_udt_settlement_rejects_unlock_exceeding_remaining_input_amount() {
     // When a UDT settlement unlock amount exceeds the commitment cell's remaining UDT data
     // (and `!two_parties_all_settled`), `build_settlement_tx` must not panic on subtraction
     // underflow and `CheckedTx::verify_settlement` must reject the tx before broadcast.
-    let udt_type = Script::new_builder()
-        .code_hash([0xAAu8; 32].pack())
-        .args([0xBBu8; 32])
-        .build();
+    let udt_type = Script::new_builder().args([0xBBu8; 32]).build();
     let settlement = SettlementData {
         local_amount: 1_000,
         remote_amount: 500,
@@ -2588,10 +2585,7 @@ fn test_failed_udt_settlement_releases_fee_cells_for_subsequent_revocation() {
     crate::ckb::held_cells::hold_for_watchtower([sent_cell.out_point.clone()], now_ms);
     crate::ckb::held_cells::lock_held(&mut collector, now_ms).expect("lock held cells");
 
-    let udt_type = Script::new_builder()
-        .code_hash([0xAAu8; 32].pack())
-        .args([0xBBu8; 32])
-        .build();
+    let udt_type = Script::new_builder().args([0xBBu8; 32]).build();
     let settlement = SettlementData {
         local_amount: 1_000,
         remote_amount: 500,

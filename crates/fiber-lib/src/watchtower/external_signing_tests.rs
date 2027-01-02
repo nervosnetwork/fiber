@@ -1784,8 +1784,9 @@ impl CellCollector for LockTracker {
 }
 
 fn test_udt_script() -> Script {
+    // Match the default "Mock UDT" entry (zero code_hash, Data hash_type) registered in MockContext
+    // so get_cell_deps resolves its UDT info instead of returning CannotResolveUdtInfo.
     Script::new_builder()
-        .code_hash(Byte32::from([0x77; 32]))
         .args([0x01u8; 32].as_slice().pack())
         .build()
 }
