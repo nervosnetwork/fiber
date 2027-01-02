@@ -11,14 +11,16 @@ use fiber_types::{ChannelUpdate, Pubkey, SessionRouteNode, TlcErr, TlcErrData, T
 pub use fiber_types::{Direction, TimedResult};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use tracing::{debug, error};
+use tracing::error;
 
 const DEFAULT_MIN_FAIL_RELAX_INTERVAL: u64 = 60 * 1000;
 
 // FIXME: this is a magic number from lnd, it's used to scale the amount to calculate the probability
-// lnd use 300_000_000 mili satoshis, we use shannons as the unit in fiber
-// we need to find a better way to set this value for UDT
+// lnd use 300_000_000 mili satoshis, we use shannons as the unit in fiber.
+// For large channels and high-decimal UDTs, `effective_bimodal_scale` scales this up
+// proportionally to channel capacity so the bimodal exponentials never underflow.
 const DEFAULT_BIMODAL_SCALE_SHANNONS: f64 = 800_000_000.0;
+const MAX_BIMODAL_CAPACITY_TO_SCALE_RATIO: f64 = 10.0;
 pub(crate) const DEFAULT_BIMODAL_DECAY_TIME: u64 = 30 * 60 * 1000; // 30 minutes
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -807,63 +809,45 @@ where
             return 0.0;
         }
 
-        // safely convert amount, success_amount, fail_amount to f64
-        let amount = amount as f64;
-        let success_amount = success_amount as f64;
-        let fail_amount = fail_amount as f64;
+        if amount <= success_amount {
+            return 1.0;
+        }
 
-        // f128 is only on nightly, so we use f64 here, we may lose some precision
-        // but it's acceptable since all the values are cast to f64
-        let mut prob = self.integral_probability(capacity as f64, amount, fail_amount);
-        if prob.is_nan() {
-            error!(
-                "probability is NaN: capacity: {} amount: {} fail_amount: {}",
-                capacity, amount, fail_amount
-            );
-            return 0.0;
+        // For the bimodal density P(x) ∝ e^(-x/s) + e^((x-c)/s) on [0, c],
+        // the integral over [a, b] factors as:
+        //   ∫_a^b P(x) dx ∝ s * (1 - e^(-(b-a)/s)) * (e^(-a/s) + e^((b-c)/s)).
+        // Computing the conditional ratio P(X >= amount | success_amount <= X <= fail_amount)
+        // in factored form with exp_m1 and a shared exponent shift avoids both
+        // exponential underflow on large channels/UDTs and cancellation when
+        // (fail_amount - amount) << s (e.g., hop hints with capacity == u128::MAX).
+        let s = self.effective_bimodal_scale(capacity as f64);
+        let delta_af = (fail_amount - amount) as f64;
+        let delta_sf = (fail_amount - success_amount) as f64;
+
+        let num_span = -(-delta_af / s).exp_m1();
+        let den_span = -(-delta_sf / s).exp_m1();
+        if den_span == 0.0 {
+            return (delta_af / delta_sf).clamp(0.0, 1.0);
         }
-        let re_norm = self.integral_probability(capacity as f64, success_amount, fail_amount);
-        if re_norm == 0.0 {
-            return 0.0;
-        }
-        prob /= re_norm;
-        prob = prob.clamp(0.0, 1.0);
-        return prob;
+        let span_ratio = num_span / den_span;
+
+        let exp_a = -(amount as f64) / s;
+        let exp_s0 = -(success_amount as f64) / s;
+        let exp_fc = -((capacity - fail_amount) as f64) / s;
+        let max_exp = exp_s0.max(exp_fc);
+
+        let num_weight = (exp_a - max_exp).exp() + (exp_fc - max_exp).exp();
+        let den_weight = (exp_s0 - max_exp).exp() + (exp_fc - max_exp).exp();
+        (span_ratio * (num_weight / den_weight)).clamp(0.0, 1.0)
     }
 
-    fn primitive(&self, c: f64, x: f64) -> f64 {
-        let s = self.bimodal_scale_msat;
-
-        // The indefinite integral of P(x) is given by
-        // Int P(x) dx = H(x) = s * (-e(-x/s) + e((x-c)/s)),
-        // and its norm from 0 to c can be computed from it,
-        // norm = [H(x)]_0^c = s * (-e(-c/s) + 1 -(1 + e(-c/s))).
-        let ecs = (-c / s).exp();
-        let exs = (-x / s).exp();
-
-        // It would be possible to split the next term and reuse the factors
-        // from before, but this can lead to numerical issues with large
-        // numbers.
-        let excs = ((x - c) / s).exp();
-
-        // norm can only become zero, if c is zero, which we sorted out before
-        // calling this method.
-        let norm = -2.0 * ecs + 2.0;
-
-        // We end up with the primitive function of the normalized P(x).
-        (-exs + excs) / norm
-    }
-
-    fn integral_probability(&self, capacity: f64, lower: f64, upper: f64) -> f64 {
-        if lower < 0.0 || lower > upper {
-            debug!(
-                "probability integral limits nonsensical: capacity: {} lower: {} upper: {}",
-                capacity, lower, upper
-            );
-            return 0.0;
+    fn effective_bimodal_scale(&self, capacity: f64) -> f64 {
+        let min_scale = capacity / MAX_BIMODAL_CAPACITY_TO_SCALE_RATIO;
+        if self.bimodal_scale_msat.is_finite() && self.bimodal_scale_msat > 0.0 {
+            self.bimodal_scale_msat.max(min_scale)
+        } else {
+            min_scale
         }
-
-        self.primitive(capacity, upper) - self.primitive(capacity, lower)
     }
 
     pub(crate) fn process_channel_update(&mut self, channel_update: &ChannelUpdate) {
