@@ -2169,10 +2169,20 @@ async fn hosted_payment_buffers_offline_private_channel_and_resumes_via_rpc() {
     // the private T-U channel, matching the hosted LSP topology.
     let mut payer = NetworkNode::new_with_node_name("lsp-payer").await;
     let mut public_t = NetworkNode::new_with_node_name("lsp-public-t").await;
-    let mut tenant = NetworkNode::new_with_node_name("lsp-tenant-u1").await;
     payer.connect_to(&mut public_t).await;
     let root_signer = test_root_signer_for_name(TENANT_ID);
     let tenant_id = TenantId::from_root_signer_pubkey(&root_signer.pubkey());
+    let mut tenant = NetworkNode::new_with_config(
+        NetworkNodeConfig::builder()
+            .node_name(Some("lsp-tenant-u1".to_owned()))
+            .build()
+            .with_store(
+                public_t
+                    .store
+                    .namespaced(NodeNamespace::hosted_tenant(tenant_id.as_str())),
+            ),
+    )
+    .await;
     connect_in_process(&public_t, &tenant).await;
     let replacement = ractor::call_t!(
         public_t.network_actor,
@@ -3084,7 +3094,7 @@ async fn public_lsp_pays_own_online_tenant_with_invoice_hint() {
 
     public_t
         .send_payment(SendPaymentCommand {
-            invoice: Some(invoice.invoice_address),
+            invoice: Some(invoice.invoice_address.clone()),
             max_fee_amount: Some(100_000),
             ..Default::default()
         })
@@ -3095,6 +3105,33 @@ async fn public_lsp_pays_own_online_tenant_with_invoice_hint() {
         tenant.node.get_invoice_status(&payment_hash) == Some(CkbInvoiceStatus::Paid)
     })
     .await;
+
+    // The local payment did not create a hosted delivery. The tenant invoice
+    // is the only record that tells T not to accept a second payer's TLC.
+    let payer = &network.nodes[1];
+    wait_until_node_supports_trampoline_routing(payer, public_t).await;
+    payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.invoice_address),
+            max_fee_amount: Some(100_000),
+            ..Default::default()
+        })
+        .await
+        .expect("start a second payment through Public T");
+    payer.wait_until_failed(payment_hash).await;
+    assert_eq!(
+        payer
+            .get_payment_result(payment_hash)
+            .await
+            .failed_error_code,
+        Some(TlcErrorCode::IncorrectOrUnknownPaymentDetails)
+    );
+    assert!(public_t
+        .store
+        .namespaced(NodeNamespace::lsp_metadata())
+        .list_lsp_payment_deliveries_by_payment_hash(&payment_hash)
+        .unwrap()
+        .is_empty());
 
     network.stop().await;
 }

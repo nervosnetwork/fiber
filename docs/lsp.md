@@ -222,11 +222,14 @@ the invoice with the tenant protocol key, inserts Public T as its signed
 `LspInvoiceHint` before replying. The latter binds the signed invoice digest,
 Public T, payment hash, buffer duration, and invoice expiry; it is **not**
 embedded in the invoice or trampoline onion. Payers treat this as an ordinary
-trampoline invoice and need not know that the payee is hosted. Public T checks
-the target public key and payment hash against its invoice registry. For a
-hosted target, it rejects an unregistered payment before adding a TLC to the
-private channel, even when the tenant is offline. Only non-hosted targets use
-ordinary trampoline forwarding.
+trampoline invoice and need not know that the payee is hosted.
+
+For a new hosted delivery, Public T looks up the target public key and payment
+hash in its registry and checks that the invoice is `Open` in the tenant's
+store. The amount (if specified), asset and hash algorithm must match the
+invoice, and the final TLC expiry delta must meet its minimum. Public T rejects
+unregistered or mismatched payments before buffering them, even when the
+tenant is offline. Only non-hosted targets use ordinary trampoline forwarding.
 
 Payer implementations must understand the invoice's `TrampolineRouteHint`
 attribute; older invoice decoders that do not recognize it cannot pay such an
@@ -247,10 +250,11 @@ sequenceDiagram
     participant T as Public T / LSP
     participant U as Hosted tenant U
     P->>T: Add upstream TLC for U's invoice
+    T->>T: Check invoice terms and Open status
     T->>T: Persist Deferred delivery
     Note over T,U: U or its private channel may be offline
     U->>T: Activate / reconnect private U-T channel
-    T->>T: Persist Dispatching
+    T->>T: Recheck Open status before Dispatching
     T->>U: Create downstream payment
     U-->>T: Preimage or failure
     T->>T: Persist SettlingUpstream
@@ -260,6 +264,9 @@ sequenceDiagram
 The upstream TLC is the **payer-to-T** transfer being held. The downstream
 payment is **T-to-U**. `Deferred` means that T has accepted but not removed
 the upstream TLC while waiting for the tenant/channel or a transient retry.
+If the tenant cancels the invoice or a local payment settles it while the
+delivery is deferred, T fails the upstream TLC instead of paying again. If
+dispatch already started, T first reconciles the existing payment session.
 An initially deferred delivery may select an online private channel for the
 invoice's asset; after a dispatch attempt it retains the selected channel to
 avoid re-executing an ambiguous payment on a different channel.
@@ -306,9 +313,11 @@ its outcome to this delivery. Ordinary payment sessions retain their hash-only
 identity. Only one active incoming hosted execution per tenant and payment hash
 is accepted; a second incoming part for the same tenant is not aggregated, while
 different tenants may independently have active deliveries for the same payment
-hash. One accepted upstream TLC can, however, be split into multiple
-**downstream** parts using existing MPP sender logic. These are different
-directions of MPP support. When querying `lsp_get_payment_delivery`, operators
+hash. The final hop to a hosted tenant must also use a single TLC: omit
+`max_parts` or set it to `1`. A tenant can still send an MPP payment through
+Public T to an ordinary recipient that supports MPP.
+
+When querying `lsp_get_payment_delivery`, operators
 can pass an optional `tenant_id` to scope the lookup to a specific tenant; if
 `tenant_id` is omitted and multiple tenants have active deliveries for the same
 payment hash, the RPC returns an ambiguity error asking the caller to specify
