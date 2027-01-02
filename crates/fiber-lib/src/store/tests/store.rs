@@ -6121,6 +6121,7 @@ fn test_created_at_indexes_backfill_on_migration_for_root_and_tenant() {
             assert!(store
                 .get_invoices_by_created_at(10, None, None, None, true)
                 .unwrap()
+                .0
                 .is_empty());
             assert!(store
                 .scan_payment_sessions_by_created_at(10, 10, None, None, None, true, None)
@@ -6143,13 +6144,14 @@ fn test_created_at_indexes_backfill_on_migration_for_root_and_tenant() {
     );
 
     for store in [&root, &tenant] {
-        let invs_desc = store
+        let (invs_desc, _, invs_exhausted) = store
             .get_invoices_by_created_at(10, None, None, None, true)
             .unwrap();
+        assert!(invs_exhausted);
         assert_eq!(
             invs_desc
                 .iter()
-                .map(|(inv, _)| *inv.payment_hash())
+                .map(|(_, inv, _)| *inv.payment_hash())
                 .collect::<Vec<_>>(),
             vec![inv_hashes[1], inv_hashes[0]]
         );
@@ -6279,4 +6281,143 @@ fn test_scan_payment_sessions_skips_stale_index_entry_after_concurrent_retry() {
     assert_eq!(all_asc[0].created_at, 5_000);
     assert_eq!(last_scanned_asc, Some((5_000, hash)));
     assert!(exhausted_asc);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn test_insert_invoice_serializes_concurrent_duplicate_writes() {
+    use fiber_types::schema::INVOICE_CREATED_AT_INDEX_PREFIX;
+    use std::sync::{Arc, Barrier};
+
+    let (store, _dir) = generate_store();
+    let payment_hash = Hash256::from([0x77; 32]);
+    let threads = 8;
+    let barrier = Arc::new(Barrier::new(threads));
+
+    let mut handles = Vec::with_capacity(threads);
+    for idx in 0..threads {
+        let store = store.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let mut inv = InvoiceBuilder::new(Currency::Fibb)
+                .amount(Some(1_000))
+                .payment_hash(payment_hash)
+                .build()
+                .unwrap();
+            inv.data.timestamp = 10_000 + idx as u128;
+            barrier.wait();
+            store.insert_invoice(inv, None)
+        }));
+    }
+
+    let mut ok_count = 0;
+    let mut dup_count = 0;
+    for handle in handles {
+        match handle.join().unwrap() {
+            Ok(()) => ok_count += 1,
+            Err(InvoiceError::DuplicatedInvoice(_)) => dup_count += 1,
+            Err(other) => panic!("unexpected insert_invoice error: {other:?}"),
+        }
+    }
+    assert_eq!(
+        ok_count, 1,
+        "exactly one concurrent insert_invoice must win"
+    );
+    assert_eq!(dup_count, threads - 1);
+
+    let index_rows: Vec<_> = store
+        .prefix_iterator(vec![INVOICE_CREATED_AT_INDEX_PREFIX])
+        .collect();
+    assert_eq!(
+        index_rows.len(),
+        1,
+        "concurrent duplicate inserts must never leave duplicate time-index rows"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn test_list_invoices_skips_stale_index_entry_without_pagination_loop() {
+    use crate::rpc::invoice::{InvoiceBackend, ListInvoicesParams};
+    use fiber_json_types::SortOrder;
+    use fiber_types::schema::invoice_created_at_index_key;
+
+    let (store, _dir) = generate_store();
+    let hash_old = Hash256::from([0x11; 32]);
+    let hash_mid = Hash256::from([0x22; 32]);
+    let hash_dup = Hash256::from([0x33; 32]);
+
+    for (hash, ts) in [(hash_old, 1_000u128), (hash_mid, 3_000), (hash_dup, 5_000)] {
+        let mut inv = InvoiceBuilder::new(Currency::Fibb)
+            .amount(Some(1_000))
+            .payment_hash(hash)
+            .build()
+            .unwrap();
+        inv.data.timestamp = ts;
+        store.insert_invoice(inv, None).unwrap();
+    }
+
+    // Inject a stale index row for `hash_dup` at timestamp 2_000 (< primary 5_000).
+    store.put(invoice_created_at_index_key(2_000, &hash_dup), []);
+
+    let backend = InvoiceBackend::new_fiber(store, None, None);
+
+    // Default DESC pagination with limit=1 must visit [hash_dup, hash_mid, hash_old]
+    // without looping on the stale 2_000 entry or re-emitting hash_dup.
+    let mut seen_desc = Vec::new();
+    let mut after = None;
+    for step in 0..10 {
+        let page = backend
+            .list_invoices(ListInvoicesParams {
+                limit: Some(1),
+                order: Some(SortOrder::Desc),
+                after,
+                ..Default::default()
+            })
+            .unwrap();
+        for item in page.invoices {
+            seen_desc.push(Hash256::from(item.invoice.data.payment_hash));
+        }
+        after = page.last_cursor;
+        if after.is_none() {
+            break;
+        }
+        assert!(step < 6, "DESC pagination must not loop infinitely");
+    }
+    assert_eq!(seen_desc, vec![hash_dup, hash_mid, hash_old]);
+
+    // ASC pagination with limit=1 must visit [hash_old, hash_mid, hash_dup]
+    // without skipping hash_mid (in (2_000, 5_000]) or duplicating hash_dup.
+    let mut seen_asc = Vec::new();
+    let mut after = None;
+    for step in 0..10 {
+        let page = backend
+            .list_invoices(ListInvoicesParams {
+                limit: Some(1),
+                order: Some(SortOrder::Asc),
+                after,
+                ..Default::default()
+            })
+            .unwrap();
+        for item in page.invoices {
+            seen_asc.push(Hash256::from(item.invoice.data.payment_hash));
+        }
+        after = page.last_cursor;
+        if after.is_none() {
+            break;
+        }
+        assert!(step < 6, "ASC pagination must not loop infinitely");
+    }
+    assert_eq!(seen_asc, vec![hash_old, hash_mid, hash_dup]);
+
+    // Direct time-range query around the stale 2_000 entry must not emit hash_dup.
+    let window = backend
+        .list_invoices(ListInvoicesParams {
+            created_at_start: Some(1_500),
+            created_at_end: Some(2_500),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(window.invoices.is_empty());
+    assert_eq!(window.last_cursor, None);
 }

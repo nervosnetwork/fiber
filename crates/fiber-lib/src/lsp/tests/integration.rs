@@ -1175,17 +1175,19 @@ pub(super) async fn create_lsp_test_network_inner(
                 }),
             "duplicate test tenant id {tenant_id} on LSP node {lsp_node_index}"
         );
-        // Cold signer-status queries read the host's tenant namespace without starting
-        // a runtime, so the fixture must use the same storage layout as production.
+        // Cold queries read the host's tenant namespace without starting a runtime,
+        // so the fixture must initialize the same schema layout as production.
+        let tenant_store = nodes[*lsp_node_index]
+            .store
+            .namespaced(NodeNamespace::hosted_tenant(tenant_id.as_str()));
+        tenant_store
+            .ensure_current_schema()
+            .expect("initialize hosted tenant schema");
         let tenant = NetworkNode::new_with_config(
             NetworkNodeConfig::builder()
                 .node_name(Some(format!("lsp-tenant-{tenant_name}")))
                 .build()
-                .with_store(
-                    nodes[*lsp_node_index]
-                        .store
-                        .namespaced(NodeNamespace::hosted_tenant(tenant_id.as_str())),
-                ),
+                .with_store(tenant_store),
         )
         .await;
         // Match the production hosted runtime: tenants route using only their

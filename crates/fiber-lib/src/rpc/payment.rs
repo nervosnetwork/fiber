@@ -131,6 +131,20 @@ impl<S: RpcBackendStore> PaymentRpcServerImpl<S> {
         ))
     }
 
+    /// Resolve a store-only query target without activating cold tenant runtimes.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn backend_for_store_query(
+        &self,
+        extensions: &Extensions,
+        requested_tenant: Option<&str>,
+    ) -> Result<PaymentBackend<S>, ErrorObjectOwned> {
+        Ok(PaymentBackend(
+            self.backend
+                .resolve_store_query(extensions, requested_tenant)
+                .await?,
+        ))
+    }
+
     /// The public backend, for callers that hold no request (wasm bindings).
     ///
     /// Not available to handlers: they must resolve the request's tenant first.
@@ -220,8 +234,9 @@ where
         extensions: &Extensions,
         params: ListPaymentsParams,
     ) -> Result<ListPaymentsResult, ErrorObjectOwned> {
+        validate_list_payments_params(&params)?;
         let backend = self
-            .backend_for_query(extensions, params.tenant_id.as_deref())
+            .backend_for_store_query(extensions, params.tenant_id.as_deref())
             .await?;
         let params = ListPaymentsParams {
             tenant_id: None,
@@ -429,31 +444,8 @@ where
                 "tenant_id is only supported by the native list_payments RPC",
             ));
         }
-        let limit = params.limit.unwrap_or(15).min(500) as usize;
-        if limit == 0 {
-            return Err(rpc_error("limit must be positive"));
-        }
-        if let (Some(start), Some(end)) = (params.created_at_start, params.created_at_end) {
-            if start > end {
-                return Err(rpc_error("created_at_start must not exceed created_at_end"));
-            }
-        }
-        let statuses = params.statuses.map(|values| {
-            values
-                .into_iter()
-                .map(fiber_types::PaymentStatus::from)
-                .collect::<HashSet<_>>()
-        });
-        if statuses.as_ref().is_some_and(HashSet::is_empty) {
-            return Err(rpc_error("statuses must not be empty"));
-        }
-        let order = params.order.unwrap_or_default();
+        let (limit, statuses, order, mut after) = validate_list_payments_params(&params)?;
         let descending = order == SortOrder::Desc;
-        let mut after = params
-            .after
-            .as_ref()
-            .map(|cursor| decode_payment_list_cursor(cursor, order))
-            .transpose()?;
 
         // PaymentSession.created_at is stored as u64 milliseconds. If the requested
         // lower bound exceeds u64::MAX, no payment can fall within the range.
@@ -518,4 +510,44 @@ where
                 .map(|(created_at, hash)| encode_payment_list_cursor(order, created_at, hash)),
         })
     }
+}
+
+#[allow(clippy::type_complexity)]
+fn validate_list_payments_params(
+    params: &ListPaymentsParams,
+) -> Result<
+    (
+        usize,
+        Option<HashSet<fiber_types::PaymentStatus>>,
+        SortOrder,
+        Option<(u64, fiber_types::Hash256)>,
+    ),
+    ErrorObjectOwned,
+> {
+    let limit = params.limit.unwrap_or(15).min(500) as usize;
+    if limit == 0 {
+        return Err(rpc_error("limit must be positive"));
+    }
+    if let (Some(start), Some(end)) = (params.created_at_start, params.created_at_end) {
+        if start > end {
+            return Err(rpc_error("created_at_start must not exceed created_at_end"));
+        }
+    }
+    let statuses = params.statuses.as_ref().map(|values| {
+        values
+            .iter()
+            .copied()
+            .map(fiber_types::PaymentStatus::from)
+            .collect::<HashSet<_>>()
+    });
+    if statuses.as_ref().is_some_and(HashSet::is_empty) {
+        return Err(rpc_error("statuses must not be empty"));
+    }
+    let order = params.order.unwrap_or_default();
+    let after = params
+        .after
+        .as_ref()
+        .map(|cursor| decode_payment_list_cursor(cursor, order))
+        .transpose()?;
+    Ok((limit, statuses, order, after))
 }

@@ -183,7 +183,14 @@ impl InvoiceStore for MockStore {
         created_at_end: Option<u128>,
         after: Option<(u128, Hash256)>,
         descending: bool,
-    ) -> Result<Vec<(CkbInvoice, CkbInvoiceStatus)>, InvoiceError> {
+    ) -> Result<
+        (
+            Vec<((u128, Hash256), CkbInvoice, CkbInvoiceStatus)>,
+            Option<(u128, Hash256)>,
+            bool,
+        ),
+        InvoiceError,
+    > {
         let invoices = self.invoices.borrow();
         let start = created_at_start.unwrap_or(0);
         let end = created_at_end.unwrap_or(u128::MAX);
@@ -215,11 +222,10 @@ impl InvoiceStore for MockStore {
                 a.0.cmp(&b.0)
             }
         });
-        Ok(entries
-            .into_iter()
-            .take(limit)
-            .map(|(_, invoice, status)| (invoice, status))
-            .collect())
+        let exhausted = entries.len() < limit;
+        let items: Vec<_> = entries.into_iter().take(limit).collect();
+        let last_scanned = items.last().map(|(cursor, _, _)| *cursor);
+        Ok((items, last_scanned, exhausted))
     }
 
     fn insert_invoice(

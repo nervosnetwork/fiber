@@ -2193,6 +2193,20 @@ impl ChannelOpenRecordStore for Store {
     }
 }
 
+/// Striped locks keyed by payment hash to serialize `Store::insert_invoice`
+/// duplicate checks against primary + creation-time index writes.
+struct InvoiceIndexLocks([parking_lot::Mutex<()>; 64]);
+
+static INVOICE_INDEX_LOCKS: InvoiceIndexLocks =
+    InvoiceIndexLocks([const { parking_lot::const_mutex(()) }; 64]);
+
+impl InvoiceIndexLocks {
+    fn lock(&self, payment_hash: &Hash256) -> parking_lot::MutexGuard<'_, ()> {
+        let stripe = payment_hash.as_ref()[0] as usize % self.0.len();
+        self.0[stripe].lock()
+    }
+}
+
 impl InvoiceStore for Store {
     fn get_invoice(&self, id: &Hash256) -> Option<CkbInvoice> {
         let key = [&[CKB_INVOICE_PREFIX], id.as_ref()].concat();
@@ -2206,9 +2220,16 @@ impl InvoiceStore for Store {
         created_at_end: Option<u128>,
         after: Option<(u128, Hash256)>,
         descending: bool,
-    ) -> Result<Vec<(CkbInvoice, CkbInvoiceStatus)>, InvoiceError> {
+    ) -> Result<
+        (
+            Vec<((u128, Hash256), CkbInvoice, CkbInvoiceStatus)>,
+            Option<(u128, Hash256)>,
+            bool,
+        ),
+        InvoiceError,
+    > {
         if limit == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None, false));
         }
         let lower_key =
             invoice_created_at_index_key(created_at_start.unwrap_or(0), &Hash256::from([0x00; 32]));
@@ -2219,28 +2240,37 @@ impl InvoiceStore for Store {
         let after_key = after.map(|(ts, hash)| invoice_created_at_index_key(ts, &hash));
         let index_keys =
             self.collect_time_index_keys(lower_key, upper_key, after_key, descending, limit);
+        let exhausted = index_keys.len() < limit;
         if index_keys.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None, true));
         }
 
+        let mut parsed_keys = Vec::with_capacity(index_keys.len());
         let mut fetch_keys = Vec::with_capacity(index_keys.len() * 2);
         for key in &index_keys {
-            let (_, payment_hash) = parse_invoice_created_at_index_key(key)
+            let (created_at, payment_hash) = parse_invoice_created_at_index_key(key)
                 .expect("valid invoice created_at index key");
+            parsed_keys.push((created_at, payment_hash));
             fetch_keys.push([&[CKB_INVOICE_PREFIX][..], payment_hash.as_ref()].concat());
             fetch_keys.push([&[CKB_INVOICE_STATUS_PREFIX][..], payment_hash.as_ref()].concat());
         }
+        let last_scanned = parsed_keys.last().copied();
         let values = self.multi_get(&fetch_keys);
         let mut results = Vec::with_capacity(index_keys.len());
-        for pair in values.chunks_exact(2) {
+        for (cursor, pair) in parsed_keys.into_iter().zip(values.chunks_exact(2)) {
             let invoice_bytes = pair[0].as_ref().ok_or(InvoiceError::InvoiceNotFound)?;
             let status_bytes = pair[1].as_ref().ok_or(InvoiceError::InvoiceNotFound)?;
+            let invoice: CkbInvoice = deserialize_from(invoice_bytes, "CkbInvoice");
+            if invoice.data.timestamp != cursor.0 {
+                continue;
+            }
             results.push((
-                deserialize_from(invoice_bytes, "CkbInvoice"),
+                cursor,
+                invoice,
                 deserialize_from(status_bytes, "CkbInvoiceStatus"),
             ));
         }
-        Ok(results)
+        Ok((results, last_scanned, exhausted))
     }
 
     fn insert_invoice(
@@ -2250,25 +2280,28 @@ impl InvoiceStore for Store {
     ) -> Result<(), InvoiceError> {
         let payment_hash = *invoice.payment_hash();
         let created_at = invoice.data.timestamp;
-        if self.get_invoice(&payment_hash).is_some() {
-            return Err(InvoiceError::DuplicatedInvoice(payment_hash.to_string()));
-        }
+        {
+            let _guard = INVOICE_INDEX_LOCKS.lock(&payment_hash);
+            if self.get_invoice(&payment_hash).is_some() {
+                return Err(InvoiceError::DuplicatedInvoice(payment_hash.to_string()));
+            }
 
-        let mut batch = self.batch();
-        let kv = KeyValue::CkbInvoice(payment_hash, invoice);
-        batch.put(kv.key(), kv.value());
-        let kv = KeyValue::CkbInvoiceStatus(payment_hash, CkbInvoiceStatus::Open);
-        batch.put(kv.key(), kv.value());
-        batch.put(invoice_created_at_index_key(created_at, &payment_hash), []);
-        if let Some(preimage) = preimage {
-            let kv = KeyValue::Preimage(payment_hash, preimage);
+            let mut batch = self.batch();
+            let kv = KeyValue::CkbInvoice(payment_hash, invoice);
             batch.put(kv.key(), kv.value());
-            batch.put(
-                [&[INVOICE_PREIMAGE_PREFIX], payment_hash.as_ref()].concat(),
-                serialize_to_vec(&(), "invoice preimage marker"),
-            );
+            let kv = KeyValue::CkbInvoiceStatus(payment_hash, CkbInvoiceStatus::Open);
+            batch.put(kv.key(), kv.value());
+            batch.put(invoice_created_at_index_key(created_at, &payment_hash), []);
+            if let Some(preimage) = preimage {
+                let kv = KeyValue::Preimage(payment_hash, preimage);
+                batch.put(kv.key(), kv.value());
+                batch.put(
+                    [&[INVOICE_PREIMAGE_PREFIX], payment_hash.as_ref()].concat(),
+                    serialize_to_vec(&(), "invoice preimage marker"),
+                );
+            }
+            batch.commit();
         }
-        batch.commit();
         self.notify(StoreChange::PutCkbInvoiceStatus {
             payment_hash,
             invoice_status: CkbInvoiceStatus::Open,

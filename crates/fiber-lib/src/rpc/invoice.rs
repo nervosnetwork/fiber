@@ -223,7 +223,8 @@ impl<S: crate::rpc_scope::RpcBackendStore> InvoiceRpcServerImpl<S> {
         Ok(self.for_scope(&self.backend.resolve(extensions).await?))
     }
 
-    /// Resolve a query target that may name a tenant explicitly.
+    /// Resolve a store-only query target that may name a tenant explicitly
+    /// without activating cold tenant runtimes.
     #[cfg(not(target_arch = "wasm32"))]
     async fn backend_for_query(
         &self,
@@ -233,7 +234,7 @@ impl<S: crate::rpc_scope::RpcBackendStore> InvoiceRpcServerImpl<S> {
         Ok(self.for_scope(
             &self
                 .backend
-                .resolve_query(extensions, requested_tenant)
+                .resolve_store_query(extensions, requested_tenant)
                 .await?,
         ))
     }
@@ -355,9 +356,15 @@ where
         extensions: &Extensions,
         params: ListInvoicesParams,
     ) -> Result<ListInvoicesResult, ErrorObjectOwned> {
-        self.backend_for_query(extensions, params.tenant_id.as_deref())
-            .await?
-            .list_invoices(params)
+        validate_list_invoices_params(&params)?;
+        let backend = self
+            .backend_for_query(extensions, params.tenant_id.as_deref())
+            .await?;
+        let params = ListInvoicesParams {
+            tenant_id: None,
+            ..params
+        };
+        backend.list_invoices(params)
     }
 
     /// Cancels an `Open` or `Expired` invoice. A `Received` invoice can also be cancelled
@@ -618,28 +625,13 @@ where
     ) -> Result<ListInvoicesResult, ErrorObjectOwned> {
         const BATCH_SIZE: usize = 100;
         const MAX_SCAN: usize = 1_000;
-        let limit = params.limit.unwrap_or(15).min(500) as usize;
-        if limit == 0 {
-            return Err(rpc_error("limit must be positive"));
+        if params.tenant_id.is_some() {
+            return Err(rpc_error(
+                "tenant_id is only supported by the native list_invoices RPC",
+            ));
         }
-        if let (Some(start), Some(end)) = (params.created_at_start, params.created_at_end) {
-            if start > end {
-                return Err(rpc_error("created_at_start must not exceed created_at_end"));
-            }
-        }
-        let statuses = params
-            .statuses
-            .map(|values| values.into_iter().collect::<HashSet<_>>());
-        if statuses.as_ref().is_some_and(HashSet::is_empty) {
-            return Err(rpc_error("statuses must not be empty"));
-        }
-        let order = params.order.unwrap_or_default();
+        let (limit, statuses, order, mut after) = validate_list_invoices_params(&params)?;
         let descending = order == SortOrder::Desc;
-        let mut after = params
-            .after
-            .as_ref()
-            .map(|cursor| decode_invoice_list_cursor(cursor, order))
-            .transpose()?;
 
         let filtered = statuses.is_some();
         let mut invoices = Vec::with_capacity(limit);
@@ -654,7 +646,7 @@ where
             } else {
                 BATCH_SIZE
             };
-            let batch = self
+            let (batch, last_scanned, exhausted) = self
                 .store
                 .get_invoices_by_created_at(
                     batch_size,
@@ -664,9 +656,7 @@ where
                     descending,
                 )
                 .rpc_err()?;
-            let exhausted = batch.len() < batch_size;
-            for (invoice, stored_status) in batch {
-                let cursor = (invoice.data.timestamp, *invoice.payment_hash());
+            for (cursor, invoice, stored_status) in batch {
                 let status = effective_invoice_status(&invoice, stored_status);
                 if statuses
                     .as_ref()
@@ -688,6 +678,9 @@ where
             if exhausted {
                 after = None;
                 break;
+            }
+            if let Some(cursor) = last_scanned {
+                after = Some(cursor);
             }
             if invoices.len() == limit {
                 break;
@@ -748,4 +741,41 @@ where
 
         handle_actor_call!(fiber_actor, message, params).map(|_| SettleInvoiceResult {})
     }
+}
+
+#[allow(clippy::type_complexity)]
+fn validate_list_invoices_params(
+    params: &ListInvoicesParams,
+) -> Result<
+    (
+        usize,
+        Option<HashSet<fiber_json_types::CkbInvoiceStatus>>,
+        SortOrder,
+        Option<(u128, fiber_types::Hash256)>,
+    ),
+    ErrorObjectOwned,
+> {
+    let limit = params.limit.unwrap_or(15).min(500) as usize;
+    if limit == 0 {
+        return Err(rpc_error("limit must be positive"));
+    }
+    if let (Some(start), Some(end)) = (params.created_at_start, params.created_at_end) {
+        if start > end {
+            return Err(rpc_error("created_at_start must not exceed created_at_end"));
+        }
+    }
+    let statuses = params
+        .statuses
+        .as_ref()
+        .map(|values| values.iter().copied().collect::<HashSet<_>>());
+    if statuses.as_ref().is_some_and(HashSet::is_empty) {
+        return Err(rpc_error("statuses must not be empty"));
+    }
+    let order = params.order.unwrap_or_default();
+    let after = params
+        .after
+        .as_ref()
+        .map(|cursor| decode_invoice_list_cursor(cursor, order))
+        .transpose()?;
+    Ok((limit, statuses, order, after))
 }
