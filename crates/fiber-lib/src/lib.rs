@@ -89,6 +89,79 @@ pub fn now_timestamp_as_millis_u64() -> u64 {
         .as_millis() as u64
 }
 
+/// Returns a strictly monotonic Unix timestamp in milliseconds relative to `prev`
+/// within the gossip future-drift window (`MAX_BROADCAST_MESSAGE_TIMESTAMP_DRIFT_MILLIS`).
+///
+/// - If `prev` is ahead of `now` such that `prev + 1 <= now + MAX_BROADCAST_MESSAGE_TIMESTAMP_DRIFT_MILLIS`
+///   (e.g. a small NTP step-back after peers already accepted `prev`), advances to `prev + 1`
+///   so newly signed messages supersede `prev` instead of being discarded as stale.
+/// - If `prev + 1` would exceed `now + MAX_BROADCAST_MESSAGE_TIMESTAMP_DRIFT_MILLIS` (e.g. the
+///   host recovered from a large forward clock skew where peers already rejected `prev`),
+///   falls back to `now` rather than emitting un-gossipable future timestamps.
+pub(crate) fn next_monotonic_timestamp_ms(prev: Option<u64>) -> u64 {
+    next_monotonic_timestamp_ms_at(now_timestamp_as_millis_u64(), prev)
+}
+
+pub(crate) fn next_monotonic_timestamp_ms_at(now: u64, prev: Option<u64>) -> u64 {
+    let max_ts = now.saturating_add(fiber::gossip::MAX_BROADCAST_MESSAGE_TIMESTAMP_DRIFT_MILLIS);
+    match prev {
+        Some(prev) if prev > 0 => match prev.checked_add(1) {
+            Some(next) => {
+                let candidate = now.max(next);
+                if candidate <= max_ts {
+                    candidate
+                } else {
+                    now
+                }
+            }
+            None => now,
+        },
+        _ => now,
+    }
+}
+
+/// Returns a strictly monotonic parity-aligned `ChannelUpdate` timestamp in milliseconds.
+///
+/// `UPDATE_OF_NODE1` forces even timestamps (`& !1`) and `UPDATE_OF_NODE2` forces odd
+/// timestamps (`| 1`). Computing parity *before* comparing against the inclusive drift
+/// ceiling `now + MAX_BROADCAST_MESSAGE_TIMESTAMP_DRIFT_MILLIS` ensures:
+/// - `UPDATE_OF_NODE1` never masks `prev + 1` back onto an even `prev`, and
+/// - `UPDATE_OF_NODE2` never overshoots `now + MAX_BROADCAST_MESSAGE_TIMESTAMP_DRIFT_MILLIS`
+///   into `MessageTooNew`.
+pub(crate) fn next_monotonic_channel_update_timestamp_ms(prev: Option<u64>, is_node1: bool) -> u64 {
+    next_monotonic_channel_update_timestamp_ms_at(now_timestamp_as_millis_u64(), prev, is_node1)
+}
+
+pub(crate) fn next_monotonic_channel_update_timestamp_ms_at(
+    now: u64,
+    prev: Option<u64>,
+    is_node1: bool,
+) -> u64 {
+    let max_ts = now.saturating_add(fiber::gossip::MAX_BROADCAST_MESSAGE_TIMESTAMP_DRIFT_MILLIS);
+    let now_with_parity = if is_node1 { now & !1u64 } else { now | 1u64 };
+    match prev {
+        Some(prev) if prev > 0 => {
+            let next_with_parity = if is_node1 {
+                prev.checked_add(2).map(|t| t & !1u64)
+            } else {
+                prev.checked_add(1).map(|t| t | 1u64)
+            };
+            match next_with_parity {
+                Some(next) => {
+                    let candidate = now_with_parity.max(next);
+                    if candidate <= max_ts {
+                        candidate
+                    } else {
+                        now_with_parity
+                    }
+                }
+                None => now_with_parity,
+            }
+        }
+        _ => now_with_parity,
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static MOCKED_TIME: std::cell::RefCell<Option<u64>> = const { std::cell::RefCell::new(None) };
