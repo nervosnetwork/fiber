@@ -4024,7 +4024,7 @@ async fn test_node_announcement_timestamp_stays_monotonic_after_clock_step_back(
 async fn test_node_announcement_does_not_cache_stale_drift_fallback() {
     use crate::fiber::network::LocalInfoKind;
     use fiber_store::StorageBackend;
-    use fiber_types::schema::BROADCAST_MESSAGE_PREFIX;
+    use fiber_types::schema::{BROADCAST_MESSAGE_PREFIX, BROADCAST_MESSAGE_TIMESTAMP_PREFIX};
 
     init_tracing();
     let node = NetworkNode::new_with_node_name("fallback-na-cache-node").await;
@@ -4051,19 +4051,34 @@ async fn test_node_announcement_does_not_cache_stale_drift_fallback() {
             PublicNetworkCommand::UpdateFeatures(FeatureVector::default()),
         ))
         .expect("network actor alive");
-    // Synchronize with NetworkActor so UpdateFeatures has finished executing.
-    let _ = ractor::call!(node.network_actor, |reply| {
-        NetworkActorMessage::new_command(PublicNetworkCommand::NodeInfo((), reply))
-    })
-    .expect("network actor alive");
+    // Synchronize three times with NetworkActor's FIFO mailbox:
+    // 1. UpdateFeatures clears the cache and self-enqueues BroadcastLocalInfo.
+    // 2. BroadcastLocalInfo runs get_or_create_new_node_announcement_message() against
+    //    `far_future_announcement` and self-enqueues BroadcastMessages.
+    // 3. BroadcastMessages forwards the fallback announcement to GossipActor.
+    for _ in 0..3 {
+        let _ = ractor::call!(node.network_actor, |reply| {
+            NetworkActorMessage::new_command(PublicNetworkCommand::NodeInfo((), reply))
+        })
+        .expect("network actor alive");
+    }
+    assert_eq!(
+        node.store
+            .get_latest_node_announcement_timestamp(&node.pubkey),
+        Some(far_future_ts),
+        "far_future_announcement should still be the stored row after drift fallback"
+    );
     let after_fallback_ts = now_timestamp_as_millis_u64();
 
-    // Simulate the clock having caught up past the prior announcement by replacing the
-    // far-future store row with a row at `after_fallback_ts`. If the fallback announcement
-    // (timestamp <= after_fallback_ts) had been cached for 1 hour, BroadcastLocalInfo
-    // would keep returning it and the store timestamp would never advance past `after_fallback_ts`.
-    for (key, _) in node.store.prefix_iterator(vec![BROADCAST_MESSAGE_PREFIX]) {
-        node.store.delete(key);
+    // Simulate the clock having caught up past the prior announcement by clearing both
+    // broadcast message and timestamp index rows, then saving a row at `after_fallback_ts`.
+    // If the fallback announcement (timestamp <= after_fallback_ts) had been cached for
+    // 1 hour, BroadcastLocalInfo would keep returning it and the store timestamp would
+    // never advance past `after_fallback_ts`.
+    for prefix in [BROADCAST_MESSAGE_PREFIX, BROADCAST_MESSAGE_TIMESTAMP_PREFIX] {
+        for (key, _) in node.store.prefix_iterator(vec![prefix]) {
+            node.store.delete(key);
+        }
     }
     let caught_up_announcement = NodeAnnouncement::new_signed(
         Default::default(),
@@ -4077,6 +4092,12 @@ async fn test_node_announcement_does_not_cache_stale_drift_fallback() {
         env!("CARGO_PKG_VERSION").to_string(),
     );
     node.store.save_node_announcement(caught_up_announcement);
+    assert_eq!(
+        node.store
+            .get_latest_node_announcement_timestamp(&node.pubkey),
+        Some(after_fallback_ts),
+        "store timestamp should be reset to after_fallback_ts"
+    );
 
     tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
     node.network_actor
@@ -4085,13 +4106,13 @@ async fn test_node_announcement_does_not_cache_stale_drift_fallback() {
         ))
         .expect("network actor alive");
 
-    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(2);
     loop {
         if let Some(latest_ts) = node
             .store
             .get_latest_node_announcement_timestamp(&node.pubkey)
         {
-            if latest_ts > after_fallback_ts {
+            if latest_ts > after_fallback_ts && latest_ts < far_future_ts {
                 break;
             }
         }
