@@ -7955,10 +7955,15 @@ impl ChannelActorState {
         fee_rate: FeeRate,
         close_script: &Script,
     ) -> ProcessingChannelResult {
+        let remote_close_script = self
+            .remote_shutdown_info
+            .as_ref()
+            .map(|info| info.close_script.clone())
+            .unwrap_or_else(|| self.get_remote_shutdown_script());
         self.check_shutdown_fee_rate_with_remote_script(
             fee_rate,
             close_script,
-            &self.get_remote_shutdown_script(),
+            &remote_close_script,
         )
     }
 
@@ -7984,8 +7989,18 @@ impl ChannelActorState {
         let occupied_capacity =
             occupied_capacity(close_script, &self.funding_udt_type_script)?.as_u64();
         let available_max_fee = if self.funding_udt_type_script.is_none() {
+            let pending_offered = self.get_offered_tlc_balance()?;
+            let available_local_amount = self
+                .to_local_amount
+                .checked_sub(pending_offered)
+                .ok_or_else(|| {
+                    ProcessingChannelError::InvalidParameter(format!(
+                        "Local balance {} is less than inflight offered TLC balance {}",
+                        self.to_local_amount, pending_offered
+                    ))
+                })?;
             Self::checked_ckb_amount_with_reserved(
-                self.to_local_amount,
+                available_local_amount,
                 self.local_reserved_ckb_amount,
                 "Local shutdown",
             )?
@@ -8979,13 +8994,15 @@ impl ChannelActorState {
         if crate::rpc::channel::validate_packed_script_hash_type(remote_close_script).is_err() {
             return false;
         }
+        let local_close_script = self
+            .local_shutdown_info
+            .as_ref()
+            .map(|info| info.close_script.clone())
+            .unwrap_or_else(|| self.get_local_shutdown_script());
         let remote_shutdown_fee = match checked_calculate_shutdown_tx_fee(
             remote_fee_rate,
             &self.funding_udt_type_script,
-            (
-                remote_close_script.clone(),
-                self.get_local_shutdown_script(),
-            ),
+            (remote_close_script.clone(), local_close_script),
         ) {
             Ok(fee) => fee,
             Err(_) => return false,
@@ -8996,8 +9013,17 @@ impl ChannelActorState {
                 Err(_) => return false,
             };
         let remote_available_max_fee = if self.funding_udt_type_script.is_none() {
+            let pending_received = match self.get_received_tlc_balance() {
+                Ok(balance) => balance,
+                Err(_) => return false,
+            };
+            let available_remote_amount = match self.to_remote_amount.checked_sub(pending_received)
+            {
+                Some(amount) => amount,
+                None => return false,
+            };
             match Self::checked_ckb_amount_with_reserved(
-                self.to_remote_amount,
+                available_remote_amount,
                 self.remote_reserved_ckb_amount,
                 "Remote shutdown",
             ) {
@@ -10449,6 +10475,57 @@ impl ChannelActorState {
             local_shutdown_fee, remote_shutdown_fee
         );
 
+        let local_occupied_capacity =
+            occupied_capacity(&local_shutdown_script, &self.funding_udt_type_script)?.as_u64();
+        let remote_occupied_capacity =
+            occupied_capacity(&remote_shutdown_script, &self.funding_udt_type_script)?.as_u64();
+
+        let (local_capacity, remote_capacity) = if self.funding_udt_type_script.is_some() {
+            let local_capacity = checked_sub_u64(
+                self.local_reserved_ckb_amount,
+                local_shutdown_fee,
+                "Local reserved CKB",
+            )?;
+            let remote_capacity = checked_sub_u64(
+                self.remote_reserved_ckb_amount,
+                remote_shutdown_fee,
+                "Remote reserved CKB",
+            )?;
+            (local_capacity, remote_capacity)
+        } else {
+            let local_value = checked_sub_u64(
+                Self::checked_ckb_amount_with_reserved(
+                    self.to_local_amount,
+                    self.local_reserved_ckb_amount,
+                    "Local shutdown",
+                )?,
+                local_shutdown_fee,
+                "Local shutdown",
+            )?;
+            let remote_value = checked_sub_u64(
+                Self::checked_ckb_amount_with_reserved(
+                    self.to_remote_amount,
+                    self.remote_reserved_ckb_amount,
+                    "Remote shutdown",
+                )?,
+                remote_shutdown_fee,
+                "Remote shutdown",
+            )?;
+            (local_value, remote_value)
+        };
+        if local_capacity < local_occupied_capacity {
+            return Err(ProcessingChannelError::InvalidParameter(format!(
+                "Local shutdown capacity {} is less than occupied capacity {}",
+                local_capacity, local_occupied_capacity
+            )));
+        }
+        if remote_capacity < remote_occupied_capacity {
+            return Err(ProcessingChannelError::InvalidParameter(format!(
+                "Remote shutdown capacity {} is less than occupied capacity {}",
+                remote_capacity, remote_occupied_capacity
+            )));
+        }
+
         let cell_deps = get_cell_deps(vec![Contract::FundingLock], &self.funding_udt_type_script)
             .await
             .map_err(|e| ProcessingChannelError::InternalError(e.to_string()))?;
@@ -10463,12 +10540,6 @@ impl ChannelActorState {
                 "shutdown UDT local_amount: {}, remote_amount: {}",
                 self.to_local_amount, self.to_remote_amount
             );
-
-            let local_capacity: u64 = checked_sub_u64(
-                self.local_reserved_ckb_amount,
-                local_shutdown_fee,
-                "Local reserved CKB",
-            )?;
             debug!(
                 "shutdown_tx local_capacity: {} - {} = {}",
                 self.local_reserved_ckb_amount, local_shutdown_fee, local_capacity
@@ -10480,11 +10551,6 @@ impl ChannelActorState {
                 .build();
             let to_local_output_data = self.to_local_amount.to_le_bytes().pack();
 
-            let remote_capacity: u64 = checked_sub_u64(
-                self.remote_reserved_ckb_amount,
-                remote_shutdown_fee,
-                "Remote reserved CKB",
-            )?;
             debug!(
                 "shutdown_tx remote_capacity: {} - {} = {}",
                 self.remote_reserved_ckb_amount, remote_shutdown_fee, remote_capacity
@@ -10510,34 +10576,16 @@ impl ChannelActorState {
                 self.to_local_amount, local_shutdown_fee,
                 self.to_remote_amount, remote_shutdown_fee
             );
-            let local_value = checked_sub_u64(
-                Self::checked_ckb_amount_with_reserved(
-                    self.to_local_amount,
-                    self.local_reserved_ckb_amount,
-                    "Local shutdown",
-                )?,
-                local_shutdown_fee,
-                "Local shutdown",
-            )?;
-            let remote_value = checked_sub_u64(
-                Self::checked_ckb_amount_with_reserved(
-                    self.to_remote_amount,
-                    self.remote_reserved_ckb_amount,
-                    "Remote shutdown",
-                )?,
-                remote_shutdown_fee,
-                "Remote shutdown",
-            )?;
             debug!(
                 "Building shutdown transaction with values: local {}, remote {}",
-                local_value, remote_value
+                local_capacity, remote_capacity
             );
             let to_local_output = CellOutput::new_builder()
-                .capacity(local_value)
+                .capacity(local_capacity)
                 .lock(local_shutdown_script)
                 .build();
             let to_remote_output = CellOutput::new_builder()
-                .capacity(remote_value)
+                .capacity(remote_capacity)
                 .lock(remote_shutdown_script)
                 .build();
             let outputs = self.order_things_for_musig2(to_local_output, to_remote_output);

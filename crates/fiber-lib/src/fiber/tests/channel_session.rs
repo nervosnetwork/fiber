@@ -7298,3 +7298,262 @@ async fn test_v2_force_close_during_ready_keeps_restart_state_valid() {
     network.stop(None);
     task.await.unwrap();
 }
+
+#[tokio::test]
+async fn test_shutdown_fee_validation_accounts_for_inflight_tlcs() {
+    use ckb_types::core::FeeRate;
+    use ckb_types::packed::Script;
+    use fiber_types::{
+        AppliedFlags, CommitmentNumbers, HashAlgorithm, InboundTlcStatus, OutboundTlcStatus,
+        ShutdownInfo, TlcInfo, TlcStatus, NO_SHARED_SECRET,
+    };
+
+    let (mut a, mut b, id) =
+        create_nodes_with_established_channel(100_000_000_000, 100_000_000_000, false).await;
+    let mut sa = a.get_channel_actor_state(id);
+    let mut sb = b.get_channel_actor_state(id);
+    b.stop().await;
+    a.stop().await;
+
+    let local_script = sa.get_local_shutdown_script();
+    let remote_script = sa.get_remote_shutdown_script();
+    let occupied = super::occupied_capacity(&local_script, &None)
+        .unwrap()
+        .as_u64();
+    let locked_amount = sa.to_local_amount;
+    assert_eq!(sb.to_remote_amount, locked_amount);
+    let reserved_slack = sa.local_reserved_ckb_amount - occupied;
+
+    // Lock the entire local (on sa) / remote (on sb) balance in an in-flight TLC.
+    let payment_hash = crate::gen_rand_sha256_hash();
+    sa.tlc_state.add_offered_tlc(TlcInfo {
+        upstream_tlc_key: None,
+        tlc_id: TLCId::Offered(0),
+        status: TlcStatus::Outbound(OutboundTlcStatus::Committed),
+        amount: locked_amount,
+        payment_hash,
+        attempt_id: None,
+        expiry: now_timestamp_as_millis_u64() + 600_000,
+        hash_algorithm: HashAlgorithm::CkbHash,
+        onion_packet: None,
+        shared_secret: NO_SHARED_SECRET,
+        is_trampoline_hop: false,
+        created_at: CommitmentNumbers::default(),
+        removed_reason: None,
+        forwarding_tlc: None,
+        removed_confirmed_at: None,
+        applied_flags: AppliedFlags::empty(),
+        total_amount: None,
+        payment_secret: None,
+    });
+    sb.tlc_state.add_received_tlc(TlcInfo {
+        upstream_tlc_key: None,
+        tlc_id: TLCId::Received(0),
+        status: TlcStatus::Inbound(InboundTlcStatus::Committed),
+        amount: locked_amount,
+        payment_hash,
+        attempt_id: None,
+        expiry: now_timestamp_as_millis_u64() + 600_000,
+        hash_algorithm: HashAlgorithm::CkbHash,
+        onion_packet: None,
+        shared_secret: NO_SHARED_SECRET,
+        is_trampoline_hop: false,
+        created_at: CommitmentNumbers::default(),
+        removed_reason: None,
+        forwarding_tlc: None,
+        removed_confirmed_at: None,
+        applied_flags: AppliedFlags::empty(),
+        total_amount: None,
+        payment_secret: None,
+    });
+
+    // Pick a fee rate whose shutdown fee exceeds the reserved slack (so it cannot be paid once
+    // the in-flight TLC settles), while staying well below the total raw balance + slack.
+    let base_fee = super::checked_calculate_shutdown_tx_fee(
+        1000,
+        &None,
+        (remote_script.clone(), local_script.clone()),
+    )
+    .unwrap();
+    let fee_rate_u64 = 1000 * ((reserved_slack / base_fee) + 2);
+    let fee_rate = FeeRate::from_u64(fee_rate_u64);
+    let fee = super::checked_calculate_shutdown_tx_fee(
+        fee_rate_u64,
+        &None,
+        (remote_script.clone(), local_script.clone()),
+    )
+    .unwrap();
+    assert!(fee > reserved_slack);
+    assert!(fee <= locked_amount as u64 + reserved_slack);
+
+    assert!(
+        sa.check_shutdown_fee_rate(fee_rate, &local_script).is_err(),
+        "local shutdown fee check must subtract in-flight offered TLC balance"
+    );
+    assert!(
+        !sb.check_shutdown_fee_valid(&local_script, fee_rate_u64),
+        "remote shutdown fee check must subtract in-flight received TLC balance"
+    );
+
+    // Once the in-flight TLC is removed without reducing balance (simulating a failure),
+    // both fee checks pass.
+    sa.tlc_state.apply_remove_tlc(TLCId::Offered(0));
+    sb.tlc_state.apply_remove_tlc(TLCId::Received(0));
+    assert!(sa.check_shutdown_fee_rate(fee_rate, &local_script).is_ok());
+    assert!(sb.check_shutdown_fee_valid(&local_script, fee_rate_u64));
+
+    // When `local_shutdown_info.close_script` is larger than the default shutdown script,
+    // `check_shutdown_fee_valid` must calculate the fee against the negotiated script.
+    let long_script = Script::new_builder().args(vec![1u8; 500].pack()).build();
+    let max_fee = sb.to_remote_amount as u64 + sb.remote_reserved_ckb_amount - occupied;
+    let short_unit_fee = super::checked_calculate_shutdown_tx_fee(
+        1_000,
+        &None,
+        (local_script.clone(), sb.get_local_shutdown_script()),
+    )
+    .unwrap();
+    let long_unit_fee = super::checked_calculate_shutdown_tx_fee(
+        1_000,
+        &None,
+        (local_script.clone(), long_script.clone()),
+    )
+    .unwrap();
+    assert!(long_unit_fee > short_unit_fee);
+    let borderline_rate = (max_fee as u128 * 1_000 / short_unit_fee as u128) as u64;
+    let short_fee = super::checked_calculate_shutdown_tx_fee(
+        borderline_rate,
+        &None,
+        (local_script.clone(), sb.get_local_shutdown_script()),
+    )
+    .unwrap();
+    let long_fee = super::checked_calculate_shutdown_tx_fee(
+        borderline_rate,
+        &None,
+        (local_script.clone(), long_script.clone()),
+    )
+    .unwrap();
+    assert!(short_fee <= max_fee && long_fee > max_fee);
+    sb.local_shutdown_info = Some(ShutdownInfo {
+        close_script: long_script,
+        fee_rate: sb.commitment_fee_rate,
+        signature: None,
+    });
+    assert!(
+        !sb.check_shutdown_fee_valid(&local_script, borderline_rate),
+        "check_shutdown_fee_valid must use local_shutdown_info.close_script"
+    );
+}
+
+#[tokio::test]
+async fn test_build_shutdown_tx_rejects_output_below_occupied_capacity() {
+    use ckb_types::packed::Script;
+    use fiber_types::ShutdownInfo;
+
+    let (mut a, mut b, id) =
+        create_nodes_with_established_channel(100_000_000_000, 100_000_000_000, false).await;
+    let mut sa = a.get_channel_actor_state(id);
+    b.stop().await;
+    a.stop().await;
+
+    let local_script = sa.get_local_shutdown_script();
+    let remote_script = sa.get_remote_shutdown_script();
+    sa.to_local_amount = 0;
+    sa.to_remote_amount = 0;
+
+    // Helper: pick a fee_rate such that `reserved - fee` is positive yet strictly < occupied.
+    let fee_rate_below_occupied = |reserved: u64, occupied: u64, udt: &Option<Script>| {
+        let unit_fee = super::checked_calculate_shutdown_tx_fee(
+            1_000,
+            udt,
+            (remote_script.clone(), local_script.clone()),
+        )
+        .unwrap();
+        let target_fee = (reserved - occupied) + 1;
+        let rate = target_fee.saturating_mul(1_000).div_ceil(unit_fee);
+        let actual_fee = super::checked_calculate_shutdown_tx_fee(
+            rate,
+            udt,
+            (remote_script.clone(), local_script.clone()),
+        )
+        .unwrap();
+        assert!(actual_fee < reserved && reserved - actual_fee < occupied);
+        rate
+    };
+
+    // Case 1: CKB local output below occupied capacity.
+    let ckb_occupied = super::occupied_capacity(&local_script, &None)
+        .unwrap()
+        .as_u64();
+    let bad_local_rate = fee_rate_below_occupied(sa.local_reserved_ckb_amount, ckb_occupied, &None);
+    sa.local_shutdown_info = Some(ShutdownInfo {
+        close_script: local_script.clone(),
+        fee_rate: bad_local_rate,
+        signature: None,
+    });
+    sa.remote_shutdown_info = Some(ShutdownInfo {
+        close_script: remote_script.clone(),
+        fee_rate: 0,
+        signature: None,
+    });
+    let err = sa
+        .build_shutdown_tx()
+        .await
+        .expect_err("CKB local output below occupied capacity must be rejected");
+    assert!(
+        err.to_string().contains("occupied capacity"),
+        "unexpected error: {err}"
+    );
+
+    // Case 2: CKB remote output below occupied capacity.
+    let ckb_remote_occupied = super::occupied_capacity(&remote_script, &None)
+        .unwrap()
+        .as_u64();
+    let bad_remote_rate =
+        fee_rate_below_occupied(sa.remote_reserved_ckb_amount, ckb_remote_occupied, &None);
+    sa.local_shutdown_info = Some(ShutdownInfo {
+        close_script: local_script.clone(),
+        fee_rate: 0,
+        signature: None,
+    });
+    sa.remote_shutdown_info = Some(ShutdownInfo {
+        close_script: remote_script.clone(),
+        fee_rate: bad_remote_rate,
+        signature: None,
+    });
+    let err = sa
+        .build_shutdown_tx()
+        .await
+        .expect_err("CKB remote output below occupied capacity must be rejected");
+    assert!(
+        err.to_string().contains("occupied capacity"),
+        "unexpected error: {err}"
+    );
+
+    // Case 3: UDT output below occupied capacity.
+    let udt = Some(Script::default());
+    let udt_occupied = super::occupied_capacity(&local_script, &udt)
+        .unwrap()
+        .as_u64();
+    sa.funding_udt_type_script = udt.clone();
+    sa.local_reserved_ckb_amount = udt_occupied + 1_000_000;
+    sa.remote_reserved_ckb_amount = udt_occupied + 1_000_000;
+    let bad_udt_rate = fee_rate_below_occupied(sa.local_reserved_ckb_amount, udt_occupied, &udt);
+    sa.local_shutdown_info = Some(ShutdownInfo {
+        close_script: local_script,
+        fee_rate: bad_udt_rate,
+        signature: None,
+    });
+    sa.remote_shutdown_info = Some(ShutdownInfo {
+        close_script: remote_script,
+        fee_rate: 0,
+        signature: None,
+    });
+    let err = sa
+        .build_shutdown_tx()
+        .await
+        .expect_err("UDT local output below occupied capacity must be rejected");
+    assert!(
+        err.to_string().contains("occupied capacity"),
+        "unexpected error: {err}"
+    );
+}
