@@ -2157,7 +2157,9 @@ where
             &payment_data.channel_stats,
             payment_data.allow_mpp(),
         ) {
-            Ok(p) => Ok(p.last().expect("must got hop").amount_received),
+            // Max-capacity search propagates `min(cur_capacity, edge_capacity)` backwards
+            // from target to source, so the first hop holds the full-path bottleneck.
+            Ok(p) => Ok(p.first().expect("must got hop").amount_received),
             Err(err) => Err(err),
         }
     }
@@ -2825,7 +2827,7 @@ where
         let is_max_capacity_search = amount.is_none();
         let search_amount = amount.unwrap_or(0);
 
-        if !route_to_self && !is_max_capacity_search {
+        if !route_to_self {
             // The calculation of probability and distance requires a capacity of the channel.
             // We don't know the capacity of the channels in the hop hints. We just assume that the capacity
             // of these channels is sufficiently large.
@@ -2847,6 +2849,55 @@ where
             });
 
             for hint in filtered_hints {
+                let incoming_tlc_expiry = expiry
+                    .checked_add(hint.tlc_expiry_delta)
+                    .ok_or_else(|| {
+                        PathFindError::Overflow(format!(
+                            "hop hint tlc_expiry_delta overflow: final_tlc_expiry_delta {} + hop_hint_tlc_expiry_delta {}",
+                            expiry, hint.tlc_expiry_delta
+                        ))
+                    })?;
+                if incoming_tlc_expiry > tlc_expiry_limit {
+                    debug!(
+                        "skip hop hint because incoming tlc expiry {} exceeds limit {}: {:?}",
+                        incoming_tlc_expiry, tlc_expiry_limit, hint
+                    );
+                    continue;
+                }
+
+                if is_max_capacity_search {
+                    let should_update = match distances.get(&hint.pubkey) {
+                        Some(old) => {
+                            sufficiently_large_capacity > old.weight
+                                || (sufficiently_large_capacity == old.weight
+                                    && incoming_tlc_expiry < old.incoming_tlc_expiry)
+                        }
+                        None => true,
+                    };
+                    if should_update {
+                        let new_node = NodeHeapElement {
+                            node_id: hint.pubkey,
+                            weight: sufficiently_large_capacity,
+                            distance: u128::MAX - sufficiently_large_capacity,
+                            amount_to_send: sufficiently_large_capacity,
+                            tlc_min_value: 0,
+                            incoming_tlc_expiry,
+                            fee_charged: 0,
+                            probability: 1.0,
+                            pending_count: 0,
+                            next_hop: Some(RouterHop {
+                                target,
+                                channel_outpoint: hint.channel_outpoint.clone(),
+                                amount_received: sufficiently_large_capacity,
+                                incoming_tlc_expiry: expiry,
+                            }),
+                        };
+                        distances.insert(hint.pubkey, new_node.clone());
+                        nodes_heap.push_or_fix(new_node);
+                    }
+                    continue;
+                }
+
                 // Say we have a payment path A -- channel 1 --> B -- channel 2 --> C.
                 // For now, all the fees that B will receive are calculated based on the fee rate B sets in channel 1.
                 // We didn't use the outbound fees for B in channel 2 at all. This is different from lnd,
@@ -2860,22 +2911,6 @@ where
                         ))
                     },
                 )?;
-                let incoming_tlc_expiry =
-                    expiry
-                        .checked_add(hint.tlc_expiry_delta)
-                        .ok_or_else(|| {
-                            PathFindError::Overflow(format!(
-                                "hop hint tlc_expiry_delta overflow: final_tlc_expiry_delta {} + hop_hint_tlc_expiry_delta {}",
-                                expiry, hint.tlc_expiry_delta
-                            ))
-                        })?;
-                if incoming_tlc_expiry > tlc_expiry_limit {
-                    debug!(
-                        "skip hop hint because incoming tlc expiry {} exceeds limit {}: {:?}",
-                        incoming_tlc_expiry, tlc_expiry_limit, hint
-                    );
-                    continue;
-                }
 
                 // hop hint is only used for private channels, we assume there is no tlc_min_value limit
                 let tlc_min_val = 0;

@@ -4612,3 +4612,185 @@ fn test_graph_fail_node_avoids_unattempted_public_and_owned_sibling_channels() {
         .get(&source)
         .is_some_and(|set| set.contains(&owned_ch2_outpoint)));
 }
+
+#[test]
+fn test_graph_find_path_max_capacity_returns_bottleneck() {
+    init_tracing();
+
+    let mut network = MockNetworkGraph::new(5);
+    let node1 = network.keys[1];
+    let node4 = network.keys[4];
+    network.set_source(node1);
+
+    // Case 1: Asymmetric single path 1 --(100)--> 2 --(1000)--> 4.
+    // Max-capacity must return the bottleneck (100), not the last hop (1000).
+    network.add_edge(1, 2, Some(100), Some(0));
+    network.add_edge(2, 4, Some(1000), Some(0));
+
+    let payment_data = SendPaymentDataBuilder::new(node4.into(), 50, Hash256::default())
+        .final_tlc_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .tlc_expiry_limit(MAX_PAYMENT_TLC_EXPIRY_LIMIT)
+        .max_fee_amount(Some(1000))
+        .allow_mpp(true)
+        .max_parts(Some(2))
+        .build()
+        .expect("valid payment data");
+    let payment_state = SendPaymentState::with_channel_stats(
+        payment_data,
+        GraphChannelStat::new(Some(network.graph.channel_stats())),
+    );
+    assert_eq!(
+        network
+            .graph
+            .find_path_max_capacity(&payment_state)
+            .unwrap(),
+        100
+    );
+
+    // Case 2: Alternative path 1 --(300)--> 3 --(400)--> 4.
+    // Max-capacity must return the wider path's bottleneck (300), not 400 or 1000.
+    network.add_edge(1, 3, Some(300), Some(0));
+    network.add_edge(3, 4, Some(400), Some(0));
+
+    assert_eq!(
+        network
+            .graph
+            .find_path_max_capacity(&payment_state)
+            .unwrap(),
+        300
+    );
+}
+
+#[test]
+fn test_graph_find_path_max_capacity_with_hop_hints() {
+    init_tracing();
+
+    let mut network = MockNetworkGraph::new(5);
+    let node1 = network.keys[1];
+    let node2 = network.keys[2];
+    let node3 = network.keys[3];
+    network.set_source(node1);
+
+    // Case 1: 2-hop path where the last hop is only known via a private hop hint.
+    network.add_edge(1, 2, Some(500), Some(0));
+    let hinted_channel_1 = OutPoint::from_slice(&[41; 36]).unwrap();
+    let payment_data = SendPaymentDataBuilder::new(node3.into(), 100, Hash256::default())
+        .final_tlc_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .tlc_expiry_limit(MAX_PAYMENT_TLC_EXPIRY_LIMIT)
+        .max_fee_amount(Some(1000))
+        .allow_mpp(true)
+        .max_parts(Some(2))
+        .hop_hints(vec![HopHint {
+            pubkey: node2.into(),
+            channel_outpoint: hinted_channel_1.clone(),
+            fee_rate: 0,
+            tlc_expiry_delta: TLC_EXPIRY_DELTA_IN_TESTS,
+        }])
+        .build()
+        .expect("valid payment data");
+    let payment_state = SendPaymentState::with_channel_stats(
+        payment_data,
+        GraphChannelStat::new(Some(network.graph.channel_stats())),
+    );
+    // Must discover the hinted route and return the public prefix bottleneck (500), not u128::MAX.
+    assert_eq!(
+        network
+            .graph
+            .find_path_max_capacity(&payment_state)
+            .unwrap(),
+        500
+    );
+
+    // Case 2: Multiple hop hints from the same relay node where the first fits locally
+    // but exceeds the end-to-end expiry limit after traversing upstream hops.
+    let mut network2 = MockNetworkGraph::new(5);
+    let n1 = network2.keys[1];
+    let n2 = network2.keys[2];
+    let n3 = network2.keys[3];
+    network2.set_source(n1);
+    network2.graph.set_fixed_rand_expiry_delta(0);
+    network2.add_edge_with_config(
+        1,
+        4,
+        Some(500),
+        Some(0),
+        Some(0),
+        None,
+        None,
+        Some(TLC_EXPIRY_DELTA_IN_TESTS),
+    );
+    network2.add_edge_with_config(
+        4,
+        2,
+        Some(500),
+        Some(0),
+        Some(0),
+        None,
+        None,
+        Some(TLC_EXPIRY_DELTA_IN_TESTS),
+    );
+    let expiry_limit = FINAL_TLC_EXPIRY_DELTA_IN_TESTS + 3 * TLC_EXPIRY_DELTA_IN_TESTS;
+    let hinted_tight = OutPoint::from_slice(&[42; 36]).unwrap();
+    let hinted_wide = OutPoint::from_slice(&[43; 36]).unwrap();
+    let payment_data_2 = SendPaymentDataBuilder::new(n3.into(), 100, Hash256::default())
+        .final_tlc_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .tlc_expiry_limit(expiry_limit)
+        .max_fee_amount(Some(1000))
+        .allow_mpp(true)
+        .max_parts(Some(2))
+        .hop_hints(vec![
+            HopHint {
+                pubkey: n2.into(),
+                channel_outpoint: hinted_wide,
+                fee_rate: 0,
+                // Fits alone (final + 3*delta <= limit), but adding upstream hop 4->2 exceeds limit.
+                tlc_expiry_delta: 3 * TLC_EXPIRY_DELTA_IN_TESTS,
+            },
+            HopHint {
+                pubkey: n2.into(),
+                channel_outpoint: hinted_tight,
+                fee_rate: 0,
+                tlc_expiry_delta: TLC_EXPIRY_DELTA_IN_TESTS,
+            },
+        ])
+        .build()
+        .expect("valid payment data");
+    let payment_state_2 = SendPaymentState::with_channel_stats(
+        payment_data_2,
+        GraphChannelStat::new(Some(network2.graph.channel_stats())),
+    );
+    assert_eq!(
+        network2
+            .graph
+            .find_path_max_capacity(&payment_state_2)
+            .unwrap(),
+        500
+    );
+
+    // Case 3: Direct 1-hop private hint from source returns u128::MAX.
+    let payment_data_3 = SendPaymentDataBuilder::new(node3.into(), 100, Hash256::default())
+        .final_tlc_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .tlc_expiry_limit(MAX_PAYMENT_TLC_EXPIRY_LIMIT)
+        .max_fee_amount(Some(1000))
+        .allow_mpp(true)
+        .max_parts(Some(2))
+        .hop_hints(vec![HopHint {
+            pubkey: node1.into(),
+            channel_outpoint: OutPoint::from_slice(&[44; 36]).unwrap(),
+            fee_rate: 0,
+            tlc_expiry_delta: TLC_EXPIRY_DELTA_IN_TESTS,
+        }])
+        .build()
+        .expect("valid payment data");
+    let payment_state_3 = SendPaymentState::with_channel_stats(
+        payment_data_3,
+        GraphChannelStat::new(Some(network.graph.channel_stats())),
+    );
+    assert_eq!(
+        network
+            .graph
+            .find_path_max_capacity(&payment_state_3)
+            .unwrap(),
+        u128::MAX
+    );
+}
