@@ -1228,34 +1228,22 @@ async fn test_recover_failed_mpp_masks_offline_public_local_channel_until_online
     a.store.insert_attempt(retrying_shard.clone());
 
     // Stop peer B and restart A so `recover_persisted_payments` marks public local channel
-    // A-B offline in `NetworkGraph` and registers `session_key` in `pending_mpp_recoveries`.
+    // A-B offline in `NetworkGraph` and enters boot mode.
     b.stop().await;
     a.restart().await;
     a.connect_to(&mut d).await;
 
     // Deliver `FiberActorEvent::RetrySendPayment(session_key, Some(retrying_shard.id))`
-    // through `a.network_actor` (the exact event `ChannelReady(A-D)` emits). It must route
-    // through `RecoverFailedMpp(Some(id))`, skip offline public channel A-B, normalize the
-    // unroutable `Retrying` shard to `Failed` at zero `tried_times` cost, and defer cleanly.
+    // through `a.network_actor` (the exact event `ChannelReady(A-D)` emits). While A-B is
+    // still offline during boot, it must skip offline public channel A-B and defer cleanly
+    // without failing the session or consuming extra `tried_times`.
     a.network_actor
         .send_message(crate::fiber::NetworkActorMessage::new_event(
             FiberActorEvent::RetrySendPayment(session_key, Some(retrying_shard.id)),
         ))
         .expect("send RetrySendPayment");
 
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            if a.store
-                .get_attempt(session_key, retrying_shard.id)
-                .is_some_and(|attempt| attempt.status == AttemptStatus::Failed)
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("retrying shard should normalize to Failed while A-B is offline");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
     let deferred = a.store.get_payment_session(session_key).unwrap();
     assert_ne!(
@@ -1269,20 +1257,16 @@ async fn test_recover_failed_mpp_masks_offline_public_local_channel_until_online
             .unwrap()
             .tried_times,
         tried_before,
-        "normalizing Retrying to Failed must not consume extra retry budget"
+        "deferring Retrying during boot must not consume extra retry budget"
     );
     assert_eq!(
         deferred.attempts_count(),
         2,
         "offline public channel must not be selected for a new attempt"
     );
-    assert!(
-        super::can_recover_failed_mpp_part(&deferred, &a.store),
-        "normalized session must remain eligible for RecoverFailedMpp(None)"
-    );
 
     // Bring B back online and reconnect A <-> B <-> C; `OwnedChannelUpdateEvent::Up(A-B)`
-    // clears `offline_owned_channels` and `RecoverFailedMpp(None)` completes the payment.
+    // clears `offline_owned_channels`, completes boot, and completes the payment.
     b.start().await;
     b.connect_to(&mut c).await;
     a.connect_to(&mut b).await;
@@ -1659,9 +1643,7 @@ async fn test_closed_local_add_payment_tlc_updated_triggers_mpp_recovery() {
         .push_back(fiber_types::RetryableTlcOperation::AddTlc(command.clone()));
     a.store.insert_channel_actor_state(closed_state.clone());
 
-    // Session is NOT in pending_mpp_recoveries; CompleteClosedLocalAdd + draining
-    // retryable_tlc_operations + PaymentTlcUpdated must register and trigger
-    // RecoverFailedMpp(None) through FiberActor so A pays C.
+    // CompleteClosedLocalAdd schedules replacement MPP routing through PaymentActor so A pays C.
     let reply = ractor::call!(a.network_actor, |reply| {
         NetworkActorMessage::new_command(FiberActorCommand::CompleteClosedLocalAdd {
             channel_id: closed_channel_id,
@@ -2284,5 +2266,496 @@ async fn test_start_command_is_queued_before_an_expired_deadline() {
     assert_eq!(first.await.unwrap(), "RetrySendPayment");
     mailbox.stop(None);
     task.await.unwrap();
+    node.stop().await;
+}
+
+async fn assert_startup_replay_v2_remove_effect_recovers_mpp_after_delayed_reconnect(
+    persist_attempt_failed: bool,
+) {
+    use crate::invoice::{Currency, InvoiceBuilder};
+    use fiber_types::{
+        AddTlcCommand, AppliedFlags, OutboundTlcStatus, PeeledPaymentOnionPacket, TlcStatus,
+    };
+
+    // Network: A -- B -- C (failed route, B goes offline), A -- C (healthy alternate route).
+    let funding = (100_000_000_000, MIN_RESERVED_CKB);
+    let (nodes, channels) = create_n_nodes_network(
+        &[((0, 1), funding), ((1, 2), funding), ((0, 2), funding)],
+        3,
+    )
+    .await;
+    let [mut a, mut b, mut c] = nodes.try_into().expect("three nodes");
+    let ab_channel_id = channels[0];
+    let bc_channel_id = channels[1];
+    let ab_outpoint = a.get_channel_outpoint(&ab_channel_id).unwrap();
+    let bc_outpoint = b.get_channel_outpoint(&bc_channel_id).unwrap();
+    let ab_funding_tx: Hash256 = ab_outpoint.tx_hash().into();
+    let bc_funding_tx: Hash256 = bc_outpoint.tx_hash().into();
+
+    let preimage = crate::gen_rand_sha256_hash();
+    let invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(1_000))
+        .payment_preimage(preimage)
+        .payee_pub_key(c.pubkey.into())
+        .allow_mpp(true)
+        .payment_secret(crate::gen_rand_sha256_hash())
+        .build_with_sign(|hash| secp256k1::SECP256K1.sign_ecdsa_recoverable(hash, &c.private_key.0))
+        .unwrap();
+    c.insert_invoice(invoice.clone(), Some(preimage));
+
+    let request = super::SendPaymentCommand {
+        invoice: Some(invoice.to_string()),
+        max_parts: Some(2),
+        ..Default::default()
+    }
+    .build_send_payment_data(Currency::Fibd)
+    .unwrap();
+    let hash = request.payment_hash;
+    let session_key = request.session_key();
+    let mut session = PaymentSession::new_session(&a.store, request, 6);
+    session.set_inflight_status();
+    let mut attempt = session.new_attempt(
+        1,
+        a.pubkey,
+        c.pubkey,
+        vec![
+            PaymentHopData {
+                amount: 1_000,
+                next_hop: Some(b.pubkey),
+                funding_tx_hash: ab_funding_tx,
+                ..Default::default()
+            },
+            PaymentHopData {
+                amount: 1_000,
+                next_hop: Some(c.pubkey),
+                funding_tx_hash: bc_funding_tx,
+                ..Default::default()
+            },
+            PaymentHopData {
+                amount: 1_000,
+                ..Default::default()
+            },
+        ],
+    );
+    let secp = secp256k1::Secp256k1::new();
+    let (peeled, chosen_session_key) = PeeledPaymentOnionPacket::create_with_session_key_fn(
+        || Privkey::from(&[24; 32]),
+        attempt.route_hops.clone(),
+        Some(attempt.hash.as_ref().to_vec()),
+        &secp,
+    )
+    .expect("valid onion packet");
+    attempt
+        .session_key
+        .copy_from_slice(chosen_session_key.as_ref());
+    attempt.tried_times = attempt.try_limit + 1;
+    if persist_attempt_failed {
+        attempt.set_failed_status("TemporaryChannelFailure", true);
+    } else {
+        attempt.status = AttemptStatus::Inflight;
+    }
+    session.append_attempt(attempt.clone());
+    a.store.insert_payment_session(session);
+    a.store.insert_attempt(attempt.clone());
+
+    let b_peeled = peeled
+        .next
+        .clone()
+        .unwrap()
+        .peel(&b.private_key, Some(attempt.hash.as_ref()), &secp)
+        .expect("B peels onion");
+    let temp_err = TlcErr::new_channel_fail(
+        TlcErrorCode::TemporaryChannelFailure,
+        b.pubkey,
+        bc_outpoint,
+        None,
+    );
+    let err_packet = TlcErrPacket::new(temp_err, &b_peeled.shared_secret);
+
+    let command = AddTlcCommand {
+        amount: 1_000,
+        payment_hash: hash,
+        expiry: 100,
+        hash_algorithm: fiber_types::HashAlgorithm::Sha256,
+        onion_packet: peeled.next,
+        shared_secret: peeled.shared_secret,
+        previous_tlc: None,
+        attempt_id: Some(attempt.id),
+        upstream_tlc_key: None,
+        is_trampoline_hop: false,
+    };
+    let mut ab_state = a.get_channel_actor_state(ab_channel_id);
+    let tlc = fiber_types::TlcInfo {
+        status: TlcStatus::Outbound(OutboundTlcStatus::RemoveAckConfirmed),
+        tlc_id: fiber_types::TLCId::Offered(0),
+        upstream_tlc_key: command.upstream_tlc_key,
+        attempt_id: command.attempt_id,
+        amount: command.amount,
+        payment_hash: command.payment_hash,
+        expiry: command.expiry,
+        hash_algorithm: command.hash_algorithm,
+        created_at: ab_state.get_current_commitment_numbers(),
+        removed_reason: Some(RemoveTlcReason::RemoveTlcFail(err_packet)),
+        onion_packet: command.onion_packet,
+        shared_secret: command.shared_secret,
+        is_trampoline_hop: command.is_trampoline_hop,
+        forwarding_tlc: None,
+        removed_confirmed_at: None,
+        applied_flags: AppliedFlags::ADD | AppliedFlags::REMOVE,
+        total_amount: None,
+        payment_secret: None,
+    };
+    ab_state
+        .session
+        .remove_effects
+        .push((tlc, Some(attempt.tried_times)));
+    a.store.insert_channel_actor_state(ab_state);
+
+    // Stop B and restart A; healthy peer C reconnects 200ms later (well after the 20ms
+    // ScheduledRetry would have fired and killed the session without boot_ready).
+    b.stop().await;
+    a.restart().await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_ne!(
+        a.store.get_payment_session(session_key).unwrap().status,
+        PaymentStatus::Failed,
+        "startup RelayV2RemoveEffect replay must not fail MPP session before peers reconnect"
+    );
+    a.connect_to(&mut c).await;
+    a.wait_until_success(hash).await;
+    a.stop().await;
+    c.stop().await;
+}
+
+#[tokio::test]
+async fn test_startup_replay_v2_remove_effect_failed_attempt_recovers_mpp_after_delayed_reconnect()
+{
+    assert_startup_replay_v2_remove_effect_recovers_mpp_after_delayed_reconnect(true).await;
+}
+
+#[tokio::test]
+async fn test_startup_replay_v2_remove_effect_inflight_attempt_recovers_mpp_after_delayed_reconnect(
+) {
+    assert_startup_replay_v2_remove_effect_recovers_mpp_after_delayed_reconnect(false).await;
+}
+
+#[tokio::test]
+async fn test_boot_deferred_payment_guards_check_payment_status() {
+    let mut node = NetworkNode::new_with_node_name("boot-defer-check-status").await;
+    let target = Privkey::from(&[21; 32]).pubkey();
+    let hash = crate::gen_rand_sha256_hash();
+    let request = SendPaymentDataBuilder::new(target, 1_000, hash)
+        .max_fee_amount(Some(100))
+        .build()
+        .unwrap();
+    let session_key = request.session_key();
+    let mut session = PaymentSession::new_session(&node.store, request, 6);
+    session.set_inflight_status();
+    node.store.insert_payment_session(session);
+
+    let pending_outpoint = OutPoint::new(crate::gen_rand_sha256_hash().into(), 0);
+    assert!(node
+        .network_graph
+        .write()
+        .await
+        .begin_boot(std::collections::HashSet::from([pending_outpoint])));
+
+    let actor = PaymentActor::new(
+        node.store.clone(),
+        node.network_graph.clone(),
+        FiberActorRef::from_network(&node.network_actor),
+    );
+    let (mailbox, mailbox_task) = Actor::spawn(None, RetryMailbox, ()).await.unwrap();
+    let mut state = PaymentActorState::new(PaymentActorArguments {
+        session_key,
+        init_command: PaymentActorMessage::TlcUpdated,
+    });
+
+    actor
+        .resume_payment_session(mailbox.clone(), &mut state, None)
+        .await
+        .expect("retry path during boot should defer instead of failing");
+    assert!(state.boot_deferred_attempts.contains(&None));
+    assert_eq!(state.pending_resplit_retries, 0);
+
+    actor.handle_check_payment_status(mailbox.clone(), &mut state);
+    tokio::task::yield_now().await;
+    assert_eq!(
+        mailbox.get_status(),
+        ractor::ActorStatus::Running,
+        "periodic status check must not evict a boot-deferred PaymentActor before wakeup"
+    );
+
+    mailbox.stop(None);
+    mailbox_task.await.unwrap();
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn test_send_payment_fails_fast_during_boot_when_no_route() {
+    let mut node = NetworkNode::new_with_node_name("boot-send-payment-fail-fast").await;
+    let target = Privkey::from(&[22; 32]).pubkey();
+    let hash = crate::gen_rand_sha256_hash();
+    let request = SendPaymentDataBuilder::new(target, 1_000, hash)
+        .max_fee_amount(Some(100))
+        .build()
+        .unwrap();
+    let session_key = request.session_key();
+    let pending_outpoint = OutPoint::new(crate::gen_rand_sha256_hash().into(), 0);
+    assert!(node
+        .network_graph
+        .write()
+        .await
+        .begin_boot(std::collections::HashSet::from([pending_outpoint])));
+
+    let actor = PaymentActor::new(
+        node.store.clone(),
+        node.network_graph.clone(),
+        FiberActorRef::from_network(&node.network_actor),
+    );
+    let (mailbox, mailbox_task) = Actor::spawn(None, RetryMailbox, ()).await.unwrap();
+    let mut state = PaymentActorState::new(PaymentActorArguments {
+        session_key,
+        init_command: PaymentActorMessage::TlcUpdated,
+    });
+
+    let err = actor
+        .send_payment_with_payment_data(mailbox.clone(), &mut state, request)
+        .await
+        .expect_err("fresh send_payment RPC must fail fast during boot when no route exists");
+    assert!(
+        state.boot_deferred_attempts.is_empty(),
+        "fresh send_payment RPC must not defer into boot_deferred_attempts: {err:?}"
+    );
+    assert_eq!(
+        node.store.get_payment_session(session_key).unwrap().status,
+        PaymentStatus::Failed
+    );
+
+    mailbox.stop(None);
+    mailbox_task.await.unwrap();
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn test_fresh_send_payment_scheduled_retry_does_not_defer_during_boot() {
+    let mut node = NetworkNode::new_with_node_name("boot-fresh-retry-no-defer").await;
+    let target = Privkey::from(&[23; 32]).pubkey();
+    let hash = crate::gen_rand_sha256_hash();
+    let request = SendPaymentDataBuilder::new(target, 1_000, hash)
+        .max_fee_amount(Some(100))
+        .build()
+        .unwrap();
+    let session_key = request.session_key();
+    let mut session = PaymentSession::new_session(&node.store, request.clone(), 6);
+    session.set_inflight_status();
+    let channel_outpoint = OutPoint::new(crate::gen_rand_sha256_hash().into(), 0);
+    let funding_tx_hash: Hash256 = channel_outpoint.tx_hash().into();
+    let mut attempt = session.new_attempt(
+        1,
+        node.pubkey,
+        target,
+        vec![
+            PaymentHopData {
+                amount: 1_000,
+                next_hop: Some(target),
+                funding_tx_hash,
+                ..Default::default()
+            },
+            PaymentHopData {
+                amount: 1_000,
+                ..Default::default()
+            },
+        ],
+    );
+    attempt.status = AttemptStatus::Retrying;
+    attempt.last_error = Some("temporary channel failure".to_string());
+    session.append_attempt(attempt.clone());
+    node.store.insert_payment_session(session);
+    node.store.insert_attempt(attempt.clone());
+
+    let pending_outpoint = OutPoint::new(crate::gen_rand_sha256_hash().into(), 0);
+    assert!(node
+        .network_graph
+        .write()
+        .await
+        .begin_boot(std::collections::HashSet::from([pending_outpoint])));
+
+    let actor = PaymentActor::new(
+        node.store.clone(),
+        node.network_graph.clone(),
+        FiberActorRef::from_network(&node.network_actor),
+    );
+    let (mailbox, mailbox_task) = Actor::spawn(None, RetryMailbox, ()).await.unwrap();
+    let (reply_tx, _reply_rx) = ractor::concurrency::oneshot();
+    let mut state = PaymentActorState::new(PaymentActorArguments {
+        session_key,
+        init_command: PaymentActorMessage::SendPayment(request, reply_tx.into()),
+    });
+    assert!(
+        !state.allow_boot_defer,
+        "PaymentActor spawned for fresh SendPayment must disable boot deferral"
+    );
+
+    let err = actor
+        .resume_payment_session(mailbox.clone(), &mut state, Some(attempt.id))
+        .await
+        .expect_err("fresh SendPayment retry must fail fast instead of deferring during boot");
+    assert!(
+        state.boot_deferred_attempts.is_empty(),
+        "fresh SendPayment retry must not defer into boot_deferred_attempts: {err:?}"
+    );
+    assert_eq!(
+        node.store
+            .get_attempt(session_key, attempt.id)
+            .unwrap()
+            .status,
+        AttemptStatus::Failed
+    );
+
+    mailbox.stop(None);
+    mailbox_task.await.unwrap();
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn test_trampoline_recovery_does_not_defer_when_expiry_within_boot_timeout() {
+    let mut node = NetworkNode::new_with_node_name("boot-trampoline-tight-expiry").await;
+    let target = Privkey::from(&[24; 32]).pubkey();
+    let hash = crate::gen_rand_sha256_hash();
+    let mut request = SendPaymentDataBuilder::new(target, 1_000, hash)
+        .max_fee_amount(Some(100))
+        .build()
+        .unwrap();
+    // Leave less than BOOT_READY_TIMEOUT of headroom above final_tlc_expiry_delta.
+    let tight_max_expiry = crate::now_timestamp_as_millis_u64()
+        .saturating_add(request.final_tlc_expiry_delta)
+        .saturating_add(1_000);
+    request.trampoline_context = Some(fiber_types::TrampolineContext {
+        max_outgoing_tlc_expiry: Some(tight_max_expiry),
+        ..Default::default()
+    });
+    let session_key = request.session_key();
+    let mut session = PaymentSession::new_session(&node.store, request, 6);
+    session.set_inflight_status();
+    node.store.insert_payment_session(session);
+
+    let pending_outpoint = OutPoint::new(crate::gen_rand_sha256_hash().into(), 0);
+    assert!(node
+        .network_graph
+        .write()
+        .await
+        .begin_boot(std::collections::HashSet::from([pending_outpoint])));
+
+    let actor = PaymentActor::new(
+        node.store.clone(),
+        node.network_graph.clone(),
+        FiberActorRef::from_network(&node.network_actor),
+    );
+    let (mailbox, mailbox_task) = Actor::spawn(None, RetryMailbox, ()).await.unwrap();
+    let mut state = PaymentActorState::new(PaymentActorArguments {
+        session_key,
+        init_command: PaymentActorMessage::TlcUpdated,
+    });
+
+    let err = actor
+        .resume_payment_session(mailbox.clone(), &mut state, None)
+        .await
+        .expect_err(
+            "trampoline recovery with tight expiry must not defer past max_outgoing_tlc_expiry",
+        );
+    assert!(
+        state.boot_deferred_attempts.is_empty(),
+        "tight-expiry trampoline forward must not defer: {err:?}"
+    );
+    assert_eq!(
+        node.store.get_payment_session(session_key).unwrap().status,
+        PaymentStatus::Failed
+    );
+
+    mailbox.stop(None);
+    mailbox_task.await.unwrap();
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn test_mpp_retry_at_budget_limit_defers_intact_during_boot() {
+    let mut node = NetworkNode::new_with_node_name("boot-mpp-budget-limit").await;
+    let target = Privkey::from(&[25; 32]).pubkey();
+    let hash = crate::gen_rand_sha256_hash();
+    let request = SendPaymentDataBuilder::new(target, 1_000, hash)
+        .max_fee_amount(Some(100))
+        .allow_mpp(true)
+        .max_parts(Some(2))
+        .build()
+        .unwrap();
+    let session_key = request.session_key();
+    // Session budget is already at try_limit (retry_times() == 3 == try_limit).
+    let mut session = PaymentSession::new_session(&node.store, request, 3);
+    session.set_inflight_status();
+    let channel_outpoint = OutPoint::new(crate::gen_rand_sha256_hash().into(), 0);
+    let funding_tx_hash: Hash256 = channel_outpoint.tx_hash().into();
+    let mut attempt = session.new_attempt(
+        1,
+        node.pubkey,
+        target,
+        vec![
+            PaymentHopData {
+                amount: 1_000,
+                next_hop: Some(target),
+                funding_tx_hash,
+                ..Default::default()
+            },
+            PaymentHopData {
+                amount: 1_000,
+                ..Default::default()
+            },
+        ],
+    );
+    attempt.status = AttemptStatus::Retrying;
+    attempt.last_error = Some("temporary channel failure".to_string());
+    attempt.tried_times = 3;
+    session.append_attempt(attempt.clone());
+    node.store.insert_payment_session(session);
+    node.store.insert_attempt(attempt.clone());
+
+    let pending_outpoint = OutPoint::new(crate::gen_rand_sha256_hash().into(), 0);
+    assert!(node
+        .network_graph
+        .write()
+        .await
+        .begin_boot(std::collections::HashSet::from([pending_outpoint])));
+
+    let actor = PaymentActor::new(
+        node.store.clone(),
+        node.network_graph.clone(),
+        FiberActorRef::from_network(&node.network_actor),
+    );
+    let (mailbox, mailbox_task) = Actor::spawn(None, RetryMailbox, ()).await.unwrap();
+    let mut state = PaymentActorState::new(PaymentActorArguments {
+        session_key,
+        init_command: PaymentActorMessage::TlcUpdated,
+    });
+
+    actor
+        .resume_payment_session(mailbox.clone(), &mut state, Some(attempt.id))
+        .await
+        .expect("MPP retrying attempt at budget limit must defer intact during boot");
+    assert!(state.boot_deferred_attempts.contains(&Some(attempt.id)));
+    assert_eq!(
+        node.store
+            .get_attempt(session_key, attempt.id)
+            .unwrap()
+            .status,
+        AttemptStatus::Retrying,
+        "retrying attempt at budget limit must not be marked Failed before boot completes"
+    );
+    assert_ne!(
+        node.store.get_payment_session(session_key).unwrap().status,
+        PaymentStatus::Failed
+    );
+
+    mailbox.stop(None);
+    mailbox_task.await.unwrap();
     node.stop().await;
 }

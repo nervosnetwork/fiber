@@ -193,43 +193,9 @@ fn channel_ready_retry_debounce_coalesces_pending_trailing_scan() {
     assert_eq!(last_scans.get(&OutPoint::default()), Some(&1_000));
 }
 
-#[test]
-fn mpp_recovery_scan_coalesces_up_events_without_losing_trailing_retry() {
-    let mut last_scan = None;
-    let mut trailing_scheduled = false;
-
-    assert_eq!(
-        decide_mpp_recovery_scan(&mut last_scan, &mut trailing_scheduled, 1_000),
-        ChannelReadyRetryScanDecision::ScanNow
-    );
-    assert_eq!(last_scan, Some(1_000));
-
-    assert_eq!(
-        decide_mpp_recovery_scan(&mut last_scan, &mut trailing_scheduled, 2_000),
-        ChannelReadyRetryScanDecision::ScheduleTrailing(Duration::from_millis(9_000))
-    );
-    assert_eq!(
-        decide_mpp_recovery_scan(&mut last_scan, &mut trailing_scheduled, 3_000),
-        ChannelReadyRetryScanDecision::AlreadyScheduled
-    );
-    assert_eq!(last_scan, Some(1_000));
-
-    assert_eq!(
-        decide_mpp_recovery_scan(&mut last_scan, &mut trailing_scheduled, 11_000),
-        ChannelReadyRetryScanDecision::AlreadyScheduled
-    );
-    assert_eq!(last_scan, Some(1_000));
-
-    trailing_scheduled = false;
-    assert_eq!(
-        decide_mpp_recovery_scan(&mut last_scan, &mut trailing_scheduled, 11_000),
-        ChannelReadyRetryScanDecision::ScanNow
-    );
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
-async fn repeated_unrelated_channel_up_does_not_repeat_mpp_pathfinding() {
+async fn boot_finish_fails_unrecoverable_mpp_payment_after_unrelated_channel_up() {
     use crate::fiber::graph::ChannelInfo;
     use crate::fiber::payment::SendPaymentDataBuilder;
     use crate::gen_rand_sha256_hash;
@@ -275,81 +241,230 @@ async fn repeated_unrelated_channel_up_does_not_repeat_mpp_pathfinding() {
     attempt.set_failed_status("first hop was unavailable", true);
     payer.store.insert_payment_session(session);
     payer.store.insert_attempt(attempt);
-    assert!(can_recover_failed_mpp_part(
-        &payer.store.get_payment_session(payment_hash).unwrap(),
-        &payer.store
-    ));
-    assert!(payer
-        .store
-        .get_payment_hashes_with_channel_index()
-        .contains(&payment_hash));
     first_hop.stop().await;
     unrelated.stop().await;
     payee.stop().await;
     payer.restart().await;
-    assert!(payer
-        .store
-        .get_payment_hashes_with_channel_index()
-        .contains(&payment_hash));
 
-    let up = || {
-        NetworkActorMessage::Fiber(FiberActorMessage::Event(
+    assert!(
+        !payer.network_graph.read().await.is_boot_ready(),
+        "node with offline persisted ready channels must start in boot mode"
+    );
+
+    // Bringing up an unrelated channel leaves the other channel offline, so boot_ready
+    // stays false and the payment remains deferred rather than failing immediately.
+    payer
+        .network_actor
+        .send_message(NetworkActorMessage::Fiber(FiberActorMessage::Event(
             FiberActorEvent::OwnedChannelUpdateEvent(OwnedChannelUpdateEvent::Up(
-                unrelated_channel.clone(),
+                unrelated_channel,
             )),
-        ))
-    };
-    let baseline = payer
-        .get_payment_find_path_count(payment_hash)
-        .await
-        .unwrap_or(0);
-    payer.network_actor.send_message(up()).unwrap();
+        )))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !payer.network_graph.read().await.is_boot_ready(),
+        "partial channel reconnect must keep boot_ready false until timeout or all channels up"
+    );
+    assert_ne!(
+        payer.get_payment_session(payment_hash).unwrap().status,
+        PaymentStatus::Failed,
+        "payment must stay deferred while boot_ready is false"
+    );
+
+    // Once FinishBoot fires (5m startup timeout), boot_ready becomes true and
+    // the unrecoverable payment is woken and transitions to Failed.
+    payer
+        .network_actor
+        .send_message(NetworkActorMessage::Fiber(FiberActorMessage::Event(
+            FiberActorEvent::FinishBoot,
+        )))
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if payer
-                .get_payment_find_path_count(payment_hash)
-                .await
-                .unwrap_or(0)
-                > baseline
+                .get_payment_session(payment_hash)
+                .is_some_and(|s| s.status == PaymentStatus::Failed)
             {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("first recovery searched for a route");
-    let first_scan_count = payer
-        .get_payment_find_path_count(payment_hash)
-        .await
-        .expect("first pathfind count");
-    for _ in 0..3 {
-        payer.network_actor.send_message(up()).unwrap();
-    }
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(
-        payer.get_payment_find_path_count(payment_hash).await,
-        Some(first_scan_count),
-        "repeated unrelated Up must not repeat MPP pathfinding immediately"
+    .expect("unrecoverable payment must naturally fail once FinishBoot completes boot");
+    assert!(payer.network_graph.read().await.is_boot_ready());
+    payer.stop().await;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn boot_completes_and_fails_payment_when_sole_offline_channel_closes() {
+    use crate::fiber::channel::{ChannelCommand, ChannelCommandWithId, ShutdownCommand};
+    use crate::fiber::payment::SendPaymentDataBuilder;
+    use crate::gen_rand_sha256_hash;
+    use crate::tests::test_utils::{create_n_nodes_network, MIN_RESERVED_CKB};
+    use fiber_types::PaymentHopData;
+    use ractor::call;
+
+    let funding = (100_000_000_000, MIN_RESERVED_CKB);
+    let (nodes, channels) = create_n_nodes_network(&[((0, 1), funding)], 3).await;
+    let [mut payer, mut first_hop, mut payee] = nodes.try_into().expect("three nodes");
+    let payment_hash = gen_rand_sha256_hash();
+    let request = SendPaymentDataBuilder::new(payee.pubkey, 1_000, payment_hash)
+        .max_fee_amount(Some(100))
+        .allow_mpp(true)
+        .max_parts(Some(2))
+        .build()
+        .expect("MPP request");
+    let mut session = PaymentSession::new_session(&payer.store, request, 12);
+    session.set_inflight_status();
+    let mut attempt = session.new_attempt(
+        1,
+        payer.pubkey,
+        payee.pubkey,
+        vec![
+            PaymentHopData {
+                amount: 500,
+                next_hop: Some(first_hop.pubkey),
+                funding_tx_hash: payer
+                    .get_channel_funding_tx(&channels[0])
+                    .expect("first-hop funding tx"),
+                ..Default::default()
+            },
+            PaymentHopData {
+                amount: 500,
+                ..Default::default()
+            },
+        ],
+    );
+    attempt.tried_times = attempt.try_limit + 1;
+    attempt.set_failed_status("first hop was unavailable", true);
+    payer.store.insert_payment_session(session);
+    payer.store.insert_attempt(attempt);
+    first_hop.stop().await;
+    payee.stop().await;
+    payer.restart().await;
+
+    assert!(
+        !payer.network_graph.read().await.is_boot_ready(),
+        "node with offline persisted ready channel must start in boot mode"
     );
 
-    tokio::time::timeout(Duration::from_secs(12), async {
+    // Wait briefly so startup recovery has deferred the payment while offline.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_ne!(
+        payer.get_payment_session(payment_hash).unwrap().status,
+        PaymentStatus::Failed,
+        "payment must stay deferred while sole persisted channel is still pending boot"
+    );
+
+    // Force-closing the sole offline persisted ready channel without any Up event must
+    // retire it from boot_pending_channels, complete boot, wake the deferred payment,
+    // and transition the unrecoverable payment to Failed.
+    let shutdown_result = call!(payer.network_actor, |rpc_reply| {
+        NetworkActorMessage::new_command(FiberActorCommand::ControlFiberChannel(
+            ChannelCommandWithId {
+                channel_id: channels[0],
+                command: ChannelCommand::Shutdown(
+                    ShutdownCommand {
+                        close_script: None,
+                        fee_rate: None,
+                        force: true,
+                    },
+                    rpc_reply,
+                ),
+            },
+        ))
+    })
+    .expect("payer network actor alive");
+    assert!(
+        shutdown_result.is_ok(),
+        "offline force shutdown should succeed: {shutdown_result:?}"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if payer.get_payment_find_path_count(payment_hash).await == Some(first_scan_count + 1) {
+            if payer.network_graph.read().await.is_boot_ready()
+                && payer
+                    .get_payment_session(payment_hash)
+                    .is_some_and(|s| s.status == PaymentStatus::Failed)
+            {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("one trailing recovery scan after the debounce interval");
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(
-        payer.get_payment_find_path_count(payment_hash).await,
-        Some(first_scan_count + 1),
-        "three repeated Up events must schedule only one trailing scan"
+    .expect(
+        "offline force close of sole ready channel must complete boot and fail deferred payment",
     );
+
     payer.stop().await;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn boot_wakeup_ignores_flapping_channels_but_wakes_pending_and_new_channels() {
+    use crate::fiber::graph::ChannelInfo;
+    use crate::tests::test_utils::{create_n_nodes_network, MIN_RESERVED_CKB};
+
+    let funding = (100_000_000_000, MIN_RESERVED_CKB);
+    let (nodes, channels) = create_n_nodes_network(
+        &[((0, 1), funding), ((0, 2), funding), ((0, 3), funding)],
+        4,
+    )
+    .await;
+    let [mut payer, mut peer_a, mut peer_b, mut peer_new] = nodes.try_into().expect("four nodes");
+    let chan_a = ChannelInfo::try_from(&payer.get_channel_actor_state(channels[0]))
+        .expect("ready channel A");
+    let chan_b = ChannelInfo::try_from(&payer.get_channel_actor_state(channels[1]))
+        .expect("ready channel B");
+    let chan_new = ChannelInfo::try_from(&payer.get_channel_actor_state(channels[2]))
+        .expect("ready channel C");
+
+    {
+        let mut graph = payer.network_graph.write().await;
+        graph.reset();
+        graph.mark_owned_channel_offline(chan_a.channel_outpoint.clone());
+        graph.mark_owned_channel_offline(chan_b.channel_outpoint.clone());
+        assert!(graph.begin_boot(HashSet::from([
+            chan_a.channel_outpoint.clone(),
+            chan_b.channel_outpoint.clone(),
+        ])));
+
+        // Pending startup channel A coming Up wakes deferred payments.
+        assert!(
+            graph.process_owned_channel_update_event(OwnedChannelUpdateEvent::Up(chan_a.clone()))
+        );
+        // Repeated balance-update Up on already-up channel A does NOT wake.
+        assert!(
+            !graph.process_owned_channel_update_event(OwnedChannelUpdateEvent::Up(chan_a.clone()))
+        );
+        // Flapping Down -> Up on already-reestablished channel A does NOT wake.
+        assert!(
+            !graph.process_owned_channel_update_event(OwnedChannelUpdateEvent::Down(
+                chan_a.channel_outpoint.clone()
+            ))
+        );
+        assert!(
+            !graph.process_owned_channel_update_event(OwnedChannelUpdateEvent::Up(chan_a.clone()))
+        );
+        // Brand-new channel opened during boot DOES wake deferred payments.
+        assert!(
+            graph.process_owned_channel_update_event(OwnedChannelUpdateEvent::Up(chan_new.clone()))
+        );
+        // Remaining pending startup channel B coming Up wakes and completes boot.
+        assert!(
+            graph.process_owned_channel_update_event(OwnedChannelUpdateEvent::Up(chan_b.clone()))
+        );
+        assert!(graph.is_boot_ready());
+    }
+
+    payer.stop().await;
+    peer_a.stop().await;
+    peer_b.stop().await;
+    peer_new.stop().await;
 }
 
 #[test]

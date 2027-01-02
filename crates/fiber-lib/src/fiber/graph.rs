@@ -477,6 +477,12 @@ pub struct NetworkGraph<S> {
     // local channels as routable, while leaving static-graph tests with no `FiberActor`
     // unaffected.
     offline_owned_channels: HashSet<OutPoint>,
+    // Persisted `ChannelReady` local channels still awaiting startup reestablishment.
+    // Empty means boot is complete (`is_boot_ready() == true`), which is also the default
+    // so static-graph tests and nodes without persisted ready channels are immediately
+    // ready. Entries are only removed (on `Up`, channel close/retirement, or `FinishBoot`)
+    // and never re-inserted by runtime `Down` events, so boot readiness is monotonic.
+    boot_pending_channels: HashSet<OutPoint>,
     // Index: node_id -> set of channel outpoints involving this node
     // This accelerates queries like get_node_inbounds/get_channels_by_peer
     node_channels: HashMap<Pubkey, HashSet<OutPoint>>,
@@ -600,6 +606,7 @@ where
             hosted_lsp: None,
             channels: HashMap::new(),
             offline_owned_channels: HashSet::new(),
+            boot_pending_channels: HashSet::new(),
             node_channels: HashMap::new(),
             channel_stats: Default::default(),
             nodes: HashMap::new(),
@@ -687,11 +694,51 @@ where
         self.offline_owned_channels.insert(channel_outpoint);
     }
 
-    pub(crate) fn process_owned_channel_update_event(&mut self, event: OwnedChannelUpdateEvent) {
+    pub(crate) fn begin_boot(&mut self, pending_ready_channels: HashSet<OutPoint>) -> bool {
+        self.boot_pending_channels = pending_ready_channels;
+        !self.boot_pending_channels.is_empty()
+    }
+
+    /// Retire a channel that transitioned to closing/closed before reestablishing during
+    /// boot. Returns `true` iff this retirement completed boot.
+    pub(crate) fn retire_boot_channel(&mut self, channel_outpoint: &OutPoint) -> bool {
+        self.boot_pending_channels.remove(channel_outpoint) && self.boot_pending_channels.is_empty()
+    }
+
+    /// Force boot completion (e.g. on `BOOT_READY_TIMEOUT`). Returns `true` iff boot was
+    /// still in progress.
+    pub(crate) fn finish_boot(&mut self) -> bool {
+        if self.boot_pending_channels.is_empty() {
+            false
+        } else {
+            self.boot_pending_channels.clear();
+            true
+        }
+    }
+
+    pub(crate) fn is_boot_ready(&self) -> bool {
+        self.boot_pending_channels.is_empty()
+    }
+
+    /// Apply an owned-channel update and return `true` iff boot-deferred payments should
+    /// be woken (either a pending startup channel reestablished, or a brand-new channel
+    /// opened while boot is still in progress). Flapping already-up channels do not wake.
+    pub(crate) fn process_owned_channel_update_event(
+        &mut self,
+        event: OwnedChannelUpdateEvent,
+    ) -> bool {
         match event {
             OwnedChannelUpdateEvent::Up(channel_info) => {
-                self.offline_owned_channels
+                let was_booting = !self.boot_pending_channels.is_empty();
+                let was_offline = self
+                    .offline_owned_channels
                     .remove(&channel_info.channel_outpoint);
+                let was_pending = self
+                    .boot_pending_channels
+                    .remove(&channel_info.channel_outpoint);
+                let is_new_channel = !self.channels.contains_key(&channel_info.channel_outpoint);
+                let should_wake_boot_deferred =
+                    was_pending || (was_booting && !was_offline && is_new_channel);
                 // Normally the channel_info passed here is the latest channel info,
                 // so we can just overwrite the old channel info.
                 self.history
@@ -711,6 +758,7 @@ where
                     .insert(channel_info.channel_outpoint.clone());
                 self.channels
                     .insert(channel_info.channel_outpoint.clone(), channel_info);
+                should_wake_boot_deferred
             }
             OwnedChannelUpdateEvent::Down(channel_outpoint) => {
                 self.offline_owned_channels.insert(channel_outpoint.clone());
@@ -735,6 +783,7 @@ where
                 }
                 self.channels.remove(&channel_outpoint);
                 self.channel_stats.lock().remove_channel(&channel_outpoint);
+                false
             }
             OwnedChannelUpdateEvent::Updated(channel_outpoint, node, channel_update) => {
                 if let Some(channel) = self.channels.get_mut(&channel_outpoint) {
@@ -746,6 +795,7 @@ where
                     }
                 }
                 self.reset_channel_stats_for_direct_channel(&channel_outpoint, node);
+                false
             }
         }
     }
@@ -1287,6 +1337,7 @@ where
         self.latest_cursor = Cursor::default();
         self.channels.clear();
         self.offline_owned_channels.clear();
+        self.boot_pending_channels.clear();
         self.node_channels.clear();
         self.nodes.clear();
         self.history.reset();
