@@ -201,11 +201,27 @@ impl ActionExecutor for SendLightningOutgoingPaymentExecutor {
 }
 
 impl SendLightningOutgoingPaymentExecutor {
+    fn is_existing_payment_error(status: &tonic::Status) -> bool {
+        if status.code() == tonic::Code::AlreadyExists {
+            return true;
+        }
+        if status.code() == tonic::Code::Unknown {
+            let msg = status.message().to_lowercase();
+            // LND returns ErrAlreadyPaid / ErrPaymentInFlight when its own payment DB
+            // already records this payment hash as settled or in flight. Treat these as
+            // Inflight so TrackOutgoingPayment (`TrackPaymentV2`) fetches the settled
+            // preimage instead of failing the order and cancelling the incoming Fiber invoice.
+            return msg.contains("invoice is already paid")
+                || msg.contains("payment is in transition");
+        }
+        false
+    }
+
     fn event_for_payment_error(
         payment_hash: Hash256,
         status: &tonic::Status,
     ) -> Result<CchTrackingEvent> {
-        if status.code() == tonic::Code::AlreadyExists {
+        if Self::is_existing_payment_error(status) {
             return Ok(CchTrackingEvent::PaymentChanged {
                 payment_hash,
                 source: PaymentSource::Lightning,
@@ -245,7 +261,6 @@ impl SendLightningOutgoingPaymentExecutor {
             let msg = status.message().to_lowercase();
             // These are validation/policy errors that won't be fixed by retrying
             return msg.contains("self-payments not allowed")
-                || msg.contains("invoice is already paid")
                 || msg.contains("invoice expired")
                 || msg.contains("incorrect payment amount")
                 || msg.contains("payment hash mismatch")
