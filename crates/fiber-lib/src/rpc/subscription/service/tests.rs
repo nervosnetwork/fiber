@@ -217,27 +217,11 @@ async fn watchtower_visibility_and_removal_use_only_memory_events() {
 }
 
 #[cfg(feature = "watchtower")]
-#[tokio::test]
-async fn watchtower_subscription_replays_pending_external_funding_request() {
-    use ckb_types::{
-        core::TransactionBuilder,
-        packed::{CellInput, OutPoint},
-        prelude::Pack,
-    };
-    use fiber_json_types::WatchtowerSigningStatus;
-    use fiber_types::{
-        ChannelFeatures, OnchainKeyPurpose, OnchainSigningContent, PendingWatchtowerRequest,
-        Privkey, SettlementData, SettlementKey, WatchChannelKeys, WatchtowerSignerState,
-    };
-
+fn insert_external_channel(store: &Store, node: &NodeId, id: Hash256) {
     use crate::watchtower::WatchtowerStore;
+    use fiber_types::{ChannelFeatures, Privkey, SettlementData, SettlementKey, WatchChannelKeys};
 
-    let dir = tempfile::tempdir().unwrap();
-    let store = open_store(dir.path()).unwrap();
-    let events = SigningEvents::default();
-    let node = NodeId::from_bytes(vec![3; 33]);
-    let id = Hash256::from([7; 32]);
-    store.insert_watch_channel(
+    assert!(store.insert_watch_channel(
         node.clone(),
         id,
         None,
@@ -253,7 +237,92 @@ async fn watchtower_subscription_replays_pending_external_funding_request() {
             tlcs: vec![],
         },
         ChannelFeatures::V2,
-    );
+    ));
+}
+
+#[cfg(feature = "watchtower")]
+#[test]
+fn watchtower_snapshot_reads_node_backoff_once() {
+    use crate::{
+        store::store_impl::test_helpers::WATCHTOWER_STATS_READS, watchtower::WatchtowerStore,
+    };
+    use fiber_json_types::WatchtowerSigningStatus;
+    use fiber_types::WatchtowerSignerState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(dir.path()).unwrap();
+    let node = NodeId::local();
+    let ids = [Hash256::from([1; 32]), Hash256::from([2; 32])];
+    for id in ids {
+        insert_external_channel(&store, &node, id);
+    }
+    let retry_after_ms = crate::now_timestamp_as_millis_u64() + 300_000;
+    store
+        .update_watchtower_signer(&node, &ids[0], |state| {
+            let WatchtowerSignerState::External(ext) = state else {
+                panic!("expected external signer")
+            };
+            ext.retry_after_ms = retry_after_ms;
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
+
+    let source = source(&store, &SigningEvents::default(), node);
+    for (filter, expected_reads) in [
+        (None, 1),
+        (Some(ids.map(Into::into).to_vec()), 1),
+        (Some(vec![]), 0),
+    ] {
+        let before = WATCHTOWER_STATS_READS.get();
+        let snapshot = source
+            .current(
+                SubscriptionTopic::WatchtowerSigning,
+                &SubscriptionOptions {
+                    channel_ids: filter,
+                },
+            )
+            .unwrap();
+        assert_eq!(WATCHTOWER_STATS_READS.get() - before, expected_reads);
+        if expected_reads == 0 {
+            assert!(snapshot.is_empty());
+            continue;
+        }
+        for id in ids {
+            let SubscriptionEvent::WatchtowerSigning(result) = &snapshot[&id] else {
+                panic!("expected watchtower signing status");
+            };
+            assert_eq!(
+                result.status,
+                WatchtowerSigningStatus::Backoff {
+                    retry_after_ms,
+                    consecutive_expired_requests: 0
+                }
+            );
+        }
+    }
+}
+
+#[cfg(feature = "watchtower")]
+#[tokio::test]
+async fn watchtower_subscription_replays_pending_external_funding_request() {
+    use ckb_types::{
+        core::TransactionBuilder,
+        packed::{CellInput, OutPoint},
+        prelude::Pack,
+    };
+    use fiber_json_types::WatchtowerSigningStatus;
+    use fiber_types::{
+        OnchainKeyPurpose, OnchainSigningContent, PendingWatchtowerRequest, WatchtowerSignerState,
+    };
+
+    use crate::watchtower::WatchtowerStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(dir.path()).unwrap();
+    let events = SigningEvents::default();
+    let node = NodeId::from_bytes(vec![3; 33]);
+    let id = Hash256::from([7; 32]);
+    insert_external_channel(&store, &node, id);
     let request_id = Hash256::from([0xaa; 32]);
     let expiry_since = 0x4000_0000_0000_0064u64;
     let tx = TransactionBuilder::default()
