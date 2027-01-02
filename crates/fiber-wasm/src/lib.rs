@@ -13,7 +13,7 @@ use fnn::{
     Config,
     actors::RootActor,
     ckb::{
-        CkbChainActor,
+        CkbChainActor, CkbChainMessage, SweeperActor, SweeperMessage,
         client::CkbRpcClient,
         contracts::{TypeIDResolver, try_init_contracts_context},
     },
@@ -255,6 +255,30 @@ pub async fn fiber(
             .await
             .map_err(|err| exit_to_js(ExitMessage(format!("failed to start ckb actor: {}", err))))?
             .0;
+
+            if ckb_config.sweeper_enabled {
+                let sweeper_actor = Actor::spawn_linked(
+                    Some("sweeper".to_string()),
+                    SweeperActor::new(store.clone()),
+                    ckb_config.clone(),
+                    root_actor.get_cell(),
+                )
+                .await
+                .map_err(|err| {
+                    exit_to_js(ExitMessage(format!(
+                        "failed to start sweeper actor: {}",
+                        err
+                    )))
+                })?
+                .0;
+                let tick_secs = ckb_config.sweeper_bump_interval_seconds.clamp(1, 15);
+                sweeper_actor
+                    .send_interval(ractor::concurrency::Duration::from_secs(tick_secs), || {
+                        SweeperMessage::SweepTick
+                    });
+                let _ = ckb_chain_actor.send_message(CkbChainMessage::SetSweeper(sweeper_actor));
+            }
+
             let chain_client = CkbRpcClient::new(&ckb_config);
 
             const CHANNEL_SIZE: usize = 4000;

@@ -419,6 +419,7 @@ impl NetworkNodeConfigBuilder {
                 funding_tx_shell_builder: None,
                 #[cfg(target_arch = "wasm32")]
                 wasm_secret_key: None,
+                ..Default::default()
             })
         } else {
             None

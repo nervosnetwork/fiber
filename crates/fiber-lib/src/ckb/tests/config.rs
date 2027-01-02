@@ -225,3 +225,37 @@ fn test_find_matching_udt_empty_whitelist() {
     let found = udt_whitelist.find_matching_udt(&script);
     assert!(found.is_none());
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn test_ckb_config_watchtower_and_sweeper_defaults_and_overrides() {
+    use crate::ckb::CkbConfig;
+    use clap_serde_derive::ClapSerde;
+
+    let defaults = CkbConfig::from(
+        serde_yaml::from_str::<<CkbConfig as ClapSerde>::Opt>("{}").expect("parse empty config"),
+    );
+    assert_eq!(defaults.watchtower_fee_rate, 1_000);
+    assert!(defaults.sweeper_enabled);
+    assert_eq!(defaults.sweeper_fee_bump_percent, 20);
+    assert_eq!(defaults.sweeper_bump_interval_seconds, 60);
+    assert_eq!(defaults.sweeper_max_fee_rate, 20_000);
+
+    let overrides = CkbConfig::from(
+        serde_yaml::from_str::<<CkbConfig as ClapSerde>::Opt>(
+            r#"
+watchtower_fee_rate: 2500
+sweeper_enabled: false
+sweeper_fee_bump_percent: 35
+sweeper_bump_interval_seconds: 15
+sweeper_max_fee_rate: 50000
+"#,
+        )
+        .expect("parse overridden config"),
+    );
+    assert_eq!(overrides.watchtower_fee_rate, 2_500);
+    assert!(!overrides.sweeper_enabled);
+    assert_eq!(overrides.sweeper_fee_bump_percent, 35);
+    assert_eq!(overrides.sweeper_bump_interval_seconds, 15);
+    assert_eq!(overrides.sweeper_max_fee_rate, 50_000);
+}

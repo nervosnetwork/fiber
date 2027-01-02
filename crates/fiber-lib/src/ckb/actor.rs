@@ -23,6 +23,7 @@ use super::{
     funding::{FundingContext, LiveCellsExclusionMap},
     invariants::CheckedTx,
     signer::LocalSigner,
+    sweeper::SweeperMessage,
     tx_tracing_actor::{
         CkbTxTracer, CkbTxTracingActor, CkbTxTracingArguments, CkbTxTracingMessage,
     },
@@ -41,6 +42,7 @@ pub struct CkbChainState {
     funding_source_lock_script: packed::Script,
     live_cells_exclusion_map: LiveCellsExclusionMap,
     local_funded_inputs_by_tx: HashMap<packed::Byte32, HashSet<packed::OutPoint>>,
+    sweeper: Option<ActorRef<SweeperMessage>>,
 }
 
 impl CkbChainState {
@@ -95,6 +97,8 @@ pub enum CkbChainMessage {
     CreateTxTracer(CkbTxTracer),
     RemoveTxTracers(Hash256),
     ReportSendTxError(Hash256, RpcError),
+    /// Attach the CPFP sweeper actor so broadcast funding/shutdown transactions are tracked.
+    SetSweeper(ActorRef<SweeperMessage>),
 
     Stop,
 }
@@ -134,6 +138,7 @@ impl Actor for CkbChainActor {
             ckb_tx_tracing_actor,
             live_cells_exclusion_map: Default::default(),
             local_funded_inputs_by_tx: Default::default(),
+            sweeper: None,
         })
     }
 
@@ -439,10 +444,24 @@ impl Actor for CkbChainActor {
                         }
                     }
                 };
+                if result.is_ok() {
+                    if let Some(sweeper) = state.sweeper.as_ref() {
+                        let _ = sweeper.send_message(SweeperMessage::RegisterParentTx {
+                            tx: tx.clone(),
+                            parent_fee: None,
+                            tracked_input: None,
+                            is_revocation: false,
+                        });
+                    }
+                }
                 if !reply_port.is_closed() {
                     // ignore error
                     let _ = reply_port.send(result);
                 }
+            }
+
+            CkbChainMessage::SetSweeper(sweeper) => {
+                state.sweeper = Some(sweeper);
             }
 
             CkbChainMessage::CreateTxTracer(tracer) => {

@@ -37,6 +37,7 @@ impl Actor for TestCkbChainActor {
             ckb_tx_tracing_actor,
             live_cells_exclusion_map: Default::default(),
             local_funded_inputs_by_tx: Default::default(),
+            sweeper: None,
         })
     }
 
@@ -59,6 +60,7 @@ async fn test_build_unsigned_funding_tx_rejects_local_funding_lock() {
         tx_tracing_polling_interval_ms: 4_000,
         udt_whitelist: None,
         funding_tx_shell_builder: None,
+        ..Default::default()
     };
     let secret_key = SecretKey::from_slice(&[9u8; 32]).expect("valid secret key");
     let (actor, _handle) = Actor::spawn(None, TestCkbChainActor(secret_key), config)

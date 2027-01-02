@@ -6,6 +6,7 @@ pub mod invariants;
 mod jsonrpc_types_convert;
 pub(crate) mod settlement;
 pub mod signer;
+pub mod sweeper;
 mod tx_tracing_actor;
 
 pub use actor::{CkbChainActor, CkbChainMessage};
@@ -14,7 +15,11 @@ pub use invariants::{
 };
 
 pub use client::{GetCellsResponse, GetShutdownTxResponse, GetTxResponse};
-pub use config::{CkbConfig, UdtCfgInfosExt, DEFAULT_CKB_BASE_DIR_NAME};
+pub use config::{
+    CkbConfig, UdtCfgInfosExt, DEFAULT_CKB_BASE_DIR_NAME, DEFAULT_SWEEPER_BUMP_INTERVAL_SECONDS,
+    DEFAULT_SWEEPER_ENABLED, DEFAULT_SWEEPER_FEE_BUMP_PERCENT, DEFAULT_SWEEPER_MAX_FEE_RATE,
+    DEFAULT_WATCHTOWER_FEE_RATE,
+};
 pub use error::{CkbChainError, FundingError};
 pub use fiber_types::{UdtArgInfo, UdtCellDep, UdtCfgInfos, UdtDep, UdtScript};
 #[cfg(test)]
@@ -24,6 +29,7 @@ pub(crate) use funding::{
 };
 pub use funding::{FundingRequest, FundingTx};
 pub use signer::LocalSigner;
+pub use sweeper::{BumpTarget, SweeperActor, SweeperMessage, SweeperStore};
 pub(crate) use tx_tracing_actor::{
     is_permanent_send_tx_error, is_pool_conflict, is_pool_conflict_code,
 };

@@ -15,7 +15,7 @@ use crate::{
     watchtower::{sign_onchain_request, verify_onchain_signature},
 };
 
-use super::*;
+use super::{tests::build_settlement_tx, *};
 
 // Only the fee cell source is mocked. Settlement construction, persistent signer
 // state, RPC verification and signature application use the production paths.
@@ -5852,20 +5852,52 @@ async fn shutdown_drains_watchtower_rpc_without_fetching_another_page() {
             udt_whitelist: None,
             tx_tracing_polling_interval_ms: 4_000,
             funding_tx_shell_builder: None,
+            ..Default::default()
         },
         signer: LocalSigner::new(secp256k1::SecretKey::from_slice(&[21; 32]).unwrap()),
         periodic_check_running: Arc::new(AtomicBool::new(true)),
     };
     let worker = actor.spawn_periodic_check(&state);
-    let (mut stream, _) = timeout(Duration::from_secs(5), listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
-    let mut request = Vec::new();
-    let method = b"get_transactions";
-    while !request.windows(method.len()).any(|w| w == method) {
-        assert!(stream.read_buf(&mut request).await.unwrap() > 0);
-    }
+    let mut stream = loop {
+        let (mut conn, _) = timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut request = Vec::new();
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            assert!(conn.read_buf(&mut request).await.unwrap() > 0);
+        }
+        // Read the full body based on Content-Length if present.
+        let headers = String::from_utf8_lossy(&request);
+        if let Some(header_end) = headers.find("\r\n\r\n") {
+            let content_len = headers[..header_end]
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            let total_len = header_end + 4 + content_len;
+            while request.len() < total_len {
+                assert!(conn.read_buf(&mut request).await.unwrap() > 0);
+            }
+        }
+        if request
+            .windows(b"get_transactions".len())
+            .any(|w| w == b"get_transactions")
+        {
+            break conn;
+        }
+        // Reply to any preceding RPC (e.g. tx_pool_info for watchtower fee resolution) so
+        // run_periodic_check proceeds to get_transactions.
+        let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"not mocked"}}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        conn.write_all(response.as_bytes()).await.unwrap();
+    };
 
     // Closing must wait for the in-flight synchronous SDK call. An output-only
     // page normally triggers another get_transactions request.
@@ -6005,6 +6037,9 @@ fn external_unsigned_requests_expire_on_chain_lookup_errors_without_backoff() {
             fixture.channel.clone(),
             after_ttl_ms,
             &tokio_util::sync::CancellationToken::new(),
+            WatchtowerFeeParams::from_fee_rate(1000),
+            None,
+            None,
         );
         server.join().expect("mock rpc server finished");
 
