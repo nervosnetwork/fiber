@@ -1059,7 +1059,9 @@ impl Actor for LspService {
                     let store = state
                         .store
                         .namespaced(NodeNamespace::hosted_tenant(tenant_id.as_str()));
-                    store.ensure_current_schema()?;
+                    if !state.supervisor.is_active(&tenant_id) && !store.is_current_schema() {
+                        store.ensure_current_schema()?;
+                    }
                     Ok(store)
                 })();
                 let _ = reply.send(result);
