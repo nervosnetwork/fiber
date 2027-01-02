@@ -348,7 +348,10 @@ fn test_history_with_time_pass() {
         assert!(prob >= prev_prob);
         prev_prob = prob;
         if i >= 21 {
-            assert!(prob >= 0.5);
+            // At i = 21, cannot_send() reaches 2 while amount = 1. Because the bimodal density
+            // is strictly decreasing near 0, the exact integral P(X >= 1 | 0 <= X <= 2) is
+            // slightly below 0.5 (~0.5 - 1/(4*s)); the old primitive only hit 0.5 via f64 rounding.
+            assert!(prob >= 0.5 - 1e-6);
         }
         if i == 99 {
             assert!(prob >= 0.95);
@@ -2439,4 +2442,126 @@ fn test_fail_node_persists_all_channel_directions_in_single_batch_commit() {
             assert_eq!(entry.fail_time, expected_time);
         }
     }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_history_large_ckb_channel_probability_no_underflow() {
+    let mock = MockHistory::new();
+    let mut history = mock.history;
+    let from = gen_rand_fiber_public_key();
+    let target = gen_rand_fiber_public_key();
+    let channel_outpoint = gen_rand_channel_outpoint();
+    let (direction, _) = output_direction(from, target);
+
+    let ckb = 100_000_000_u128;
+    let capacity = 20_000 * ckb;
+    let now = now_timestamp_as_millis_u64();
+    history.add_result(
+        channel_outpoint.clone(),
+        direction,
+        TimedResult {
+            success_time: now,
+            success_amount: 6_000 * ckb,
+            fail_time: now,
+            fail_amount: 10_000 * ckb,
+        },
+    );
+
+    // Amounts <= success_amount must always return 1.0 even when capacity >> bimodal_scale_msat.
+    assert_eq!(
+        history.eval_probability(from, target, &channel_outpoint, ckb, capacity),
+        1.0
+    );
+    assert_eq!(
+        history.eval_probability(from, target, &channel_outpoint, 6_000 * ckb, capacity),
+        1.0
+    );
+
+    // Interior amounts must stay finite, > DEFAULT_MIN_PROBABILITY (0.01), and strictly decreasing.
+    let p_7k = history.eval_probability(from, target, &channel_outpoint, 7_000 * ckb, capacity);
+    let p_8k = history.eval_probability(from, target, &channel_outpoint, 8_000 * ckb, capacity);
+    let p_9k = history.eval_probability(from, target, &channel_outpoint, 9_000 * ckb, capacity);
+    assert!(p_7k.is_finite() && p_8k.is_finite() && p_9k.is_finite());
+    assert!(p_7k < 1.0 && p_7k > p_8k && p_8k > p_9k && p_9k > 0.01);
+
+    // Amounts >= fail_amount must return 0.0.
+    assert_eq!(
+        history.eval_probability(from, target, &channel_outpoint, 10_000 * ckb, capacity),
+        0.0
+    );
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_history_udt_18_decimals_probability_no_underflow() {
+    let mock = MockHistory::new();
+    let mut history = mock.history;
+    let from = gen_rand_fiber_public_key();
+    let target = gen_rand_fiber_public_key();
+    let channel_outpoint = gen_rand_channel_outpoint();
+    let (direction, _) = output_direction(from, target);
+
+    let unit = 10_u128.pow(18);
+    let capacity = 100 * unit;
+    let now = now_timestamp_as_millis_u64();
+    history.apply_pair_result(channel_outpoint.clone(), direction, 50 * unit, false, now);
+
+    // A single failure at 50 tokens must not blacklist normal smaller amounts via f64 underflow.
+    let p_1 = history.eval_probability(from, target, &channel_outpoint, unit, capacity);
+    let p_10 = history.eval_probability(from, target, &channel_outpoint, 10 * unit, capacity);
+    let p_25 = history.eval_probability(from, target, &channel_outpoint, 25 * unit, capacity);
+    let p_40 = history.eval_probability(from, target, &channel_outpoint, 40 * unit, capacity);
+    assert!(p_1.is_finite() && p_10.is_finite() && p_25.is_finite() && p_40.is_finite());
+    assert!(p_1 < 1.0 && p_1 > p_10 && p_10 > p_25 && p_25 > p_40 && p_40 > 0.01);
+
+    assert_eq!(
+        history.eval_probability(from, target, &channel_outpoint, 50 * unit, capacity),
+        0.0
+    );
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_history_unknown_capacity_hop_hint_probability_after_failure() {
+    let mock = MockHistory::new();
+    let mut history = mock.history;
+    let from = gen_rand_fiber_public_key();
+    let target = gen_rand_fiber_public_key();
+    let channel_outpoint = gen_rand_channel_outpoint();
+    let (direction, _) = output_direction(from, target);
+
+    // Hop hints use capacity = u128::MAX in graph search.
+    let capacity = u128::MAX;
+    let now = now_timestamp_as_millis_u64();
+
+    // 18-decimal UDT failure on unknown-capacity hop hint.
+    let unit = 10_u128.pow(18);
+    history.apply_pair_result(channel_outpoint.clone(), direction, 50 * unit, false, now);
+    let p_10 = history.eval_probability(from, target, &channel_outpoint, 10 * unit, capacity);
+    let p_25 = history.eval_probability(from, target, &channel_outpoint, 25 * unit, capacity);
+    let p_40 = history.eval_probability(from, target, &channel_outpoint, 40 * unit, capacity);
+    assert!((p_10 - 0.8).abs() < 1e-6, "expected ~0.8, got {p_10}");
+    assert!((p_25 - 0.5).abs() < 1e-6, "expected ~0.5, got {p_25}");
+    assert!((p_40 - 0.2).abs() < 1e-6, "expected ~0.2, got {p_40}");
+    assert!(p_10 > p_25 && p_25 > p_40);
+
+    // CKB failure (5 CKB) on unknown-capacity hop hint.
+    history.reset();
+    history.apply_pair_result(channel_outpoint.clone(), direction, 500_000_000, false, now);
+    let p_1c = history.eval_probability(from, target, &channel_outpoint, 100_000_000, capacity);
+    let p_2_5c = history.eval_probability(from, target, &channel_outpoint, 250_000_000, capacity);
+    let p_4c = history.eval_probability(from, target, &channel_outpoint, 400_000_000, capacity);
+    assert!((p_1c - 0.8).abs() < 1e-6, "expected ~0.8, got {p_1c}");
+    assert!((p_2_5c - 0.5).abs() < 1e-6, "expected ~0.5, got {p_2_5c}");
+    assert!((p_4c - 0.2).abs() < 1e-6, "expected ~0.2, got {p_4c}");
+    assert!(p_1c > p_2_5c && p_2_5c > p_4c);
+
+    // Extreme bounds near u128::MAX must not lose precision via f64 subtraction.
+    let prob_near_max =
+        history.get_channel_probability(capacity, u128::MAX - 10, u128::MAX, u128::MAX - 5);
+    assert!(
+        prob_near_max.is_finite() && (prob_near_max - 0.5).abs() < 1e-6,
+        "expected ~0.5, got {prob_near_max}"
+    );
 }
