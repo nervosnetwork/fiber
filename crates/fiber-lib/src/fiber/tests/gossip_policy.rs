@@ -1,7 +1,7 @@
 use crate::fiber::gossip_policy::{
     ByteRateLimitConfig, ByteTokenBucket, ChannelUpdateLimitDecision, ChannelUpdateLimiter,
-    ChannelUpdateLimiterKey, ChannelUpdateRateLimitConfig, GossipBanConfig, GossipPolicyConfig,
-    GossipPolicyState, GossipViolation,
+    ChannelUpdateLimiterKey, ChannelUpdateRateLimitConfig, DiscreteTokenBucket, GossipBanConfig,
+    GossipPolicyConfig, GossipPolicyState, GossipViolation,
 };
 use crate::fiber::{config::FiberConfig, gossip::GossipConfig};
 use crate::tests::gen_utils::{gen_rand_channel_outpoint, gen_rand_fiber_public_key};
@@ -648,4 +648,38 @@ fn test_channel_update_limiter_global_eviction_prevents_new_peer_starvation() {
         ChannelUpdateLimitDecision::Allowed
     );
     assert_eq!(limiter.tracked_keys(), 4);
+}
+
+#[test]
+fn test_discrete_token_bucket_unix_timestamp_no_u32_truncation_or_clock_step_back_refill() {
+    let mut bucket = DiscreteTokenBucket::new(5, 400);
+    let t0 = 1_770_000_000_000_u64;
+
+    for _ in 0..400 {
+        assert!(bucket.try_consume(t0));
+    }
+    assert!(!bucket.try_consume(t0));
+    // A 1ms backward clock step must not wrap `(elapsed / 5) as u32` to `u32::MAX` and refill.
+    assert!(!bucket.try_consume(t0 - 1));
+    // An idle gap of exactly `2^32` intervals must not wrap `refill` to `0`.
+    assert!(bucket.try_consume(t0 + (1u64 << 32) * 5));
+}
+
+#[test]
+fn test_channel_update_limiter_anchors_first_refill_to_first_timestamp() {
+    let key = ChannelUpdateLimiterKey::new(
+        gen_rand_fiber_public_key(),
+        gen_rand_channel_outpoint(),
+        true,
+    );
+    let mut limiter = ChannelUpdateRateLimitConfig {
+        interval_ms: 60_000,
+        burst: 1,
+    }
+    .build_limiter();
+    let t0 = 1_770_000_059_999_u64;
+
+    assert!(limiter.try_acquire(&key, t0));
+    assert!(!limiter.try_acquire(&key, t0 + 1));
+    assert!(limiter.try_acquire(&key, t0 + 60_000));
 }

@@ -507,16 +507,26 @@ impl DiscreteTokenBucket {
             return;
         }
 
+        if self.available == self.capacity {
+            self.last_refill_ms = now_ms;
+            return;
+        }
+
         let elapsed_ms = now_ms - self.last_refill_ms;
-        let refill = (elapsed_ms / self.interval_ms) as u32;
+        let refill = elapsed_ms / self.interval_ms;
         if refill == 0 {
             return;
         }
 
-        self.available = self.available.saturating_add(refill).min(self.capacity);
-        self.last_refill_ms = self
-            .last_refill_ms
-            .saturating_add(u64::from(refill) * self.interval_ms);
+        let refill_u32 = u32::try_from(refill).unwrap_or(u32::MAX);
+        self.available = self.available.saturating_add(refill_u32).min(self.capacity);
+        if self.available == self.capacity {
+            self.last_refill_ms = now_ms;
+        } else {
+            self.last_refill_ms = self
+                .last_refill_ms
+                .saturating_add(refill * self.interval_ms);
+        }
     }
 
     pub(crate) fn try_consume(&mut self, now_ms: u64) -> bool {

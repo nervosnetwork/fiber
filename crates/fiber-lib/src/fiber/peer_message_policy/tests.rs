@@ -349,6 +349,27 @@ fn zero_ban_threshold_never_bans() {
     assert!(!policy.is_banned(&peer, 0));
 }
 
+#[test]
+fn unix_timestamp_clock_step_back_does_not_refill_depleted_message_bucket() {
+    let peer = Privkey::from_slice(&[34u8; 32]).pubkey();
+    let mut policy = PeerMessagePolicy::with_limits(
+        8,
+        PEER_MESSAGE_BURST.saturating_add(1),
+        PEER_MESSAGE_BURST_BYTES.saturating_add(1),
+    );
+    let t0 = 1_770_000_000_000_u64;
+
+    for _ in 0..PEER_MESSAGE_BURST {
+        expect_allowed(&mut policy, &peer, 1, t0);
+    }
+    assert_eq!(policy.admit(&peer, 1, t0), PeerMessageAdmission::Disconnect);
+    assert_eq!(
+        policy.admit(&peer, 1, t0 - 1),
+        PeerMessageAdmission::Disconnect
+    );
+    expect_allowed(&mut policy, &peer, 1, t0 + PEER_MESSAGE_INTERVAL_MS);
+}
+
 impl PeerMessagePolicy {
     pub(crate) fn in_flight(&self) -> (u32, u64) {
         (
