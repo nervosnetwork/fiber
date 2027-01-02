@@ -7557,3 +7557,132 @@ async fn test_build_shutdown_tx_rejects_output_below_occupied_capacity() {
         "unexpected error: {err}"
     );
 }
+
+#[tokio::test]
+async fn test_replayed_add_tlc_succeeds_at_in_flight_limit_and_aged_expiry() {
+    let (mut a, mut b, id) =
+        create_nodes_with_established_channel(100_000_000_000, 11_800_000_000, false).await;
+    let mut receiver = b.get_channel_actor_state(id);
+    b.stop().await;
+    a.stop().await;
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let (network, task) = Actor::spawn(None, CaptureNetwork, captured).await.unwrap();
+    receiver.network = Some(network.clone().into());
+    let peer = ChannelActor::new(b.pubkey, a.pubkey, network.clone(), b.store.clone(), None);
+
+    let expiry =
+        now_timestamp_as_millis_u64() + crate::fiber::config::DEFAULT_TLC_EXPIRY_DELTA + 60_000;
+    let add = AddTlc {
+        channel_id: id,
+        tlc_id: 0,
+        amount: 100_000_000,
+        payment_hash: crate::gen_rand_sha256_hash(),
+        expiry,
+        hash_algorithm: fiber_types::HashAlgorithm::CkbHash,
+        onion_packet: None,
+    };
+    peer.handle_add_tlc_peer_message(&mut receiver, add.clone())
+        .expect("initial AddTlc succeeds");
+    assert_eq!(receiver.tlc_state.received_tlcs.next_tlc_id, 1);
+
+    // Case 1: Replay succeeds when max_tlc_number_in_flight is already reached.
+    receiver.local_constraints.max_tlc_number_in_flight = 1;
+    peer.handle_add_tlc_peer_message(&mut receiver, add.clone())
+        .expect("idempotent replay must succeed at max_tlc_number_in_flight");
+    assert_eq!(receiver.tlc_state.received_tlcs.next_tlc_id, 1);
+    assert_eq!(receiver.tlc_state.received_tlcs.tlcs.len(), 1);
+
+    // Case 2: Replay succeeds when max_tlc_value_in_flight is already reached.
+    receiver.local_constraints.max_tlc_number_in_flight = 10;
+    receiver.local_constraints.max_tlc_value_in_flight = add.amount;
+    peer.handle_add_tlc_peer_message(&mut receiver, add.clone())
+        .expect("idempotent replay must succeed at max_tlc_value_in_flight");
+    assert_eq!(receiver.tlc_state.received_tlcs.next_tlc_id, 1);
+    assert_eq!(receiver.tlc_state.received_tlcs.tlcs.len(), 1);
+
+    // Case 3: Replay succeeds even when the existing TLC expiry has aged past check_tlc_expiry.
+    receiver
+        .tlc_state
+        .get_mut(&TLCId::Received(0))
+        .unwrap()
+        .expiry = 1;
+    let mut aged_add = add.clone();
+    aged_add.expiry = 1;
+    peer.handle_add_tlc_peer_message(&mut receiver, aged_add.clone())
+        .expect("idempotent replay must succeed even when expiry aged");
+
+    // Case 4: Conflicting replay is still rejected even at limit/aged expiry.
+    let mut conflicting = aged_add;
+    conflicting.amount += 1;
+    let err = peer
+        .handle_add_tlc_peer_message(&mut receiver, conflicting)
+        .expect_err("conflicting replay must still be rejected");
+    assert!(
+        err.to_string().contains("Conflicting replayed tlc"),
+        "unexpected error: {err}"
+    );
+
+    network.stop(None);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_drain_pending_messages_continues_after_invalid_peer_message() {
+    let (mut a, mut b, id) =
+        create_nodes_with_established_channel(100_000_000_000, 11_800_000_000, false).await;
+    let mut receiver = b.get_channel_actor_state(id);
+    b.stop().await;
+    a.stop().await;
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let (network, task) = Actor::spawn(None, CaptureNetwork, captured).await.unwrap();
+    receiver.network = Some(network.clone().into());
+    let peer = ChannelActor::new(b.pubkey, a.pubkey, network.clone(), b.store.clone(), None);
+    let (myself, handle) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
+
+    // First queued message is invalid (expired), second is valid.
+    let invalid_add = AddTlc {
+        channel_id: id,
+        tlc_id: 0,
+        amount: 100_000_000,
+        payment_hash: crate::gen_rand_sha256_hash(),
+        expiry: 0,
+        hash_algorithm: fiber_types::HashAlgorithm::CkbHash,
+        onion_packet: None,
+    };
+    let valid_add = AddTlc {
+        channel_id: id,
+        tlc_id: 0,
+        amount: 100_000_000,
+        payment_hash: crate::gen_rand_sha256_hash(),
+        expiry: now_timestamp_as_millis_u64()
+            + crate::fiber::config::DEFAULT_TLC_EXPIRY_DELTA
+            + 60_000,
+        hash_algorithm: fiber_types::HashAlgorithm::CkbHash,
+        onion_packet: None,
+    };
+    receiver
+        .queue_pending_peer_message(FiberChannelMessage::AddTlc(invalid_add))
+        .expect("queue invalid message");
+    receiver
+        .queue_pending_peer_message(FiberChannelMessage::AddTlc(valid_add))
+        .expect("queue valid message");
+
+    peer.drain_pending_messages(&myself, &mut receiver).await;
+
+    assert!(
+        receiver.pending_messages.peer_messages.is_empty(),
+        "drain_pending_messages must drain past an invalid message"
+    );
+    assert!(
+        receiver.tlc_state.get(&TLCId::Received(0)).is_some(),
+        "valid message queued behind an invalid one must be processed"
+    );
+    assert_eq!(receiver.tlc_state.received_tlcs.next_tlc_id, 1);
+
+    myself.stop(None);
+    handle.await.unwrap();
+    network.stop(None);
+    task.await.unwrap();
+}

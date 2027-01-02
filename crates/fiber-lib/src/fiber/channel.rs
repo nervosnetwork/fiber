@@ -2072,28 +2072,40 @@ where
         // TODO: here we only check the error which sender didn't follow agreed rules,
         //       if any error happened here we need go to shutdown procedure
 
+        if !state.can_be_tlc_receiver() {
+            return Err(ProcessingChannelError::IncorrectTlcDirection);
+        }
+        let tlc_id = TLCId::Received(add_tlc.tlc_id);
+        // A reconnect replays the updates we never saw acknowledged, so the peer can resend an
+        // AddTlc that is already applied here. Check idempotent replay before running new-TLC
+        // limits/expiry checks so a channel at its in-flight limit or with an aged TLC expiry
+        // does not reject the replay and wedge recovery.
+        if matches!(
+            state.state,
+            ChannelState::ChannelReady | ChannelState::ShuttingDown(_)
+        ) {
+            if let Some(existing) = state.tlc_state.get(&tlc_id) {
+                let identical = existing.amount == add_tlc.amount
+                    && existing.payment_hash == add_tlc.payment_hash
+                    && existing.expiry == add_tlc.expiry
+                    && existing.hash_algorithm == add_tlc.hash_algorithm
+                    && !existing.is_offered();
+                return if identical {
+                    Ok(())
+                } else {
+                    Err(ProcessingChannelError::InvalidParameter(format!(
+                        "Conflicting replayed tlc {:?}",
+                        tlc_id
+                    )))
+                };
+            }
+        }
+
         state.check_for_tlc_update(TlcUpdateAction::AddTlcPeer {
             amount: add_tlc.amount,
         })?;
         state.check_tlc_expiry(add_tlc.expiry)?;
-        let tlc_info = state.create_inbounding_tlc(add_tlc.clone())?;
-        // A reconnect replays the updates we never saw acknowledged, so the peer can resend an
-        // AddTlc that is already applied here. Rejecting the duplicate aborted recovery and wedged
-        // the channel; accept it as a no-op when it describes the same TLC.
-        if let Some(existing) = state.tlc_state.get(&tlc_info.tlc_id) {
-            let identical = existing.amount == tlc_info.amount
-                && existing.payment_hash == tlc_info.payment_hash
-                && existing.expiry == tlc_info.expiry
-                && existing.is_offered() == tlc_info.is_offered();
-            return if identical {
-                Ok(())
-            } else {
-                Err(ProcessingChannelError::InvalidParameter(format!(
-                    "Conflicting replayed tlc {:?}",
-                    tlc_info.tlc_id
-                )))
-            };
-        }
+        let tlc_info = state.create_inbounding_tlc(add_tlc)?;
         state.check_insert_tlc(&tlc_info)?;
         state.tlc_state.add_received_tlc(tlc_info);
         state.increment_next_received_tlc_id();
@@ -13935,14 +13947,25 @@ where
         &self,
         myself: &ActorRef<ChannelActorMessage>,
         state: &mut ChannelActorState,
-    ) -> ProcessingChannelResult {
-        while !state.signing_context.is_awaiting_signature() {
+    ) {
+        while !state.signing_context.is_awaiting_signature()
+            && state.ensure_v2_not_quarantined().is_ok()
+        {
             let Some(message) = state.take_next_pending_peer_message() else {
                 break;
             };
-            Box::pin(self.handle_peer_message(myself, state, message)).await?;
+            if let Err(error) =
+                Box::pin(self.handle_peer_message(myself, state, message.clone())).await
+            {
+                error!(
+                    "{:?} Error while processing pending channel message: {:?} with message: {:?}",
+                    state.get_local_pubkey(),
+                    error,
+                    message
+                );
+                debug_event!(&self.network, &format!("{:?}", error));
+            }
         }
-        Ok(())
     }
 
     pub(crate) async fn handle_signer_notification(
@@ -14168,7 +14191,7 @@ where
         self.resume_external_v2(myself, state, request.transition())
             .await?;
         self.checkpoint_external_wait(state);
-        self.drain_pending_messages(myself, state).await?;
+        self.drain_pending_messages(myself, state).await;
         if !state.signing_context.is_awaiting_signature()
             && state.ensure_v2_not_quarantined().is_ok()
             && state.peer_response_wait_v2().is_some()
