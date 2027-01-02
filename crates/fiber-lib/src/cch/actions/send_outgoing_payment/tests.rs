@@ -97,3 +97,62 @@ fn test_cch01_lightning_cltv_limit_rejects_sub_block_expiry() {
         Some(i32::MAX)
     );
 }
+
+#[test]
+fn test_lnd_unknown_invoice_already_paid_returns_inflight_event() {
+    let payment_hash = Hash256::from([45; 32]);
+    for msg in ["invoice is already paid", "Invoice is already paid"] {
+        let error = tonic::Status::unknown(msg);
+
+        let event =
+            SendLightningOutgoingPaymentExecutor::event_for_payment_error(payment_hash, &error)
+                .expect("already-paid errors should be tracked as inflight");
+
+        match event {
+            CchTrackingEvent::PaymentChanged {
+                payment_hash: event_payment_hash,
+                source,
+                payment_preimage,
+                status,
+                failure_reason,
+            } => {
+                assert_eq!(event_payment_hash, payment_hash);
+                assert_eq!(source, PaymentSource::Lightning);
+                assert_eq!(payment_preimage, None);
+                assert_eq!(status, PaymentStatus::Inflight);
+                assert_eq!(failure_reason, None);
+            }
+            CchTrackingEvent::InvoiceChanged { .. } => {
+                panic!("payment errors should not produce invoice events")
+            }
+        }
+    }
+}
+
+#[test]
+fn test_lnd_unknown_payment_in_transition_returns_inflight_event() {
+    let payment_hash = Hash256::from([46; 32]);
+    let error = tonic::Status::unknown("payment is in transition");
+
+    let event = SendLightningOutgoingPaymentExecutor::event_for_payment_error(payment_hash, &error)
+        .expect("in-transition errors should be tracked as inflight");
+
+    match event {
+        CchTrackingEvent::PaymentChanged {
+            payment_hash: event_payment_hash,
+            source,
+            payment_preimage,
+            status,
+            failure_reason,
+        } => {
+            assert_eq!(event_payment_hash, payment_hash);
+            assert_eq!(source, PaymentSource::Lightning);
+            assert_eq!(payment_preimage, None);
+            assert_eq!(status, PaymentStatus::Inflight);
+            assert_eq!(failure_reason, None);
+        }
+        CchTrackingEvent::InvoiceChanged { .. } => {
+            panic!("payment errors should not produce invoice events")
+        }
+    }
+}
