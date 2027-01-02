@@ -507,10 +507,11 @@ impl Pubkey {
     }
 
     pub fn from_slice(slice: &[u8]) -> Result<Self, secp256k1::Error> {
-        // Validate by parsing, then store the bytes directly
-        let _ = PublicKey::from_slice(slice)?;
-        let mut bytes = [0u8; PUBKEY_SIZE];
-        bytes.copy_from_slice(slice);
+        let bytes: [u8; PUBKEY_SIZE] = slice
+            .try_into()
+            .map_err(|_| secp256k1::Error::InvalidPublicKey)?;
+        // Validate by parsing, then store the compressed bytes directly.
+        let _ = PublicKey::from_slice(&bytes)?;
         Ok(Pubkey(bytes))
     }
 
@@ -538,5 +539,18 @@ impl Pubkey {
             .not_inf()
             .map_err(|_| "derived public key is point at infinity".to_string())?;
         Ok(PublicKey::from(point).into())
+    }
+}
+
+impl core::str::FromStr for Pubkey {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let hex_str = s
+            .strip_prefix("0x")
+            .or_else(|| s.strip_prefix("0X"))
+            .unwrap_or(s);
+        let bytes = hex::decode(hex_str).map_err(|err| format!("invalid pubkey hex: {err}"))?;
+        Self::from_slice(&bytes).map_err(|err| format!("invalid pubkey: {err}"))
     }
 }
