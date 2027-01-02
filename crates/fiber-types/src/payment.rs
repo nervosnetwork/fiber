@@ -1182,8 +1182,21 @@ impl PaymentSession {
         !self.calc_payment_status().is_final()
     }
 
+    /// Unix time in milliseconds after which nothing new may be dispatched.
+    /// Derived from persisted fields, so a restart does not extend it.
+    pub fn deadline(&self) -> Option<u64> {
+        let timeout = self.request.timeout?.saturating_mul(1000);
+        Some(self.created_at.saturating_add(timeout))
+    }
+
+    /// Whether the caller's `timeout` has elapsed. Issued TLCs may still settle.
+    pub fn is_timed_out(&self) -> bool {
+        self.deadline()
+            .is_some_and(|deadline| crate::now_timestamp_as_millis_u64() >= deadline)
+    }
+
     pub fn allow_more_attempts(&self) -> bool {
-        if !self.can_retry() {
+        if !self.can_retry() || self.is_timed_out() {
             return false;
         }
 

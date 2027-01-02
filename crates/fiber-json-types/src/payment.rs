@@ -199,7 +199,9 @@ pub struct SendPaymentCommandParams {
     /// the encoded invoice to send to the recipient
     pub invoice: Option<String>,
 
-    /// the payment timeout in seconds, if the payment is not completed within this time, it will be cancelled
+    /// the payment timeout in seconds, not set by default. After it, no new attempt or retry is started, so 0 fails unless `dry_run` is set.
+    /// TLCs already sent, or queued on a channel, are not cancelled and may still succeed.
+    /// Only pay again once the status is `Failed`: any other status means the payment can still complete.
     #[serde_as(as = "Option<U64Hex>")]
     #[schemars(schema_with = "schema_as_uint_hex_optional")]
     pub timeout: Option<u64>,

@@ -1120,7 +1120,9 @@ Sends a payment to a peer.
  suppose the payment router is with N hops, the total tlc expiry limit is at least (N-1) * 4 hours
  this is also the default value for the payment if this parameter is not provided
 * `invoice` - <em>`Option<String>`</em>, the encoded invoice to send to the recipient
-* `timeout` - <em>`Option<u64>`</em>, the payment timeout in seconds, if the payment is not completed within this time, it will be cancelled
+* `timeout` - <em>`Option<u64>`</em>, the payment timeout in seconds, not set by default. After it, no new attempt or retry is started, so 0 fails unless `dry_run` is set.
+ TLCs already sent, or queued on a channel, are not cancelled and may still succeed.
+ Only pay again once the status is `Failed`: any other status means the payment can still complete.
 * `max_fee_amount` - <em>`Option<u128>`</em>, the maximum fee amounts in shannons that the sender is willing to pay.
  Note: In trampoline routing mode, the sender will use the max_fee_amount as the total fee as much as possible.
 * `max_fee_rate` - <em>`Option<u64>`</em>, the maximum fee rate per thousand, default is 5 (0.5%)
