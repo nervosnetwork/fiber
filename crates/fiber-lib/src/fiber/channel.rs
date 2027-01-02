@@ -24,7 +24,8 @@ use crate::fiber::network::{
 use crate::fiber::onchain_tlc_reconcile::{
     collect_onchain_confirmed_payer_tlcs, collect_onchain_excluded_fulfilled_tlcs,
     collect_onchain_excluded_tlcs, collect_onchain_fulfilled_tlcs, collect_onchain_payer_failures,
-    collect_onchain_received_timeout_settled_tlcs, collect_onchain_timeout_settled_tlcs,
+    collect_onchain_received_timeout_settled_tlcs, collect_onchain_revoked_failed_tlcs,
+    collect_onchain_revoked_fulfilled_tlcs, collect_onchain_timeout_settled_tlcs,
     confirm_onchain_payer_fulfill, has_unresolved_onchain_tlcs, onchain_fulfilled_preimage,
     OnChainConfirmedPayerTlc, OnChainTimeoutTlcRole, OnChainTlcSettlement,
 };
@@ -3663,7 +3664,8 @@ where
         // Collect first so we don't borrow `tlc_state` across the state mutations and message sends.
         let mut fulfilled = collect_onchain_fulfilled_tlcs(state, &self.store);
         let excluded_fulfilled = collect_onchain_excluded_fulfilled_tlcs(state, &self.store);
-        for tlc in excluded_fulfilled {
+        let revoked_fulfilled = collect_onchain_revoked_fulfilled_tlcs(state, &self.store);
+        for tlc in excluded_fulfilled.into_iter().chain(revoked_fulfilled) {
             if !fulfilled
                 .iter()
                 .any(|existing| existing.tlc_id == tlc.tlc_id)
@@ -3923,7 +3925,10 @@ where
 
     fn fail_onchain_excluded_tlcs(&self, state: &mut ChannelActorState) -> bool {
         let mut applied = true;
-        for tlc in collect_onchain_excluded_tlcs(state, &self.store) {
+        for tlc in collect_onchain_excluded_tlcs(state, &self.store)
+            .into_iter()
+            .chain(collect_onchain_revoked_failed_tlcs(state, &self.store))
+        {
             let session_key = tlc.session_key();
             let reason = tlc.remove_reason(TlcErrorCode::PermanentChannelFailure);
             match tlc.role {
