@@ -24,8 +24,7 @@ use crate::{
     },
     now_timestamp_as_millis_u64,
 };
-use fiber_types::{Hash256, UdtCfgInfos};
-use fiber_types::{UdtArgInfo, UdtScript};
+use fiber_types::{Hash256, UdtArgInfo, UdtCellDep, UdtCfgInfos, UdtDep, UdtScript};
 
 use crate::ckb::CkbChainMessage;
 
@@ -175,12 +174,43 @@ impl MockContext {
             script_cell_deps.insert(contract, cell_deps);
         }
 
-        let mock_udt_infos = UdtCfgInfos(vec![UdtArgInfo {
-            name: "Mock UDT".to_string(),
-            script: UdtScript::default(),
-            auto_accept_amount: None,
-            cell_deps: vec![],
-        }]);
+        let simple_udt_script = contract_default_scripts
+            .get(&Contract::SimpleUDT)
+            .expect("SimpleUDT script exists");
+        let simple_udt_deps = script_cell_deps
+            .get(&Contract::SimpleUDT)
+            .expect("SimpleUDT cell deps exist")
+            .iter()
+            .map(|dep| match dep {
+                ScriptCellDep::CellDep(cell_dep) => UdtDep::with_cell_dep(UdtCellDep {
+                    out_point: cell_dep.out_point().into(),
+                    dep_type: cell_dep.dep_type().try_into().expect("valid dep type"),
+                }),
+                ScriptCellDep::TypeID(type_id) => UdtDep::with_type_id(type_id.clone().into()),
+            })
+            .collect();
+
+        let mock_udt_infos = UdtCfgInfos(vec![
+            UdtArgInfo {
+                name: "Mock UDT".to_string(),
+                script: UdtScript::default(),
+                auto_accept_amount: None,
+                cell_deps: vec![],
+            },
+            UdtArgInfo {
+                name: "SimpleUDT".to_string(),
+                script: UdtScript {
+                    code_hash: simple_udt_script.code_hash().unpack(),
+                    hash_type: simple_udt_script
+                        .hash_type()
+                        .try_into()
+                        .expect("valid hash type"),
+                    args: "0x.*".to_string(),
+                },
+                auto_accept_amount: None,
+                cell_deps: simple_udt_deps,
+            },
+        ]);
 
         let contracts = ContractsInfo {
             contract_default_scripts,

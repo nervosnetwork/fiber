@@ -357,6 +357,28 @@ impl ContractsContext {
         Ok(builder.build())
     }
 
+    pub(crate) async fn get_cell_deps_with_udt(
+        &self,
+        contracts: Vec<Contract>,
+        udt_script: &Option<Script>,
+    ) -> Result<CellDepVec, ContractsContextError> {
+        let cell_deps = self.get_cell_deps(contracts).await?;
+        if let Some(udt_script) = udt_script {
+            let udt = self
+                .get_udt_info(udt_script)
+                .ok_or_else(|| ContractsContextError::CannotResolveUdtInfo(udt_script.clone()))?;
+            let udt_cell_deps = self
+                .get_udt_cell_deps(udt.cell_deps.iter().cloned().map(Into::into).collect())
+                .await?;
+            let res = cell_deps
+                .into_iter()
+                .chain(udt_cell_deps)
+                .collect::<Vec<CellDep>>();
+            return Ok(res.pack());
+        }
+        Ok(cell_deps)
+    }
+
     pub fn get_udt_whitelist(&self) -> &UdtCfgInfos {
         &self.contracts.udt_whitelist
     }
@@ -464,17 +486,9 @@ pub async fn get_cell_deps(
     contracts: Vec<Contract>,
     udt_script: &Option<Script>,
 ) -> Result<CellDepVec, ContractsContextError> {
-    let cell_deps = get_cell_deps_by_contracts(contracts).await?;
-    if let Some(udt_script) = udt_script {
-        if let Ok(udt_cell_deps) = get_udt_cell_deps(udt_script).await {
-            let res = cell_deps
-                .into_iter()
-                .chain(udt_cell_deps)
-                .collect::<Vec<CellDep>>();
-            return Ok(res.pack());
-        }
-    }
-    Ok(cell_deps)
+    get_contracts_context()
+        .get_cell_deps_with_udt(contracts, udt_script)
+        .await
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -496,3 +510,6 @@ pub fn get_cell_deps_count(contracts: Vec<Contract>, udt_script: &Option<Script>
     }
     count
 }
+
+#[cfg(test)]
+mod tests;
