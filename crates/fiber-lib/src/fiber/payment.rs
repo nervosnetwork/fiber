@@ -1024,9 +1024,8 @@ pub enum PaymentActorMessage {
         attempt_id: Option<u64>,
         is_resplit: bool,
     },
-    /// Retry a persisted failed MPP part when a route returns after restart,
-    /// deferring transient route-unavailable errors instead of failing the session.
-    RecoverFailedMpp(Option<u64>),
+    /// Wake retries deferred while `NetworkGraph::is_boot_ready()` was false.
+    WakeBootDeferred,
     /// Resume startup work unless this actor already scheduled or handled this attempt.
     ResumeAfterClosedChannel(u64),
     /// Acknowledge a closed source only after its queued Add's outcome is persisted.
@@ -1083,11 +1082,16 @@ pub struct PaymentActorState {
     pending_add_results: HashSet<u64>,
     // Scope slot exhaustion to this payment, including any replacement MPP parts.
     full_tlc_channels: HashSet<(Pubkey, OutPoint)>,
-    // Avoid stopping the actor on periodic checks while an MPP resplit retry
-    // timer is already armed.
+    // Avoid stopping the actor on periodic checks while a replacement MPP resplit timer is armed.
     pending_resplit_retries: usize,
     // Pending wake-up at the payment deadline, aborted when the actor stops.
     deadline_timer: Option<DeadlineTimer>,
+    // Fresh `SendPayment` / trampoline forwards initiated during boot must fail fast rather
+    // than deferring behind startup channel reestablishment; recovered sessions may defer.
+    allow_boot_defer: bool,
+    // Retry targets (`None` or `Some(attempt_id)`) deferred while `NetworkGraph::is_boot_ready()`
+    // is false; woken by `WakeBootDeferred` on channel `Up`, channel retirement, or `FinishBoot`.
+    boot_deferred_attempts: HashSet<Option<u64>>,
 }
 
 type DeadlineTimer =
@@ -1099,6 +1103,7 @@ impl PaymentActorState {
             session_key,
             init_command,
         } = args;
+        let allow_boot_defer = !matches!(init_command, PaymentActorMessage::SendPayment(..));
         Self {
             session_key,
             init_command: Some(init_command),
@@ -1111,6 +1116,8 @@ impl PaymentActorState {
             full_tlc_channels: HashSet::new(),
             pending_resplit_retries: 0,
             deadline_timer: None,
+            allow_boot_defer,
+            boot_deferred_attempts: HashSet::new(),
         }
     }
 }
@@ -1345,13 +1352,13 @@ where
             PaymentActorMessage::ResumeAfterClosedChannel(attempt_id) => {
                 if state.attempts_with_retry_work.insert(attempt_id) {
                     let _ = self
-                        .resume_payment_session(myself.clone(), state, Some(attempt_id), false)
+                        .resume_payment_session(myself.clone(), state, Some(attempt_id))
                         .await;
                 }
             }
             PaymentActorMessage::RetrySendPayment(attempt_id) => {
                 let _ = self
-                    .resume_payment_session(myself.clone(), state, attempt_id, false)
+                    .resume_payment_session(myself.clone(), state, attempt_id)
                     .await;
             }
             PaymentActorMessage::ScheduledRetry {
@@ -1362,19 +1369,23 @@ where
                     state.pending_resplit_retries = state.pending_resplit_retries.saturating_sub(1);
                 }
                 let _ = self
-                    .resume_payment_session(myself.clone(), state, attempt_id, false)
+                    .resume_payment_session(myself.clone(), state, attempt_id)
                     .await;
             }
-            PaymentActorMessage::RecoverFailedMpp(attempt_id) => {
-                if attempt_id.is_some()
-                    || self
-                        .store
-                        .get_payment_session(state.session_key)
-                        .is_some_and(|session| can_recover_failed_mpp_part(&session, &self.store))
-                {
-                    let _ = self
-                        .resume_payment_session(myself.clone(), state, attempt_id, true)
-                        .await;
+            PaymentActorMessage::WakeBootDeferred => {
+                if !state.boot_deferred_attempts.is_empty() {
+                    let mut targets: Vec<Option<u64>> =
+                        state.boot_deferred_attempts.drain().collect();
+                    // Process specific attempt retries before session-level resplits.
+                    targets.sort_by_key(|target| match target {
+                        Some(id) => (0u8, *id),
+                        None => (1u8, 0),
+                    });
+                    for attempt_id in targets {
+                        let _ = self
+                            .resume_payment_session(myself.clone(), state, attempt_id)
+                            .await;
+                    }
                 }
             }
             PaymentActorMessage::CompleteClosedLocalAdd {
@@ -1519,8 +1530,11 @@ where
                 );
 
                 // Durable admissions still await AddTlcResult or closed-Add completion,
-                // or an MPP resplit retry timer is already armed.
-                if !state.pending_add_results.is_empty() || state.pending_resplit_retries > 0 {
+                // a replacement MPP resplit timer is armed, or a boot-deferred retry awaits wakeup.
+                if !state.pending_add_results.is_empty()
+                    || state.pending_resplit_retries > 0
+                    || !state.boot_deferred_attempts.is_empty()
+                {
                     return;
                 }
                 // Nothing would resume an idle payment at its deadline, so keep its timer.
@@ -1913,7 +1927,7 @@ where
 
             match build_route_result {
                 Err(e) => {
-                    error!("build_payment_routes failed to build route: {}", e);
+                    debug!("build_payment_routes failed to build route: {}", e);
                     return Err(Error::BuildPaymentRouteError(e));
                 }
                 Ok(mut hops) => {
@@ -2367,13 +2381,46 @@ where
         Ok(())
     }
 
+    fn is_transient_route_unavailable(error: &Error) -> bool {
+        match error {
+            Error::BuildPaymentRouteError(path) | Error::NetworkGraphError(path) => matches!(
+                path,
+                PathFindError::NoPathFound
+                    | PathFindError::UnknownNode(_)
+                    | PathFindError::InsufficientBalance(_)
+                    | PathFindError::TlcMinValue(_)
+            ),
+            Error::SendPaymentError(message) => message == MPP_INSUFFICIENT_ROUTES,
+            _ => false,
+        }
+    }
+
+    fn can_boot_defer(state: &PaymentActorState, session: &PaymentSession) -> bool {
+        if !state.allow_boot_defer {
+            return false;
+        }
+        if let Some(max_expiry) = session
+            .request
+            .trampoline_context
+            .as_ref()
+            .and_then(|context| context.max_outgoing_tlc_expiry)
+        {
+            let min_expiry_after_boot = crate::now_timestamp_as_millis_u64()
+                .saturating_add(session.request.final_tlc_expiry_delta)
+                .saturating_add(super::network::BOOT_READY_TIMEOUT.as_millis() as u64);
+            if min_expiry_after_boot > max_expiry {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Resume the payment session
     async fn resume_payment_session(
         &self,
         myself: ActorRef<PaymentActorMessage>,
         state: &mut PaymentActorState,
         attempt_id: Option<u64>,
-        defer_unavailable_route: bool,
     ) -> Result<(), Error> {
         let session_key = state.session_key;
 
@@ -2390,12 +2437,21 @@ where
             return Err(payment_timed_out());
         }
 
-        self.retry_payment_attempt(myself.clone(), state, &mut session, attempt_id)
-            .await?;
+        if self
+            .retry_payment_attempt(myself.clone(), state, &mut session, attempt_id)
+            .await?
+        {
+            return Ok(());
+        }
 
         if !self.payment_need_more_retry(&mut session)? {
             return Ok(());
         }
+
+        // Snapshot `boot_ready` before pathfinding: if a channel came up and flipped
+        // `boot_ready = true` before this read, `build_payment_routes` is guaranteed to
+        // observe that channel; if `boot_ready` was `false`, deferring is always safe.
+        let boot_ready = self.network_graph.read().await.is_boot_ready();
 
         // here we begin to create attempts and routes for the payment session,
         // it depends on the path finding algorithm to create how many of attempts,
@@ -2407,24 +2463,12 @@ where
             // leave the result to advance_payment_result.
             Err(_) if session.is_timed_out() => return Err(payment_timed_out()),
             Err(error) => {
-                let unavailable_route = defer_unavailable_route
-                    && match &error {
-                        Error::BuildPaymentRouteError(path) | Error::NetworkGraphError(path) => {
-                            matches!(
-                                path,
-                                PathFindError::NoPathFound
-                                    | PathFindError::UnknownNode(_)
-                                    | PathFindError::InsufficientBalance(_)
-                                    | PathFindError::TlcMinValue(_)
-                            )
-                        }
-                        Error::SendPaymentError(message) => message == MPP_INSUFFICIENT_ROUTES,
-                        _ => false,
-                    };
-                if unavailable_route {
-                    // A different channel may become usable later. Do not turn the
-                    // persisted retry budget into a terminal failure on an unrelated Up.
-                    debug!("Deferring MPP recovery until a route is available: {error}");
+                if Self::can_boot_defer(state, &session)
+                    && !boot_ready
+                    && Self::is_transient_route_unavailable(&error)
+                {
+                    debug!("Deferring payment recovery until boot completes: {error}");
+                    state.boot_deferred_attempts.insert(None);
                     return Ok(());
                 }
                 let code = Self::update_route_failure_code(&mut session, &error);
@@ -2454,30 +2498,42 @@ where
         state: &mut PaymentActorState,
         session: &mut PaymentSession,
         attempt_id: Option<u64>,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         if !session.can_retry() {
-            return Ok(());
+            return Ok(false);
         }
         let Some(attempt_id) = attempt_id else {
-            return Ok(());
+            return Ok(false);
         };
         if state.pending_add_results.contains(&attempt_id) {
-            return Ok(());
+            return Ok(false);
         }
         state.attempts_with_retry_work.insert(attempt_id);
 
         match self.store.get_attempt(session.session_key(), attempt_id) {
             Some(mut attempt) if attempt.is_retrying() => {
                 if self.channel_owns_attempt(&attempt) {
-                    return Ok(());
+                    return Ok(false);
                 }
+                // Snapshot `boot_ready` before pathfinding so any concurrent `Up`/`FinishBoot`
+                // either becomes visible here or queues `WakeBootDeferred` behind this handler.
+                let boot_ready = self.network_graph.read().await.is_boot_ready();
                 match self
-                    .resend_payment_attempt(myself, state, session, &mut attempt)
+                    .resend_payment_attempt(myself.clone(), state, session, &mut attempt)
                     .await
                 {
                     // An interrupted admission still owns its dispatch budget. Do not
                     // fail this attempt or allocate replacement MPP parts for it.
                     Err(err @ Error::PaymentAdmissionInterrupted(_)) => return Err(err),
+                    Err(err)
+                        if Self::can_boot_defer(state, session)
+                            && !boot_ready
+                            && Self::is_transient_route_unavailable(&err) =>
+                    {
+                        debug!("Deferring attempt retry until boot completes: {err}");
+                        state.boot_deferred_attempts.insert(Some(attempt.id));
+                        return Ok(true);
+                    }
                     Err(err) if session.allow_mpp() => {
                         // usually `resend_payment_route` will only try build a route with same amount,
                         // because most of the time, resend payment caused by the first hop
@@ -2529,7 +2585,7 @@ where
             }
         }
 
-        Ok(())
+        Ok(false)
     }
 
     fn get_payment_session_with_attempt(
@@ -2615,10 +2671,10 @@ where
                     self.register_payment_retry(myself, state, Some(attempt_id));
                 } else if attempt.is_failed() && can_recover_failed_mpp_session(&session) {
                     // Failed MPP shard is already durable; mark the closed channel failed on the
-                    // fresh graph. Once the closed channel persists the drained operation and emits
-                    // `PaymentTlcUpdated`, `FiberActor` registers and triggers deferred MPP recovery.
+                    // fresh graph and schedule a replacement resplit retry.
                     self.update_graph_with_tlc_fail(&self.network, &failure)
                         .await;
+                    self.register_payment_retry(myself, state, None);
                 }
             }
         }
@@ -3084,6 +3140,7 @@ where
         state: &mut PaymentActorState,
         payment_data: SendPaymentData,
     ) -> PaymentStartResult {
+        state.allow_boot_defer = false;
         // initialize the payment session in db and begin the payment process lifecycle
         if let Some(payment_session) = self.store.get_payment_session(payment_data.session_key()) {
             // we only allow retrying payment session with status failed
@@ -3165,9 +3222,7 @@ where
         self.store.insert_payment_session(payment_session.clone());
         Self::schedule_payment_deadline(&myself, state, &payment_session);
 
-        let dispatch = self
-            .resume_payment_session(myself, state, None, false)
-            .await;
+        let dispatch = self.resume_payment_session(myself, state, None).await;
         self.advance_payment_result(state);
         payment_session.flush_attempts(&self.store);
         if let Err(error) = dispatch {

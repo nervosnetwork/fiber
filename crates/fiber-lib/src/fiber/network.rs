@@ -110,10 +110,9 @@ use crate::fiber::onchain_tlc_reconcile::{
     OnChainConfirmedPayerTlc, OnChainTimeoutTlcRole,
 };
 use crate::fiber::payment::{
-    can_recover_failed_mpp_part, can_recover_failed_mpp_session, PaymentActor,
-    PaymentActorArguments, PaymentActorMessage, PaymentSessionExt, PaymentStartError,
-    PaymentStartResult, PaymentTlcRemoveContext, SendPaymentCommand, SendPaymentData,
-    SendPaymentWithRouterCommand,
+    can_recover_failed_mpp_part, PaymentActor, PaymentActorArguments, PaymentActorMessage,
+    PaymentSessionExt, PaymentStartError, PaymentStartResult, PaymentTlcRemoveContext,
+    SendPaymentCommand, SendPaymentData, SendPaymentWithRouterCommand,
 };
 use crate::fiber::peer_message_policy::{PeerMessageAdmission, PeerMessagePolicy};
 use crate::fiber::types::{
@@ -316,9 +315,9 @@ const FUNDING_RETRY_MAX_MILLIS: u64 = 60_000;
 /// (e.g. after reestablish). Prevents resource exhaustion when a peer
 /// rapidly reconnects/reestablishes.
 const CHANNEL_READY_RETRY_DEBOUNCE_MS: u64 = 60_000;
-// Startup MPP recovery may need any newly usable route, not just its old channel.
-// Coalesce reconnect bursts globally without delaying that recovery for a full minute.
-const MPP_RECOVERY_RETRY_DEBOUNCE_MS: u64 = 10_000;
+// Maximum startup grace window for persisted ready channels to reestablish before
+// declaring boot complete and letting deferred payment retries proceed/fail.
+pub(crate) const BOOT_READY_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// An owned permit for one inbound Fiber frame admitted into the NetworkActor.
 ///
@@ -378,27 +377,6 @@ enum ChannelReadyRetryScanDecision {
     ScanNow,
     ScheduleTrailing(Duration),
     AlreadyScheduled,
-}
-
-fn decide_mpp_recovery_scan(
-    last_scan: &mut Option<u64>,
-    trailing_scheduled: &mut bool,
-    now: u64,
-) -> ChannelReadyRetryScanDecision {
-    if *trailing_scheduled {
-        return ChannelReadyRetryScanDecision::AlreadyScheduled;
-    }
-    if let Some(last) = *last_scan {
-        let elapsed = now.saturating_sub(last);
-        if elapsed < MPP_RECOVERY_RETRY_DEBOUNCE_MS {
-            *trailing_scheduled = true;
-            return ChannelReadyRetryScanDecision::ScheduleTrailing(Duration::from_millis(
-                MPP_RECOVERY_RETRY_DEBOUNCE_MS - elapsed,
-            ));
-        }
-    }
-    *last_scan = Some(now);
-    ChannelReadyRetryScanDecision::ScanNow
 }
 
 fn decide_channel_ready_retry_scan(
@@ -1693,8 +1671,8 @@ pub enum FiberActorEvent {
 
     // An owned channel is updated.
     OwnedChannelUpdateEvent(OwnedChannelUpdateEvent),
-    /// Retry startup MPP recoveries after a coalesced owned-channel update.
-    RetryPendingMppRecoveries,
+    /// Mark startup channel reestablishment complete after the startup boot grace window.
+    FinishBoot,
 
     // A channel actor stopped event.
     ChannelActorStopped(Hash256, StopReason),
@@ -2144,10 +2122,6 @@ where
                 paused_close_peer_response_wait_ms: 0,
             },
             inflight_payments: Default::default(),
-            pending_mpp_recoveries: Default::default(),
-            pending_closed_add_mpp_recoveries: Default::default(),
-            last_mpp_recovery_scan: None,
-            mpp_recovery_trailing_scheduled: false,
             pending_trampoline_settlements: Default::default(),
             pending_tenant_opening_replies: HashMap::new(),
             pending_external_funding_replies: self
@@ -2537,7 +2511,7 @@ where
             | FiberActorEvent::FundingTransactionFailed { .. }
             | FiberActorEvent::ClosingTransactionPending(..)
             | FiberActorEvent::ClosingTransactionConfirmed(..)) => {
-                Box::pin(Self::handle_funding_and_closing_event(state, event))
+                Box::pin(self.handle_funding_and_closing_event(state, event))
             }
             event @ FiberActorEvent::TlcRemoveReceived(..) => {
                 Box::pin(self.handle_tlc_remove_received_event(myself, state, event))
@@ -2546,7 +2520,7 @@ where
             | FiberActorEvent::RetrySendPayment(..)
             | FiberActorEvent::AddTlcResult(..)
             | FiberActorEvent::OwnedChannelUpdateEvent(..)
-            | FiberActorEvent::RetryPendingMppRecoveries
+            | FiberActorEvent::FinishBoot
             | FiberActorEvent::PaymentSucceeded(..)
             | FiberActorEvent::PaymentActorStopped(..)) => {
                 Box::pin(self.handle_payment_and_graph_event(myself, state, event))
@@ -2668,32 +2642,6 @@ where
         Ok(())
     }
 
-    async fn retry_pending_mpp_recoveries(
-        &self,
-        myself: FiberActorRef,
-        state: &mut FiberActorState<S, C>,
-    ) {
-        state.pending_mpp_recoveries.retain(|key| {
-            self.store
-                .get_payment_session(*key)
-                .is_some_and(|session| can_recover_failed_mpp_part(&session, &self.store))
-        });
-        for key in state
-            .pending_mpp_recoveries
-            .iter()
-            .copied()
-            .collect::<Vec<_>>()
-        {
-            Box::pin(self.resume_payment_actor_and_send_command(
-                myself.clone(),
-                state,
-                key,
-                PaymentActorMessage::RecoverFailedMpp(None),
-            ))
-            .await;
-        }
-    }
-
     async fn handle_payment_and_graph_event(
         &self,
         myself: FiberActorRef,
@@ -2711,16 +2659,11 @@ where
                 .await;
             }
             FiberActorEvent::RetrySendPayment(session_key, attempt_id) => {
-                let message = if state.pending_mpp_recoveries.contains(&session_key) {
-                    PaymentActorMessage::RecoverFailedMpp(attempt_id)
-                } else {
-                    PaymentActorMessage::RetrySendPayment(attempt_id)
-                };
                 Box::pin(self.resume_payment_actor_and_send_command(
                     myself,
                     state,
                     session_key,
-                    message,
+                    PaymentActorMessage::RetrySendPayment(attempt_id),
                 ))
                 .await;
             }
@@ -2748,58 +2691,25 @@ where
                 );
                 let is_down =
                     matches!(owned_channel_update_event, OwnedChannelUpdateEvent::Down(_));
-                let is_up = matches!(owned_channel_update_event, OwnedChannelUpdateEvent::Up(_));
-                graph_write_guard.process_owned_channel_update_event(owned_channel_update_event);
+                let should_wake_boot_deferred = graph_write_guard
+                    .process_owned_channel_update_event(owned_channel_update_event);
                 drop(graph_write_guard);
                 if is_down {
                     debug!("Owned channel is down");
                 }
-                if is_up && !state.pending_mpp_recoveries.is_empty() {
-                    match decide_mpp_recovery_scan(
-                        &mut state.last_mpp_recovery_scan,
-                        &mut state.mpp_recovery_trailing_scheduled,
-                        now_timestamp_as_millis_u64(),
-                    ) {
-                        ChannelReadyRetryScanDecision::ScanNow => {
-                            Box::pin(self.retry_pending_mpp_recoveries(myself, state)).await;
-                        }
-                        ChannelReadyRetryScanDecision::ScheduleTrailing(delay) => {
-                            myself.send_after(delay, || {
-                                FiberActorMessage::new_event(
-                                    FiberActorEvent::RetryPendingMppRecoveries,
-                                )
-                            });
-                        }
-                        ChannelReadyRetryScanDecision::AlreadyScheduled => {}
-                    }
+                if should_wake_boot_deferred {
+                    state.wake_boot_deferred_payments();
                 }
             }
-            FiberActorEvent::RetryPendingMppRecoveries => {
-                state.mpp_recovery_trailing_scheduled = false;
-                state.last_mpp_recovery_scan = Some(now_timestamp_as_millis_u64());
-                Box::pin(self.retry_pending_mpp_recoveries(myself, state)).await;
+            FiberActorEvent::FinishBoot => {
+                if self.network_graph.write().await.finish_boot() {
+                    state.wake_boot_deferred_payments();
+                }
             }
             FiberActorEvent::PaymentSucceeded(session_key) => {
-                state.pending_mpp_recoveries.remove(&session_key);
-                state.pending_closed_add_mpp_recoveries.remove(&session_key);
                 Box::pin(state.resolve_trampoline_upstream(myself, session_key, None)).await;
             }
             FiberActorEvent::PaymentActorStopped(session_key, actor_id, last_error_packet) => {
-                if state.pending_mpp_recoveries.contains(&session_key)
-                    && self
-                        .store
-                        .get_payment_session(session_key)
-                        .is_none_or(|session| !can_recover_failed_mpp_part(&session, &self.store))
-                {
-                    state.pending_mpp_recoveries.remove(&session_key);
-                }
-                if self
-                    .store
-                    .get_payment_session(session_key)
-                    .is_none_or(|session| session.status.is_final())
-                {
-                    state.pending_closed_add_mpp_recoveries.remove(&session_key);
-                }
                 Box::pin(state.on_payment_actor_stopped(
                     myself,
                     session_key,
@@ -2941,6 +2851,9 @@ where
                         state.store.insert_channel_open_record(record);
                     }
                 }
+                if matches!(reason, StopReason::Closed | StopReason::Abandon) {
+                    self.retire_boot_channel(state, &channel_id).await;
+                }
                 Box::pin(state.on_channel_actor_stopped(channel_id, reason)).await;
             }
             FiberActorEvent::ChannelSettlementCompleted(channel_id) => {
@@ -2998,6 +2911,7 @@ where
     }
 
     async fn handle_funding_and_closing_event(
+        &self,
         state: &mut FiberActorState<S, C>,
         event: FiberActorEvent,
     ) -> crate::Result<()> {
@@ -3060,6 +2974,7 @@ where
                 {
                     return Ok(());
                 }
+                self.retire_boot_channel(state, &channel_id).await;
                 Box::pin(state.on_closing_transaction_pending(
                     channel_id,
                     pubkey,
@@ -3076,6 +2991,7 @@ where
                 close_by_us,
             ) => {
                 state.inflight_tracers.remove(&tx_hash.clone().into());
+                self.retire_boot_channel(state, &channel_id).await;
                 Box::pin(state.on_closing_transaction_confirmed(
                     &pubkey,
                     &channel_id,
@@ -4138,17 +4054,6 @@ where
                         self.store.publish_payment_result(session_key);
                     }
                 }
-                let trigger_mpp_recovery = state
-                    .pending_closed_add_mpp_recoveries
-                    .contains(&session_key)
-                    && self
-                        .store
-                        .get_payment_session(session_key)
-                        .is_some_and(|session| can_recover_failed_mpp_part(&session, &self.store));
-                if trigger_mpp_recovery {
-                    state.pending_closed_add_mpp_recoveries.remove(&session_key);
-                    state.pending_mpp_recoveries.insert(session_key);
-                }
                 // A draining actor must consume the final acknowledgement too.
                 if state.inflight_payments.contains_key(&session_key)
                     || self
@@ -4160,24 +4065,14 @@ where
                         })
                 {
                     Box::pin(self.resume_payment_actor_and_send_command(
-                        myself.clone(),
+                        myself,
                         state,
                         session_key,
                         PaymentActorMessage::TlcUpdated,
                     ))
                     .await;
                 } else {
-                    Box::pin(state.resolve_trampoline_upstream(myself.clone(), session_key, None))
-                        .await;
-                }
-                if trigger_mpp_recovery {
-                    Box::pin(self.resume_payment_actor_and_send_command(
-                        myself,
-                        state,
-                        session_key,
-                        PaymentActorMessage::RecoverFailedMpp(None),
-                    ))
-                    .await;
+                    Box::pin(state.resolve_trampoline_upstream(myself, session_key, None)).await;
                 }
             }
             FiberActorCommand::ReconcileOnChainPayerTlc {
@@ -4246,13 +4141,6 @@ where
                     return Ok(());
                 };
                 let session_key = command.session_key();
-                if self
-                    .store
-                    .get_payment_session(session_key)
-                    .is_some_and(|session| can_recover_failed_mpp_session(&session))
-                {
-                    state.pending_closed_add_mpp_recoveries.insert(session_key);
-                }
                 Box::pin(self.resume_payment_actor_and_send_command(
                     myself,
                     state,
@@ -5810,6 +5698,23 @@ where
         }
     }
 
+    async fn retire_boot_channel(&self, state: &FiberActorState<S, C>, channel_id: &Hash256) {
+        let outpoint = self
+            .store
+            .get_channel_actor_state(channel_id)
+            .and_then(|channel| channel.get_funding_transaction_outpoint());
+        if let Some(outpoint) = outpoint {
+            if self
+                .network_graph
+                .write()
+                .await
+                .retire_boot_channel(&outpoint)
+            {
+                state.wake_boot_deferred_payments();
+            }
+        }
+    }
+
     async fn recover_persisted_payments(
         &self,
         myself: &FiberActorRef,
@@ -5819,21 +5724,38 @@ where
         // Mark persisted non-closed local channels as offline in NetworkGraph until their
         // peers reestablish and emit OwnedChannelUpdateEvent::Up, so load_from_store()
         // cannot expose offline public local channels to pathfinding during startup.
-        {
+        // Enter boot mode whenever at least one persisted ready channel is still offline.
+        let entered_boot = {
             let mut graph = self.network_graph.write().await;
+            let mut pending_ready_channels = HashSet::new();
             for (_, channel_id, _) in self.store.get_channel_states(None) {
                 if state.is_channel_online(&channel_id) {
                     continue;
                 }
-                if let Some(outpoint) = self
+                if let Some(channel) = self
                     .store
                     .get_channel_actor_state(&channel_id)
                     .filter(|channel| !channel.is_closed())
-                    .and_then(|channel| channel.get_funding_transaction_outpoint())
                 {
-                    graph.mark_owned_channel_offline(outpoint);
+                    if let Some(outpoint) = channel.get_funding_transaction_outpoint() {
+                        graph.mark_owned_channel_offline(outpoint.clone());
+                        if channel.is_ready()
+                            && !self
+                                .store
+                                .is_internal_channel(&channel.remote_pubkey)
+                                .unwrap_or(false)
+                        {
+                            pending_ready_channels.insert(outpoint);
+                        }
+                    }
                 }
             }
+            graph.begin_boot(pending_ready_channels)
+        };
+        if entered_boot {
+            myself.send_after(BOOT_READY_TIMEOUT, || {
+                FiberActorMessage::new_event(FiberActorEvent::FinishBoot)
+            });
         }
         // Trigger hold tlc fulfill retry and timeout checks at startup.
         self.retry_hold_tlc_sets(myself, true);
@@ -5844,7 +5766,11 @@ where
                 continue;
             };
             if can_recover_failed_mpp_part(&session, &self.store) {
-                state.pending_mpp_recoveries.insert(session.session_key());
+                myself
+                    .send_message(FiberActorMessage::new_event(
+                        FiberActorEvent::RetrySendPayment(session.session_key(), None),
+                    ))
+                    .expect(ASSUME_NETWORK_ACTOR_ALIVE);
             }
             if !session.status.is_final() || session.has_pending_payment_work(&self.store) {
                 myself
@@ -7179,7 +7105,6 @@ where
             PaymentActorMessage::TlcUpdated
                 | PaymentActorMessage::RetrySendPayment(_)
                 | PaymentActorMessage::ResumeAfterClosedChannel(_)
-                | PaymentActorMessage::RecoverFailedMpp(_)
         ) && self
             .store
             .get_payment_session(session_key)
@@ -8191,14 +8116,6 @@ pub struct FiberActorState<S, C> {
 
     // Inflight payment actors
     inflight_payments: HashMap<PaymentSessionKey, ActorRef<PaymentActorMessage>>,
-    // Startup-only MPP parts that can be replaced when a usable channel returns.
-    pending_mpp_recoveries: HashSet<PaymentSessionKey>,
-    // Recoverable MPP sessions awaiting `PaymentTlcUpdated` after `CompleteClosedLocalAdd`
-    // drains a closed channel's queued `AddTlc` so live payments are never pulled into
-    // `pending_mpp_recoveries` by ordinary `PaymentTlcUpdated` events.
-    pending_closed_add_mpp_recoveries: HashSet<PaymentSessionKey>,
-    last_mpp_recovery_scan: Option<u64>,
-    mpp_recovery_trailing_scheduled: bool,
     // Final trampoline payments that still have an unresolved upstream TLC, indexed by channel.
     pending_trampoline_settlements: HashMap<Hash256, HashSet<PaymentSessionKey>>,
     // Pending replies for external funding channel requests, keyed by the
@@ -8886,6 +8803,12 @@ where
         + 'static,
     C: CkbChainClient + Clone + Send + Sync + 'static,
 {
+    fn wake_boot_deferred_payments(&self) {
+        for actor in self.inflight_payments.values() {
+            let _ = actor.send_message(PaymentActorMessage::WakeBootDeferred);
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn hosted_tenant_activity(&self) -> HostedTenantActivity {
         let all_channels = self.store.get_all_channel_states();
